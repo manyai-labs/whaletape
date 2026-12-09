@@ -2232,10 +2232,20 @@ pub async fn get_market_maker(State(state): State<AppState>, Query(q): Query<MmQ
             let stopped_at = stopped.then_some(risk.state_since);
             let hwm_dd = if risk.hwm_initialized { (pnl - risk.hwm_equity).min(0.0) } else { 0.0 };
             let beta_delta_usd = beta_snap.get(s).copied().unwrap_or(0.0);
+            let starting_balance_usd = mm.equity_usd;
+            let ending_balance_usd = starting_balance_usd + pnl;
+            let zero_fee_ending_balance_usd = starting_balance_usd + zero_fee_pnl;
+            let return_pct = if starting_balance_usd > 0.0 { pnl / starting_balance_usd * 100.0 } else { 0.0 };
+            let zero_fee_return_pct = if starting_balance_usd > 0.0 { zero_fee_pnl / starting_balance_usd * 100.0 } else { 0.0 };
             json!({
                 "strategy": s,
                 "pnl": pnl,
                 "zeroFeePnl": zero_fee_pnl,
+                "startingBalanceUsd": starting_balance_usd,
+                "endingBalanceUsd": ending_balance_usd,
+                "zeroFeeEndingBalanceUsd": zero_fee_ending_balance_usd,
+                "returnPct": return_pct,
+                "zeroFeeReturnPct": zero_fee_return_pct,
                 "dayPnl": day_pnl,
                 "dayZeroFeePnl": day_zero_fee_pnl,
                 "edge": edge,

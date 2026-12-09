@@ -1580,6 +1580,19 @@ export default function WhalesPanel(props: { panel: WhalesPanelState }) {
                                         {pr().totalR >= 0 ? '+' : ''}{pr().totalR.toFixed(2)}R
                                       </span>
                                     </div>
+                                    <Show when={pr().endingBalanceUsd != null}>
+                                      <div class="wh-ctx-row dim num" style={{ 'font-size': '.56rem' }}>
+                                        <span>
+                                          Bal ${(pr().startingBalanceUsd ?? 10_000).toLocaleString()} →{' '}
+                                          <strong classList={{ bull: (pr().pnlUsd ?? 0) > 0, bear: (pr().pnlUsd ?? 0) < 0 }}>
+                                            ${Math.round(pr().endingBalanceUsd!).toLocaleString()}
+                                          </strong>
+                                        </span>
+                                        <span classList={{ bull: (pr().returnPct ?? 0) > 0, bear: (pr().returnPct ?? 0) < 0 }}>
+                                          {(pr().returnPct ?? 0) >= 0 ? '+' : ''}{(pr().returnPct ?? 0).toFixed(2)}%
+                                        </span>
+                                      </div>
+                                    </Show>
                                     <div class="wh-ctx-row dim num" style={{ 'font-size': '.56rem' }}>
                                       <span>
                                         Win {fmtPct(pr().winRate)} ({pr().wins}W/{pr().losses}L) · Exp {pr().expectancyR != null ? `${pr().expectancyR! >= 0 ? '+' : ''}${pr().expectancyR!.toFixed(2)}R` : '—'}

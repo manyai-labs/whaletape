@@ -85,6 +85,11 @@ export interface MmBot {
   invUtil?: number;
   pnl: number;
   zeroFeePnl?: number;
+  startingBalanceUsd?: number;
+  endingBalanceUsd?: number;
+  zeroFeeEndingBalanceUsd?: number;
+  returnPct?: number;
+  zeroFeeReturnPct?: number;
   dayPnl: number;
   dayZeroFeePnl?: number;
   edge: number;
@@ -103,6 +108,11 @@ export interface MmStrategy {
   strategy: string;
   pnl: number;
   zeroFeePnl?: number;
+  startingBalanceUsd?: number;
+  endingBalanceUsd?: number;
+  zeroFeeEndingBalanceUsd?: number;
+  returnPct?: number;
+  zeroFeeReturnPct?: number;
   dayPnl: number;
   dayZeroFeePnl?: number;
   edge: number;
@@ -375,6 +385,10 @@ export function MarketMaking(props: { decimals: (s: string) => number; onPick: (
                   const badge = () => riskBadge(s.riskState, s.stopped, warming(), d().on);
                   const zfPnl = () => s.zeroFeePnl ?? s.pnl + s.fees;
                   const zfDay = () => s.dayZeroFeePnl ?? s.dayPnl;
+                  const startBal = () => s.startingBalanceUsd ?? s.equityUsd ?? d().equityUsd ?? 10_000;
+                  const endBal = () => s.endingBalanceUsd ?? startBal() + s.pnl;
+                  const zfEndBal = () => s.zeroFeeEndingBalanceUsd ?? startBal() + zfPnl();
+                  const retPct = () => s.returnPct ?? (startBal() > 0 ? (s.pnl / startBal()) * 100 : 0);
                   const betaDelta = () => s.betaDeltaUsd ?? s.posUsd;
                   const betaHard = () => s.betaHardUsd ?? s.maxPosUsd;
                   const betaSoft = () => s.betaSoftUsd ?? betaHard() * 0.7;
@@ -403,6 +417,17 @@ export function MarketMaking(props: { decimals: (s: string) => number; onPick: (
                           <span class="dim tr-mm-sub">{STRATEGY_DESC[s.strategy] ?? ''}</span>
                         </div>
                         <span class={`tr-mm-badge ${badge().cls}`}>{tl(badge().label)}</span>
+                      </div>
+
+                      <div class="tr-mm-split" data-tip={`Start ${usd(startBal())} → VIP-0 ${usd(endBal())} · 0-Fee ${usd(zfEndBal())}`}>
+                        <span>
+                          <span class="dim">{tl('Bal')}</span> {usd(startBal())} →{' '}
+                          <b classList={{ bull: s.pnl > 0, bear: s.pnl < 0 }}>{usd(endBal())}</b>
+                        </span>
+                        <span classList={{ bull: retPct() > 0, bear: retPct() < 0, dim: retPct() === 0 }}>
+                          {retPct() >= 0 ? '+' : ''}{retPct().toFixed(2)}%
+                        </span>
+                        <span class="dim">0f {usd(zfEndBal())}</span>
                       </div>
 
                       <div class="tr-mm-pnl-row">

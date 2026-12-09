@@ -77,6 +77,26 @@ pub const AI_CALIBRATION_MIN_SAMPLES: usize = 10;
 pub const AI_CALIBRATION_MAX_GAP: f64 = 0.25;
 pub const SHADOW_DO_NOT_DEPLOY: &str = "shadow_do_not_deploy";
 pub const SHADOW_AI_PROBATION: &str = "shadow_ai_probation";
+pub const DEFAULT_PAPER_EQUITY_USD: f64 = 10_000.0;
+
+pub fn paper_equity_usd() -> f64 {
+    std::env::var("TRADOOR_PAPER_EQUITY_USD")
+        .ok()
+        .and_then(|s| s.trim().parse::<f64>().ok())
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(DEFAULT_PAPER_EQUITY_USD)
+}
+
+/// Stage-1 reference risk per 1R (in percent of starting equity) per directional track.
+pub fn source_risk_per_r_pct(source: &str) -> f64 {
+    match source {
+        "gate_alert" => 0.40,
+        "ai" => 0.25,
+        "news" => 0.25,
+        "news_only" => 0.20,
+        _ => 0.40,
+    }
+}
 
 const PORTFOLIO_DD_TIERS: &[(f64, f64)] = &[(4.0, 0.50), (8.0, 0.25), (12.0, 0.0)];
 const GATE_DD_TIERS: &[(f64, f64)] = &[(4.0, 0.50), (8.0, 0.25), (12.0, 0.0)];
@@ -215,6 +235,11 @@ pub struct PaperReport {
     pub avg_slippage_r: Option<f64>,
     pub avg_funding_r: Option<f64>,
     pub weighted_net_total_r: f64,
+    pub starting_balance_usd: f64,
+    pub ending_balance_usd: f64,
+    pub pnl_usd: f64,
+    pub return_pct: f64,
+    pub risk_per_r_pct: f64,
     pub avg_risk_pct: Option<f64>,
     pub equity_curve: Vec<EquityPoint>,
 }
@@ -2257,7 +2282,22 @@ pub async fn update_open_paper_trades(state: &AppState) -> usize {
 // ---------------------------------------------------------------- Reporting & Telemetry
 
 pub fn compute_paper_report(rows: &[PaperTradeRow], hours: i64) -> PaperReport {
-    let mut rep = PaperReport { hours, total_trades: rows.len(), ..Default::default() };
+    let start_eq = paper_equity_usd();
+    let single_source = rows
+        .first()
+        .map(|r| r.source.as_str())
+        .filter(|s| rows.iter().all(|r| r.source == *s));
+    let single_shadow = matches!(single_source, Some("news_only"))
+        || (single_source == Some("ai") && !ai_live_budget());
+    let mut rep = PaperReport {
+        hours,
+        total_trades: rows.len(),
+        starting_balance_usd: start_eq,
+        ending_balance_usd: start_eq,
+        risk_per_r_pct: single_source.map(source_risk_per_r_pct).unwrap_or(0.40),
+        ..Default::default()
+    };
+    let mut pnl_usd = 0.0;
     let mut risk_sum = 0.0;
     let mut pos_net_r = 0.0;
     let mut neg_net_r = 0.0;
@@ -2296,6 +2336,8 @@ pub fn compute_paper_report(rows: &[PaperTradeRow], hours: i64) -> PaperReport {
                 rep.total_r += nr;
                 rep.gross_total_r += gr;
                 rep.weighted_net_total_r += nr * r.risk_mult;
+                let bal_mult = if single_shadow { 1.0 } else { r.risk_mult };
+                pnl_usd += nr * bal_mult * start_eq * (source_risk_per_r_pct(&r.source) / 100.0);
 
                 if nr > 0.0 {
                     rep.wins += 1;
@@ -2367,6 +2409,9 @@ pub fn compute_paper_report(rows: &[PaperTradeRow], hours: i64) -> PaperReport {
 
     rep.max_drawdown_r = max_dd_net;
     rep.gross_max_drawdown_r = max_dd_gross;
+    rep.pnl_usd = pnl_usd;
+    rep.ending_balance_usd = start_eq + pnl_usd;
+    rep.return_pct = if start_eq > 0.0 { pnl_usd / start_eq * 100.0 } else { 0.0 };
     if !rows.is_empty() {
         rep.avg_risk_pct = Some(risk_sum / rows.len() as f64);
     }
@@ -3204,6 +3249,14 @@ mod tests {
         assert!((by_src["gate_alert"]["netTotalR"].as_f64().unwrap() - 0.77).abs() < 1e-6);
         assert!((by_src["news_only"]["grossTotalR"].as_f64().unwrap() - 0.5).abs() < 1e-6);
         assert!((by_src["news_only"]["netTotalR"].as_f64().unwrap() - 0.16).abs() < 1e-6);
+        // Combined report uses live risk_mult (news_only=0 excluded); gate_alert uses 0.40%/R ($40/R).
+        let expected_gate_pnl = (1.91 * 1.0 - 1.14 * 0.5) * 40.0;
+        assert!((rep.starting_balance_usd - 10_000.0).abs() < 1e-6);
+        assert!((rep.pnl_usd - expected_gate_pnl).abs() < 1e-6);
+        assert!((rep.ending_balance_usd - (10_000.0 + expected_gate_pnl)).abs() < 1e-6);
+        // Single-source shadow `news_only` simulates standalone $10k at 0.20%/R ($20/R) unweighted.
+        assert!((by_src["news_only"]["pnlUsd"].as_f64().unwrap() - 0.16 * 20.0).abs() < 1e-6);
+        assert!((by_src["news_only"]["endingBalanceUsd"].as_f64().unwrap() - (10_000.0 + 0.16 * 20.0)).abs() < 1e-6);
 
         let tg = format_telegram_paper_report(&rep, &rows);
         assert!(tg.contains("Net R:"));

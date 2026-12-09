@@ -449,6 +449,11 @@ export interface PaperTradeSummary {
     expectancyR?: number | null;
     profitFactor?: number | null;
     maxDrawdownR: number;
+    startingBalanceUsd?: number;
+    endingBalanceUsd?: number;
+    pnlUsd?: number;
+    returnPct?: number;
+    riskPerRPct?: number;
   };
   open: Array<{
     coin: string;

@@ -110,6 +110,13 @@ fn mm_line(s: &Value) -> String {
     let inv = s["inventoryPnl"].as_f64().unwrap_or(0.0);
     let vol = s["volumeUsd"].as_f64().unwrap_or(0.0);
     let state_tag = mm_state_tag(s);
+    let bal_note = s["endingBalanceUsd"]
+        .as_f64()
+        .map(|end| {
+            let ret = s["returnPct"].as_f64().unwrap_or(0.0);
+            format!(" · bal ${end:.2} ({ret:+.2}%)")
+        })
+        .unwrap_or_default();
     let beta_note = s["betaDeltaUsd"].as_f64().map_or_else(String::new, |bd| format!(" · βΔ {}", signed_usd(bd)));
     let be_note = if vol > 0.0 {
         let be = s["breakevenFeeBps"].as_f64().unwrap_or(zero_fee / vol * 1e4);
@@ -121,7 +128,7 @@ fn mm_line(s: &Value) -> String {
     let fills_24h = w["fills"].as_u64().unwrap_or(0);
     let mo = &w["markoutBps"];
     format!(
-        "  {name}: {} [0-fee {}] (day {}{state_tag}){beta_note} · edge {} · inv {} · fees -${fees:.2} · {fills_24h} fills (24h) · mo 1/10/60s {}/{}/{} bp{be_note}",
+        "  {name}: {} [0-fee {}]{bal_note} (day {}{state_tag}){beta_note} · edge {} · inv {} · fees -${fees:.2} · {fills_24h} fills (24h) · mo 1/10/60s {}/{}/{} bp{be_note}",
         signed_usd(pnl),
         signed_usd(zero_fee),
         signed_usd(day),
@@ -266,9 +273,16 @@ fn report_line(name: &str, r: &Value, track_risk: &Value) -> String {
     let net_r = r["netTotalR"].as_f64().unwrap_or_else(|| r["totalR"].as_f64().unwrap_or(0.0));
     let gross_r = r["grossTotalR"].as_f64().unwrap_or(net_r);
     let cost_note = r["avgCostR"].as_f64().map_or_else(String::new, |c| format!(" · cost -{c:.2}R/t"));
+    let bal_note = r["endingBalanceUsd"]
+        .as_f64()
+        .map(|end| {
+            let ret = r["returnPct"].as_f64().unwrap_or(0.0);
+            format!(" · bal ${end:.0} ({ret:+.2}%)")
+        })
+        .unwrap_or_default();
     let risk_tag = track_risk_tag(track_risk);
     format!(
-        "  {name}: {} trades ({} open) · win {} · net {net_r:+.2}R (gross {gross_r:+.2}R{cost_note}) · exp {}{risk_tag}",
+        "  {name}: {} trades ({} open) · win {} · net {net_r:+.2}R (gross {gross_r:+.2}R{cost_note}) · exp {}{bal_note}{risk_tag}",
         r["totalTrades"].as_u64().unwrap_or(0),
         r["openCount"].as_u64().unwrap_or(0),
         rate(&r["winRate"]),

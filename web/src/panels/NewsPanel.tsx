@@ -181,10 +181,16 @@ const SOURCE_LABEL: Record<string, string> = {
   gate_alert: 'Whale gate',
   consensus_shadow: 'Whale consensus',
   news_only: 'News only (4h)',
-  news: 'News + tape (4h)',
+  news: 'News + tape (2h)',
 };
 
+const fmtUsd0 = (v: number) => `$${Math.round(v).toLocaleString()}`;
+
 function ReportCard(props: { name: string; r: PaperReportSummary; main?: boolean }) {
+  const start = () => props.r.startingBalanceUsd ?? 10_000;
+  const end = () => props.r.endingBalanceUsd ?? start();
+  const ret = () => props.r.returnPct ?? 0;
+  const pnl = () => props.r.pnlUsd ?? 0;
   return (
     <div class="nw-card" classList={{ main: props.main }}>
       <b>{tl(SOURCE_LABEL[props.name] ?? props.name)}</b>
@@ -194,10 +200,19 @@ function ReportCard(props: { name: string; r: PaperReportSummary; main?: boolean
       <span class="num" data-tip="Win rate">
         {props.r.winRate === null ? '–' : `${Math.round(props.r.winRate * 100)}%`}
       </span>
-      <span class="num" classList={{ up: props.r.totalR > 0, down: props.r.totalR < 0 }} data-tip="Total result in R (1R = the risk of one trade)">
+      <span class="num" classList={{ up: props.r.totalR > 0, down: props.r.totalR < 0 }} data-tip="Total net result in R (after VIP-0 fees & slippage)">
         {props.r.totalR >= 0 ? '+' : ''}
         {props.r.totalR.toFixed(1)}R
       </span>
+      <Show when={props.r.endingBalanceUsd != null}>
+        <span
+          class="num nw-dim"
+          style={{ 'grid-column': '1 / -1' }}
+          data-tip={`Simulated ${fmtUsd0(start())} start @ ${(props.r.riskPerRPct ?? 0.4).toFixed(2)}%/R · PnL ${pnl() >= 0 ? '+' : ''}$${pnl().toFixed(2)}`}
+        >
+          {fmtUsd0(start())} → <span classList={{ up: pnl() > 0, down: pnl() < 0 }}>{fmtUsd0(end())}</span> ({ret() >= 0 ? '+' : ''}{ret().toFixed(1)}%)
+        </span>
+      </Show>
     </div>
   );
 }
