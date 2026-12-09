@@ -58,6 +58,19 @@ const NEWS_ONLY_MIN_REL: f64 = 0.55;
 const NEWS_ONLY_MIN_MAG: f64 = 2.7;
 const NEWS_ONLY_SEC_MIN_REL: f64 = 0.50;
 const NEWS_ONLY_SEC_MIN_MAG: f64 = 2.5;
+/// Immediate pre-tape Telegram breaking-shock alert gates (high-conviction shocks only).
+const BREAKING_ALERT_MAX_LATENCY_MS: i64 = 20 * MINUTE;
+const BREAKING_ALERT_MIN_REL: f64 = 0.65;
+const BREAKING_ALERT_MIN_MAG: f64 = 3.0;
+const BREAKING_ALERT_SEC_MIN_REL: f64 = 0.55;
+const BREAKING_ALERT_SEC_MIN_MAG: f64 = 2.7;
+
+fn env_bool_default_true(name: &str) -> bool {
+    std::env::var(name)
+        .ok()
+        .map(|s| !matches!(s.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off"))
+        .unwrap_or(true)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NewsMode {
@@ -138,11 +151,13 @@ struct Stats {
     stories_classified: u64,
     events_opened: u64,
     events_confirmed: u64,
+    early_alerts_sent: u64,
 }
 
 pub struct News {
     mode: NewsMode,
     context_mode: ContextMode,
+    early_alerts: bool,
     fast: FastLane,
     tg: crate::news_tg::TgLane,
     hn: crate::news_hn::HnLane,
@@ -176,8 +191,10 @@ impl News {
         let pm_cfg = crate::news_pm::PmConfig::from_env(&inp.pm_mode, inp.pm_min_liq, inp.pm_jump_pts);
         let pm = crate::news_pm::PmLane::new(http.clone(), pm_cfg);
         let wm = WorldMonitor::new(http, &inp.wm_url, &inp.wm_key);
+        let early_alerts = env_bool_default_true("TRADOOR_NEWS_EARLY_ALERTS");
         tracing::info!(
             mode = mode.as_str(),
+            early_alerts,
             feeds = fast.feed_count(),
             telegram = tg.channel_count(),
             hacker_news = hn.enabled(),
@@ -188,6 +205,7 @@ impl News {
         Ok(Arc::new(Self {
             mode,
             context_mode: ContextMode::parse(&inp.context),
+            early_alerts,
             fast,
             tg,
             hn,
@@ -439,6 +457,11 @@ async fn ingest(state: &AppState, items: Vec<RawItem>) -> usize {
         if let Some(sid) = story_id {
             let _ = client.execute("UPDATE news_item SET story_id = $2 WHERE id = $1", &[&item_id, &sid]).await;
         }
+        // Immediate Telegram alert for newly triggered Polymarket CLOB odds shocks (shadow-only; no paper trades).
+        if it.lane == "pm" && news.early_alerts {
+            send_pm_shock_alert(state, &it, now).await;
+            news.stats.lock().unwrap().early_alerts_sent += 1;
+        }
     }
 
     news.stories.lock().unwrap().retain(|s| now - s.last_seen <= STORY_WINDOW_MS);
@@ -505,6 +528,26 @@ pub fn should_open_news_only(v: &NewsVerdict, fast_lane: bool, latency_ms: i64, 
     standard || security_fast
 }
 
+/// Does a fresh graded shock qualify for an immediate pre-tape Telegram breaking-shock alert?
+/// High-signal filter only (`new`, fast-lane, `<= 20m`, non-PM, models didn't disagree):
+/// `security` >= 2.7/5 & rel >= 55%; other major categories (`macro`, `regulatory`, etc.) >= 3.0/5 & rel >= 65%.
+pub fn should_send_breaking_alert(v: &NewsVerdict, fast_lane: bool, latency_ms: i64, sources: &[String]) -> bool {
+    if !fast_lane || latency_ms > BREAKING_ALERT_MAX_LATENCY_MS {
+        return false;
+    }
+    if is_pm_only_sources(sources) {
+        return false;
+    }
+    if v.models_agreed == Some(false) || v.novelty != "new" || !matches!(v.direction.as_str(), "bullish" | "bearish") {
+        return false;
+    }
+    let standard = v.relevance_p >= BREAKING_ALERT_MIN_REL && v.magnitude >= BREAKING_ALERT_MIN_MAG;
+    let security = v.category == "security"
+        && v.relevance_p >= BREAKING_ALERT_SEC_MIN_REL
+        && v.magnitude >= BREAKING_ALERT_SEC_MIN_MAG;
+    standard || security
+}
+
 /// Grade the fresh stories nobody graded yet, and open a watch for those that matter.
 async fn classify_pending(state: &AppState) {
     let news = &state.news;
@@ -517,7 +560,7 @@ async fn classify_pending(state: &AppState) {
         .query(
             "SELECT id, headline, COALESCE(snippet, ''), sources, wm_credibility, fast_lane,
                     COALESCE(first_published_at, first_seen_at), source_count, bypass_prefilter,
-                    meta_json
+                    meta_json, COALESCE(url, '')
              FROM news_story
              WHERE last_seen_at >= $1
                AND COALESCE(first_published_at, first_seen_at) >= $2
@@ -545,6 +588,7 @@ async fn classify_pending(state: &AppState) {
         let source_count: i32 = r.get(7);
         let bypass: bool = r.get(8);
         let meta_json: Option<Value> = r.get(9);
+        let url: String = r.get(10);
 
         if !is_pm_only_sources(&sources) && classify::is_recap_or_digest(&headline, &snippet) {
             let _ = client
@@ -614,10 +658,14 @@ async fn classify_pending(state: &AppState) {
         let eval_mode = if pm_only { "shadow" } else { news.mode.as_str() };
         let open_news_only = matches!(news.mode, NewsMode::Paper | NewsMode::On) && should_open_news_only(&v, fast, latency_ms, &sources);
         let mut opened = 0u64;
+        let mut primary_mark: Option<(String, f64)> = None;
         for (idx, coin) in coins.iter().enumerate() {
             let primary_coin = idx == 0;
             let brief = build_coin_brief(state, coin, 15, false).await;
             let Some(px) = brief["price"].as_f64().filter(|p| p.is_finite() && *p > 0.0) else { continue };
+            if primary_mark.is_none() {
+                primary_mark = Some((coin.clone(), px));
+            }
             let n = client
                 .execute(
                     "INSERT INTO news_event_eval (story_id, coin, at, price_t0, direction, magnitude, relevance_p, category,
@@ -653,6 +701,12 @@ async fn classify_pending(state: &AppState) {
         if opened > 0 {
             let _ = client.execute("UPDATE news_story SET state = 'watch' WHERE id = $1", &[&id]).await;
             news.stats.lock().unwrap().events_opened += opened;
+            // Immediate pre-tape Telegram heads-up (at most once per story, DB-backed via `opened > 0`).
+            if news.early_alerts && should_send_breaking_alert(&v, fast, latency_ms, &sources) {
+                send_breaking_alert(state, &coins, primary_mark.as_ref(), &v, &headline, &sources, &url, latency_ms, now).await;
+                news.stats.lock().unwrap().early_alerts_sent += 1;
+                tracing::info!(story = id, category = %v.category, mag = v.magnitude, direction = %v.direction, "breaking news early alert sent");
+            }
         }
     }
     // Ids only matter while their story is fresh; a large map is all stale.
@@ -866,20 +920,143 @@ fn format_alert(mode: NewsMode, w: &WatchRow, price: f64, tape: &Value, paper: O
     lines.join("\n")
 }
 
-/// Tell whoever watches the coin; market-wide news with no watcher of its coin goes to every watcher.
-async fn send_alert(state: &AppState, w: &WatchRow, price: f64, tape: &Value, paper: Option<&str>) {
-    let Some(notify) = &state.notify else { return };
+async fn alert_owners(state: &AppState, coins: &[String]) -> Vec<String> {
     let watchers = crate::whale_alerts::watched_owners_by_coin(&state.work).await;
-    let mut owners: Vec<String> = watchers.get(&w.coin).cloned().unwrap_or_default();
+    let mut owners: Vec<String> = coins
+        .iter()
+        .flat_map(|c| watchers.get(c).into_iter().flatten().cloned())
+        .collect();
     if owners.is_empty() {
         owners = watchers.values().flatten().cloned().collect();
     }
     owners.sort();
     owners.dedup();
+    owners
+}
+
+/// Tell whoever watches the coin; market-wide news with no watcher of its coin goes to every watcher.
+async fn send_alert(state: &AppState, w: &WatchRow, price: f64, tape: &Value, paper: Option<&str>) {
+    let Some(notify) = &state.notify else { return };
+    let owners = alert_owners(state, std::slice::from_ref(&w.coin)).await;
     let now = now_ms();
     let mode = effective_alert_mode(state.news.mode, &w.sources);
     for own in owners {
         notify.send_to_owner(&own, |offset| format_alert(mode, w, price, tape, paper, now, offset)).await;
+    }
+}
+
+/// Immediate pre-tape breaking shock message for high-impact security / macro / regulatory stories.
+#[allow(clippy::too_many_arguments)]
+fn format_breaking_alert(
+    coins: &[String],
+    primary_mark: Option<&(String, f64)>,
+    v: &NewsVerdict,
+    headline: &str,
+    sources: &[String],
+    url: &str,
+    latency_ms: i64,
+    at: i64,
+    utc_offset: i32,
+) -> String {
+    let icon = if v.direction == "bearish" { "🔴" } else { "🟢" };
+    let coin_str = if coins.is_empty() { "MARKET".to_string() } else { coins.join(", ") };
+    let mut lines = vec![format!(
+        "🚨 [BREAKING] {icon} News Radar — {coin_str} · {} (impact {:.1}/5 · {})",
+        v.direction.to_uppercase(),
+        v.magnitude,
+        v.category
+    )];
+    lines.push(format!("\"{headline}\""));
+    lines.push(format!(
+        "{} source{} · {} · seen {} after publish",
+        sources.len(),
+        if sources.len() == 1 { "" } else { "s" },
+        sources.iter().take(3).cloned().collect::<Vec<_>>().join(", "),
+        fmt_age(latency_ms)
+    ));
+    lines.push(format!(
+        "Models: relevant {:.0}% · bear {:.0}% / bull {:.0}% · awaiting tape confirmation",
+        v.relevance_p * 100.0,
+        v.bear_p * 100.0,
+        v.bull_p * 100.0,
+    ));
+    if let Some((c, px)) = primary_mark {
+        lines.push(format!("Mark: {c} {} · {}", fmt_price(*px), crate::telegram::stamp(at, utc_offset)));
+    } else {
+        lines.push(crate::telegram::stamp(at, utc_offset));
+    }
+    if !url.is_empty() {
+        lines.push(url.to_string());
+    }
+    lines.join("\n")
+}
+
+async fn send_breaking_alert(
+    state: &AppState,
+    coins: &[String],
+    primary_mark: Option<&(String, f64)>,
+    v: &NewsVerdict,
+    headline: &str,
+    sources: &[String],
+    url: &str,
+    latency_ms: i64,
+    now: i64,
+) {
+    let Some(notify) = &state.notify else { return };
+    let owners = alert_owners(state, coins).await;
+    for own in owners {
+        notify
+            .send_to_owner(&own, |offset| {
+                format_breaking_alert(coins, primary_mark, v, headline, sources, url, latency_ms, now, offset)
+            })
+            .await;
+    }
+}
+
+/// Immediate shadow shock message for verified Polymarket CLOB odds jumps.
+fn format_pm_shock_alert(it: &RawItem, at: i64, utc_offset: i32) -> String {
+    let m = it.meta_json.as_ref();
+    let delta_pts = m.and_then(|v| v["deltaPts"].as_f64());
+    let window_min = m.and_then(|v| v["windowMin"].as_i64()).unwrap_or(15);
+    let from_p = m.and_then(|v| v["fromP"].as_f64());
+    let to_p = m.and_then(|v| v["toP"].as_f64());
+    let spread_c = m.and_then(|v| v["spread"].as_f64()).map(|s| s * 100.0);
+    let depth = m.and_then(|v| v["depthUsd"].as_f64());
+    let liq = m.and_then(|v| v["liquidityUsd"].as_f64());
+    let question = m.and_then(|v| v["question"].as_str()).filter(|s| !s.is_empty()).unwrap_or(&it.title);
+
+    let head = match delta_pts {
+        Some(d) => format!("⚡ [POLYMARKET SHOCK] {d:+.1} pts in {window_min}m"),
+        None => "⚡ [POLYMARKET SHOCK]".to_string(),
+    };
+    let mut lines = vec![head, format!("\"{question}\"")];
+    if let (Some(fp), Some(tp)) = (from_p, to_p) {
+        let mut stats = format!("Odds: {:.0}% → {:.0}%", fp * 100.0, tp * 100.0);
+        if let Some(sc) = spread_c {
+            stats.push_str(&format!(" · Spread {sc:.1}¢"));
+        }
+        if let Some(dp) = depth {
+            stats.push_str(&format!(" · Depth ${dp:.0}"));
+        }
+        if let Some(lq) = liq {
+            stats.push_str(&format!(" · Liq ${:.0}k", lq / 1_000.0));
+        }
+        lines.push(stats);
+    } else if !it.snippet.is_empty() {
+        lines.push(it.snippet.clone());
+    }
+    lines.push(format!("Shadow shock signal (no paper trade opened) · {}", crate::telegram::stamp(at, utc_offset)));
+    if !it.url.is_empty() {
+        lines.push(it.url.clone());
+    }
+    lines.join("\n")
+}
+
+async fn send_pm_shock_alert(state: &AppState, it: &RawItem, now: i64) {
+    let Some(notify) = &state.notify else { return };
+    let owners = alert_owners(state, &[]).await;
+    for own in owners {
+        notify.send_to_owner(&own, |offset| format_pm_shock_alert(it, now, offset)).await;
     }
 }
 
@@ -1587,6 +1764,7 @@ pub async fn get_status(State(state): State<AppState>) -> Json<Value> {
     Json(json!({
         "mode": news.mode.as_str(),
         "contextMode": match news.context_mode { ContextMode::Off => "off", ContextMode::Shadow => "shadow", ContextMode::On => "on" },
+        "earlyAlerts": news.early_alerts,
         "classifierConfigured": state.decisions.is_configured(),
         "startedAt": st.started_at,
         "fastLane": { "pollSecs": news.fast_poll.as_secs(), "lastPoll": st.last_fast_poll, "status": news.fast.status() },
@@ -1603,7 +1781,7 @@ pub async fn get_status(State(state): State<AppState>) -> Json<Value> {
         "thresholds": { "minRelevance": news.min_relevance, "minMagnitude": news.min_magnitude, "watchMin": WATCH_MS / MINUTE, "freshMin": FRESH_MS / MINUTE },
         "sinceStart": {
             "itemsStored": st.items_stored, "storiesMade": st.stories_made, "storiesClassified": st.stories_classified,
-            "eventsOpened": st.events_opened, "eventsConfirmed": st.events_confirmed,
+            "eventsOpened": st.events_opened, "eventsConfirmed": st.events_confirmed, "earlyAlertsSent": st.early_alerts_sent,
         },
         "storiesInMemory": news.stories.lock().unwrap().len(),
         "macro": news.wm.as_ref().and_then(WorldMonitor::context),
@@ -1804,5 +1982,81 @@ mod tests {
         let live = format_alert(NewsMode::On, &w, 42_733.4, &tape, Some("Paper Trade: SHORT"), 0, 0);
         assert!(live.starts_with("🔴 News Radar"));
         assert!(live.contains("Paper Trade: SHORT"));
+    }
+
+    #[test]
+    fn breaking_alert_gate_and_pm_shock_formatting() {
+        let mut v = NewsVerdict {
+            model: "j+o".into(),
+            relevance_p: 0.81,
+            direction: "bearish".into(),
+            bull_p: 0.05,
+            bear_p: 0.88,
+            neutral_p: 0.07,
+            magnitude: 3.6,
+            novelty: "new".into(),
+            category: "macro".into(),
+            models_agreed: Some(true),
+        };
+        let direct = vec!["BWEnews (Telegram)".to_string()];
+        // High-impact fresh macro shock passes
+        assert!(should_send_breaking_alert(&v, true, 2 * MINUTE, &direct));
+        // Slow WM lane, stale >20m, PM-only, recap, or disagreed rejected
+        assert!(!should_send_breaking_alert(&v, false, 2 * MINUTE, &direct));
+        assert!(!should_send_breaking_alert(&v, true, 25 * MINUTE, &direct));
+        assert!(!should_send_breaking_alert(&v, true, 2 * MINUTE, &["Polymarket (PM)".to_string()]));
+        v.novelty = "followup".into();
+        assert!(!should_send_breaking_alert(&v, true, 2 * MINUTE, &direct));
+        v.novelty = "new".into();
+        v.models_agreed = Some(false);
+        assert!(!should_send_breaking_alert(&v, true, 2 * MINUTE, &direct));
+        v.models_agreed = Some(true);
+
+        // Security shock passes at 2.7 / 0.55; macro does not
+        v.relevance_p = 0.56;
+        v.magnitude = 2.8;
+        assert!(!should_send_breaking_alert(&v, true, 2 * MINUTE, &direct));
+        v.category = "security".into();
+        assert!(should_send_breaking_alert(&v, true, 2 * MINUTE, &direct));
+
+        let breaking_msg = format_breaking_alert(
+            &["BTC".into(), "ETH".into()],
+            Some(&("BTC".into(), 47_410.5)),
+            &v,
+            "Anthropic AI discovery prompts cryptography vulnerability briefing",
+            &direct,
+            "https://example.com/sec",
+            2 * MINUTE,
+            0,
+            0,
+        );
+        assert!(breaking_msg.starts_with("🚨 [BREAKING] 🔴 News Radar — BTC, ETH · BEARISH (impact 2.8/5 · security)"));
+        assert!(breaking_msg.contains("awaiting tape confirmation"));
+        assert!(breaking_msg.contains("Mark: BTC 47410.5"));
+        assert!(breaking_msg.ends_with("https://example.com/sec"));
+
+        let pm_item = RawItem {
+            lane: "pm",
+            source: "Polymarket (PM)".into(),
+            title: "Polymarket: Fed Jan 2027 hike odds jump +13.0 pts".into(),
+            url: "https://polymarket.com/event/fed-jan-2027".into(),
+            snippet: "Odds jumped".into(),
+            meta_json: Some(json!({
+                "question": "Will the Fed increase interest rates by 25 bps after the January 2027 meeting?",
+                "fromP": 0.15,
+                "toP": 0.28,
+                "deltaPts": 13.0,
+                "windowMin": 15,
+                "spread": 0.01,
+                "depthUsd": 2317.0,
+                "liquidityUsd": 45000.0
+            })),
+            ..RawItem::default()
+        };
+        let pm_msg = format_pm_shock_alert(&pm_item, 0, 0);
+        assert!(pm_msg.starts_with("⚡ [POLYMARKET SHOCK] +13.0 pts in 15m"));
+        assert!(pm_msg.contains("Odds: 15% → 28% · Spread 1.0¢ · Depth $2317 · Liq $45k"));
+        assert!(pm_msg.contains("Shadow shock signal (no paper trade opened)"));
+        assert!(pm_msg.ends_with("https://polymarket.com/event/fed-jan-2027"));
     }
 }
