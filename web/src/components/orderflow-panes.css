@@ -7,6 +7,7 @@
 }
 
 .of-pane {
+  position: relative;
   flex: none;
   display: flex;
   flex-direction: column;
@@ -15,6 +16,21 @@
   color: var(--text);
   font-size: .6875rem;
   user-select: none;
+}
+
+.of-resize {
+  position: absolute;
+  top: -3px;
+  left: 0;
+  right: 0;
+  height: 6px;
+  z-index: 6;
+  cursor: row-resize;
+  transition: background 0.1s;
+}
+.of-resize:hover,
+.of-resize.active {
+  background: color-mix(in oklab, var(--primary) 45%, transparent);
 }
 
 .of-head {

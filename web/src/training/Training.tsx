@@ -353,6 +353,70 @@ export function Training(props: { chart: typeof ChartPanel }) {
   };
   onCleanup(() => clearTimeout(sureTimer));
 
+  // Adjustable Training layout splits (chart vs bottom tabs, right ticket width, optional DOM width).
+  let bodyEl: HTMLDivElement | undefined;
+  const readNum = (k: string, def: number, lo: number, hi: number) => {
+    try {
+      const n = Number(localStorage.getItem(k));
+      return Number.isFinite(n) && n >= lo && n <= hi ? n : def;
+    } catch {
+      return def;
+    }
+  };
+  const saveNum = (k: string, v: number) => {
+    try {
+      localStorage.setItem(k, String(Math.round(v)));
+    } catch {}
+  };
+  const [tabsH, setTabsH] = createSignal(readNum('tradoor:tr-tabs-h', 0, 110, 900));
+  const [ticketW, setTicketW] = createSignal(readNum('tradoor:tr-ticket-w', 280, 220, 460));
+  const [domW, setDomW] = createSignal(readNum('tradoor:tr-dom-w', 320, 220, 560));
+  const [dragAxis, setDragAxis] = createSignal<'' | 'tabs' | 'ticket' | 'dom'>('');
+
+  const dragSplit = (kind: 'tabs' | 'ticket' | 'dom', e: PointerEvent) => {
+    e.preventDefault();
+    const el = e.currentTarget as HTMLElement;
+    el.setPointerCapture(e.pointerId);
+    const rect = bodyEl?.getBoundingClientRect();
+    const startX = e.clientX;
+    const startY = e.clientY;
+    const init =
+      kind === 'tabs'
+        ? tabsH() || Math.round((rect?.height ?? 600) * 0.32)
+        : kind === 'ticket'
+          ? ticketW()
+          : domW();
+    setDragAxis(kind);
+    const move = (ev: PointerEvent) => {
+      if (kind === 'tabs') {
+        const maxH = Math.max(200, Math.round((rect?.height ?? 700) * 0.78));
+        setTabsH(Math.max(110, Math.min(maxH, Math.round(init + (startY - ev.clientY)))));
+      } else if (kind === 'ticket') {
+        setTicketW(Math.max(220, Math.min(460, Math.round(init + (startX - ev.clientX)))));
+      } else {
+        setDomW(Math.max(220, Math.min(560, Math.round(init + (startX - ev.clientX)))));
+      }
+    };
+    const end = () => {
+      el.removeEventListener('pointermove', move);
+      el.removeEventListener('pointerup', end);
+      el.removeEventListener('pointercancel', end);
+      setDragAxis('');
+      if (kind === 'tabs') saveNum('tradoor:tr-tabs-h', tabsH());
+      else if (kind === 'ticket') saveNum('tradoor:tr-ticket-w', ticketW());
+      else saveNum('tradoor:tr-dom-w', domW());
+    };
+    el.addEventListener('pointermove', move);
+    el.addEventListener('pointerup', end);
+    el.addEventListener('pointercancel', end);
+  };
+
+  const popoutTrainingChart = () => {
+    const p = panel();
+    const q = new URLSearchParams({ popout: p.id, market: p.market, tf: p.timeframe });
+    window.open(`${location.pathname}?${q}`, 'tradoor-chart-training', 'popup=yes,width=1280,height=800,resizable=yes');
+  };
+
   return (
     <section class="journal training">
       <header class="jr-head">
@@ -375,6 +439,10 @@ export function Training(props: { chart: typeof ChartPanel }) {
         </Show>
         <span class="grow" />
         <Show when={signedIn()}>
+          <button class="tb" data-tip="Pop out training chart in a new adjustable window" onClick={popoutTrainingChart}>
+            <Icon name="external" size={12} />
+            <span>{tl('Pop out')}</span>
+          </button>
           <button class="tb" classList={{ 'jr-delete': true, sure: sure() }} disabled={busy()} data-tip="Start again at 100,000: open positions and orders go, this run's trades stay in the statistics" onClick={reset}>
             <Icon name="reset" size={12} />
             <span>{sure() ? tl('Reset to 100,000?') : tl('Reset')}</span>
@@ -416,17 +484,60 @@ export function Training(props: { chart: typeof ChartPanel }) {
             </div>
           }
         >
-          <div class="tr-body" classList={{ 'with-dom': domShown() }}>
+          <div
+            ref={bodyEl}
+            class="tr-body"
+            classList={{ 'with-dom': domShown() }}
+            style={{
+              '--tr-tabs-h': tabsH() > 0 ? `${tabsH()}px` : 'minmax(150px, 32%)',
+              '--tr-ticket-w': `${ticketW()}px`,
+              '--tr-dom-w': `${domW()}px`,
+            }}
+          >
             <div class="tr-chart">
               <props.chart panel={panel()} training={{ toolbar, overlay, hover }} />
             </div>
             <Show when={domShown()}>
               <div class="tr-dom">
+                <div
+                  class="tr-vsplit"
+                  classList={{ active: dragAxis() === 'dom' }}
+                  data-tip="Drag to resize DOM · double-click to reset"
+                  onPointerDown={(e) => dragSplit('dom', e)}
+                  onDblClick={() => {
+                    setDomW(320);
+                    saveNum('tradoor:tr-dom-w', 320);
+                  }}
+                />
                 <DomPanel panel={dom} trade={trade} patch={(p) => setDom(p)} />
               </div>
             </Show>
-            <Ticket state={state()} symbol={symbol()} priceOf={priceOf} available={value()?.available ?? 0} decimals={decimals(symbol())} busy={busy()} act={act} error={error()} />
+            <div class="tr-ticket-wrap">
+              <div
+                class="tr-vsplit"
+                classList={{ active: dragAxis() === 'ticket' }}
+                data-tip="Drag to resize order ticket · double-click to reset"
+                onPointerDown={(e) => dragSplit('ticket', e)}
+                onDblClick={() => {
+                  setTicketW(280);
+                  saveNum('tradoor:tr-ticket-w', 280);
+                }}
+              />
+              <Ticket state={state()} symbol={symbol()} priceOf={priceOf} available={value()?.available ?? 0} decimals={decimals(symbol())} busy={busy()} act={act} error={error()} />
+            </div>
             <div class="tr-tabs">
+              <div
+                class="tr-hsplit"
+                classList={{ active: dragAxis() === 'tabs' }}
+                data-tip="Drag to resize chart vs panel · double-click to reset"
+                onPointerDown={(e) => dragSplit('tabs', e)}
+                onDblClick={() => {
+                  setTabsH(0);
+                  try {
+                    localStorage.removeItem('tradoor:tr-tabs-h');
+                  } catch {}
+                }}
+              />
               <Tabs
                 items={[
                   { id: 'positions', label: <>{tl('Positions')} <span class="dim">{state()?.positions.length ?? 0}</span></> },

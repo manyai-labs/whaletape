@@ -66,6 +66,8 @@ const TpoSettings = lazy(() => import('../components/TpoSettings').then((m) => (
 const ReferralDialog = lazy(() => import('../components/Referrals').then((m) => ({ default: m.ReferralDialog })));
 const Journal = lazy(() => import('../journal/Journal').then((m) => ({ default: m.Journal })));
 const Training = lazy(() => import('../training/Training').then((m) => ({ default: m.Training })));
+const PopoutChart = lazy(() => import('../workspace/PopoutChart').then((m) => ({ default: m.PopoutChart })));
+const IS_POPOUT = typeof location !== 'undefined' && new URLSearchParams(location.search).has('popout');
 
 
 function addNear(type: PanelType, zone: DropZone): void {
@@ -546,6 +548,19 @@ export function App() {
   });
 
   return (
+    <Show
+      when={!IS_POPOUT}
+      fallback={
+        <div class="shell popout">
+          <PopoutChart chart={ChartPanel} />
+          <Overlays />
+          <Show when={editing()} keyed>
+            {(e) => <FormulaEditor id={e.id} seed={e.seed} panelId={e.panelId} />}
+          </Show>
+          <Toasts />
+        </div>
+      }
+    >
     <div class="shell">
       <header class="topbar">
         <Brand />
@@ -618,5 +633,6 @@ export function App() {
       </Show>
       <Toasts />
     </div>
+    </Show>
   );
 }

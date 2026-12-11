@@ -80,6 +80,49 @@ function fmtPct(v: number, digits = 3): string {
   return `${v >= 0 ? '+' : ''}${(v * 100).toFixed(digits)}%`;
 }
 
+function usePaneHeight(key: string, def: number, min = 56, max = 420) {
+  const storeKey = `tradoor:of-h:${key}`;
+  const read = () => {
+    try {
+      const n = Number(localStorage.getItem(storeKey));
+      return Number.isFinite(n) && n >= min && n <= max ? n : def;
+    } catch {
+      return def;
+    }
+  };
+  const [h, setH] = createSignal(read());
+  const [dragging, setDragging] = createSignal(false);
+  const save = (v: number) => {
+    try {
+      localStorage.setItem(storeKey, String(Math.round(v)));
+    } catch {}
+  };
+  const onPointerDown = (e: PointerEvent) => {
+    e.preventDefault();
+    const el = e.currentTarget as HTMLElement;
+    el.setPointerCapture(e.pointerId);
+    const startY = e.clientY;
+    const startH = h();
+    setDragging(true);
+    const move = (ev: PointerEvent) => setH(Math.max(min, Math.min(max, Math.round(startH + (startY - ev.clientY)))));
+    const end = () => {
+      el.removeEventListener('pointermove', move);
+      el.removeEventListener('pointerup', end);
+      el.removeEventListener('pointercancel', end);
+      setDragging(false);
+      save(h());
+    };
+    el.addEventListener('pointermove', move);
+    el.addEventListener('pointerup', end);
+    el.addEventListener('pointercancel', end);
+  };
+  const onDblClick = () => {
+    setH(def);
+    save(def);
+  };
+  return { h, dragging, onPointerDown, onDblClick };
+}
+
 function useCanvasGeom(getWrap: () => HTMLDivElement | undefined, getRange: () => SyncRange | null) {
   const [box, setBox] = createSignal({ width: 0, height: 92, padLeft: 0, chartWidth: 0 });
   const [themeTick, setThemeTick] = createSignal(0);
@@ -358,9 +401,11 @@ function NlNsPane(props: { coin: string; stepMs: number; range: SyncRange | null
   });
 
   const latest = () => data()?.points.at(-1);
+  const rz = usePaneHeight('nlns', 92);
 
   return (
     <div class="of-pane">
+      <div class="of-resize" classList={{ active: rz.dragging() }} data-tip="Drag to resize · double-click to reset" onPointerDown={rz.onPointerDown} onDblClick={rz.onDblClick} />
       <div class="of-head">
         <span class="of-title">OI Attribution (NL/NS) · {props.coin}</span>
         <Show when={latest()}>
@@ -384,6 +429,7 @@ function NlNsPane(props: { coin: string; stepMs: number; range: SyncRange | null
       <div
         ref={wrapEl}
         class="of-body"
+        style={{ height: `${rz.h()}px` }}
         onPointerMove={(e) => {
           const rect = e.currentTarget.getBoundingClientRect();
           const { padLeft, plotW } = geom();
@@ -609,9 +655,11 @@ function DepthLtPane(props: { coin: string; stepMs: number; range: SyncRange | n
   });
 
   const latest = () => data()?.points.at(-1);
+  const rz = usePaneHeight('depth', 92);
 
   return (
     <div class="of-pane">
+      <div class="of-resize" classList={{ active: rz.dragging() }} data-tip="Drag to resize · double-click to reset" onPointerDown={rz.onPointerDown} onDblClick={rz.onDblClick} />
       <div class="of-head">
         <span class="of-title">Depth & LT · {props.coin}</span>
         <span class="of-seg">
@@ -655,6 +703,7 @@ function DepthLtPane(props: { coin: string; stepMs: number; range: SyncRange | n
       <div
         ref={wrapEl}
         class="of-body"
+        style={{ height: `${rz.h()}px` }}
         onPointerMove={(e) => {
           const rect = e.currentTarget.getBoundingClientRect();
           const { padLeft, plotW } = geom();
@@ -812,8 +861,11 @@ function SpreadPane(props: { coin: string; stepMs: number; range: SyncRange | nu
     return i !== null && pts && pts[i] ? pts[i]! : null;
   };
 
+  const rz = usePaneHeight('spread', 74);
+
   return (
     <div class="of-pane">
+      <div class="of-resize" classList={{ active: rz.dragging() }} data-tip="Drag to resize · double-click to reset" onPointerDown={rz.onPointerDown} onDblClick={rz.onDblClick} />
       <div class="of-head">
         <span class="of-title">Bid-Ask Spread · {props.coin}</span>
         <span class="of-seg">
@@ -834,6 +886,7 @@ function SpreadPane(props: { coin: string; stepMs: number; range: SyncRange | nu
       <div
         ref={wrapEl}
         class="of-body compact"
+        style={{ height: `${rz.h()}px` }}
         onPointerMove={(e) => {
           const rect = e.currentTarget.getBoundingClientRect();
           const { padLeft, plotW } = geom();
@@ -1000,8 +1053,11 @@ function SizeFlowPane(props: { coin: string; stepMs: number; range: SyncRange | 
     return i !== null && pts && pts[i] ? pts[i]! : null;
   };
 
+  const rz = usePaneHeight('sizeflow', 92);
+
   return (
     <div class="of-pane">
+      <div class="of-resize" classList={{ active: rz.dragging() }} data-tip="Drag to resize · double-click to reset" onPointerDown={rz.onPointerDown} onDblClick={rz.onDblClick} />
       <div class="of-head">
         <span class="of-title">Size-Tiered Flow · {props.coin}</span>
         <span class="of-seg">
@@ -1024,6 +1080,7 @@ function SizeFlowPane(props: { coin: string; stepMs: number; range: SyncRange | 
       <div
         ref={wrapEl}
         class="of-body"
+        style={{ height: `${rz.h()}px` }}
         onPointerMove={(e) => {
           const rect = e.currentTarget.getBoundingClientRect();
           const { padLeft, plotW } = geom();
@@ -1232,8 +1289,11 @@ function FundingPane(props: { coin: string; range: SyncRange | null; onClose(): 
     return idx >= 0 ? comp[idx]! : null;
   });
 
+  const rz = usePaneHeight('funding', 74);
+
   return (
     <div class="of-pane">
+      <div class="of-resize" classList={{ active: rz.dragging() }} data-tip="Drag to resize · double-click to reset" onPointerDown={rz.onPointerDown} onDblClick={rz.onDblClick} />
       <div class="of-head">
         <span class="of-title">Funding (8h) · {props.coin}</span>
         <Show when={latestComp()}>
@@ -1264,6 +1324,7 @@ function FundingPane(props: { coin: string; range: SyncRange | null; onClose(): 
       <div
         ref={wrapEl}
         class="of-body compact"
+        style={{ height: `${rz.h()}px` }}
         onPointerMove={(e) => {
           const rect = e.currentTarget.getBoundingClientRect();
           const { padLeft, plotW } = geom();
@@ -1385,8 +1446,11 @@ function TradeCountPane(props: { coin: string; stepMs: number; range: SyncRange 
     return { p: pts[i]!, sigma: Number.isFinite(sig) ? sig : null };
   };
 
+  const rz = usePaneHeight('trades', 74);
+
   return (
     <div class="of-pane">
+      <div class="of-resize" classList={{ active: rz.dragging() }} data-tip="Drag to resize · double-click to reset" onPointerDown={rz.onPointerDown} onDblClick={rz.onDblClick} />
       <div class="of-head">
         <span class="of-title">Order / Trade Count · {props.coin}</span>
         <Show when={data()?.points.at(-1)}>
@@ -1399,6 +1463,7 @@ function TradeCountPane(props: { coin: string; stepMs: number; range: SyncRange 
       <div
         ref={wrapEl}
         class="of-body compact"
+        style={{ height: `${rz.h()}px` }}
         onPointerMove={(e) => {
           const rect = e.currentTarget.getBoundingClientRect();
           const { padLeft, plotW } = geom();
@@ -1539,8 +1604,11 @@ function BarAnalysisPane(props: { coin: string; stepMs: number; range: SyncRange
     }
   });
 
+  const rz = usePaneHeight('bar-table', 96, 72, 320);
+
   return (
     <div class="of-pane">
+      <div class="of-resize" classList={{ active: rz.dragging() }} data-tip="Drag to resize · double-click to reset" onPointerDown={rz.onPointerDown} onDblClick={rz.onDblClick} />
       <div class="of-head">
         <span class="of-title">Bar Analysis · {props.coin}</span>
         <span class="of-meta">Buy / Sell / Total / Delta / Delta%</span>
@@ -1548,7 +1616,7 @@ function BarAnalysisPane(props: { coin: string; stepMs: number; range: SyncRange
           ✕
         </button>
       </div>
-      <div ref={wrapEl} class="of-body table">
+      <div ref={wrapEl} class="of-body table" style={{ height: `${rz.h()}px` }}>
         <canvas ref={canvasEl} class="of-canvas" />
         <Show when={(data()?.points.length ?? 0) === 0}>
           <div class="of-empty">Recording per-bar flow statistics for {props.coin}…</div>

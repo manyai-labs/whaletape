@@ -302,13 +302,24 @@ function SplitView(props: { node: SplitNode }) {
     gutter.addEventListener('pointercancel', end);
   };
 
+  const equalize = () => {
+    const n = props.node.children.length;
+    if (n > 1) update((d) => setSizes(d, props.node.id, Array(n).fill(1 / n)));
+  };
+
   return (
     <div ref={el} class={`split ${props.node.dir}`}>
       <For each={props.node.children}>
         {(child, i) => (
           <>
             <Show when={i() > 0}>
-              <div class="gutter" classList={{ active: active() === i() - 1 }} onPointerDown={(e) => startDrag(i() - 1, e)} />
+              <div
+                class="gutter"
+                classList={{ active: active() === i() - 1 }}
+                data-tip="Drag to resize · double-click to equalize"
+                onPointerDown={(e) => startDrag(i() - 1, e)}
+                onDblClick={equalize}
+              />
             </Show>
             <div class="cell" style={{ flex: `${sizes()[i()] ?? 1} 1 0` }}>
               <NodeView node={child} />
@@ -411,6 +422,21 @@ function TabsView(props: { node: TabsNode }) {
           <button class="iconbtn" data-tip="Split down" onClick={() => addHere(active()?.type ?? 'chart', 'bottom')}>
             <Icon name="splitDown" size={12} />
           </button>
+          <Show when={active()?.type === 'chart'}>
+            <button
+              class="iconbtn"
+              data-tip="Pop out chart in a new adjustable window"
+              onClick={() => {
+                const p = active();
+                if (!p) return;
+                const q = new URLSearchParams({ popout: p.id, market: marketOf(p), tf: timeframeOf(p) });
+                if (p.link) q.set('link', p.link);
+                window.open(`${location.pathname}?${q}`, `tradoor-chart-${p.id}`, 'popup=yes,width=1280,height=800,resizable=yes');
+              }}
+            >
+              <Icon name="external" size={12} />
+            </button>
+          </Show>
           <Show when={adding()}>
             <div class="menu" style={{ right: '0', top: '21px' }} onPointerDown={(e) => e.stopPropagation()}>
               <For each={PANEL_TYPES}>

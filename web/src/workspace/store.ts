@@ -151,6 +151,19 @@ function stepCharts(key: 'market' | 'timeframe', value: string): void {
   });
 }
 
+const popCh =
+  typeof window !== 'undefined' && typeof document !== 'undefined' && typeof BroadcastChannel !== 'undefined'
+    ? new BroadcastChannel('tradoor-popout')
+    : null;
+if (popCh && !new URLSearchParams(window.location?.search ?? '').has('popout')) {
+  popCh.onmessage = (e: MessageEvent<{ link?: LinkColor; market?: string; timeframe?: string }>) => {
+    const m = e.data;
+    if (!m?.link || !doc.links[m.link]) return;
+    if (m.market && doc.links[m.link].market !== m.market) setDoc('links', m.link, 'market', m.market);
+    if (m.timeframe && doc.links[m.link].timeframe !== m.timeframe) setDoc('links', m.link, 'timeframe', m.timeframe);
+  };
+}
+
 export function setPanelMarket(id: string, market: string): void {
   const p = doc.panels[id];
   if (!p && detached[id]) {
@@ -160,6 +173,7 @@ export function setPanelMarket(id: string, market: string): void {
   if (!p || marketOf(p) === market) return;
   if (doc.sync.symbol && p.type === 'chart') {
     stepCharts('market', market);
+    if (p.link) popCh?.postMessage({ link: p.link, market });
     touched();
     return;
   }
@@ -167,6 +181,7 @@ export function setPanelMarket(id: string, market: string): void {
     if (p.link) setDoc('links', p.link, 'market', market);
     setDoc('panels', id, 'market', market);
   });
+  if (p.link) popCh?.postMessage({ link: p.link, market });
   touched();
 }
 
@@ -179,6 +194,7 @@ export function setPanelTimeframe(id: string, timeframe: string): void {
   if (!p || timeframeOf(p) === timeframe) return;
   if (doc.sync.interval && p.type === 'chart') {
     stepCharts('timeframe', timeframe);
+    if (p.link) popCh?.postMessage({ link: p.link, timeframe });
     touched();
     return;
   }
@@ -186,6 +202,7 @@ export function setPanelTimeframe(id: string, timeframe: string): void {
     if (p.link) setDoc('links', p.link, 'timeframe', timeframe);
     setDoc('panels', id, 'timeframe', timeframe);
   });
+  if (p.link) popCh?.postMessage({ link: p.link, timeframe });
   touched();
 }
 

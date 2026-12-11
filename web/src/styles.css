@@ -177,10 +177,16 @@ button:has(> svg) > span, .venue-name, .sig-score .div { text-box: trim-both cap
 .split { display: flex; flex: 1; min-width: 0; min-height: 0; }
 .split.column { flex-direction: column; }
 .cell { position: relative; display: flex; min-width: 0; min-height: 0; }
-.gutter { flex: 0 0 4px; z-index: 2; transition: background 0.1s; }
+.gutter { position: relative; flex: 0 0 6px; z-index: 2; transition: background 0.1s; }
+.gutter::after { content: ''; position: absolute; border-radius: 2px; background: transparent; transition: background 0.12s; }
 .split.row > .gutter { cursor: col-resize; }
+.split.row > .gutter::after { top: 50%; left: 2px; width: 2px; height: 28px; transform: translateY(-50%); }
 .split.column > .gutter { cursor: row-resize; }
-.gutter:hover, .gutter.active { background: color-mix(in oklab, var(--primary) 40%, transparent); }
+.split.column > .gutter::after { left: 50%; top: 2px; height: 2px; width: 28px; transform: translateX(-50%); }
+.gutter:hover, .gutter.active { background: color-mix(in oklab, var(--primary) 35%, transparent); }
+.gutter:hover::after, .gutter.active::after { background: var(--primary); }
+.shell.popout { display: flex; flex-direction: column; width: 100vw; height: 100dvh; overflow: hidden; }
+.popout-chart { flex: 1; display: flex; min-width: 0; min-height: 0; }
 .tabs { position: relative; display: flex; flex-direction: column; flex: 1; min-width: 0; min-height: 0; border: 1px solid var(--border); background: var(--surface); }
 .tabs.focused { border-color: color-mix(in oklab, var(--primary) 40%, var(--border)); }
 .tabstrip { display: flex; align-items: stretch; flex: 0 0 22px; height: 22px; background: var(--surface-2); border-bottom: 1px solid var(--border); min-width: 0; }
@@ -1829,12 +1835,16 @@ textarea.jr-in { resize: vertical; line-height: 1.5; }
 /* Training: the chart, the order ticket beside it and the account's tabs under it; stacked on a phone. */
 .training .tr-worth { display: flex; flex-wrap: wrap; gap: 2px 14px; padding-left: 8px; font-size: .6875rem; }
 .training .tr-worth .dim { margin-right: 4px; font-size: .625rem; }
-.tr-body { display: grid; flex: 1; min-height: 0; grid-template-columns: minmax(0, 1fr) 280px; grid-template-rows: minmax(0, 1fr) minmax(150px, 32%); grid-template-areas: 'chart ticket' 'tabs ticket'; }
+.tr-body { display: grid; flex: 1; min-height: 0; grid-template-columns: minmax(0, 1fr) var(--tr-ticket-w, 280px); grid-template-rows: minmax(0, 1fr) var(--tr-tabs-h, minmax(150px, 32%)); grid-template-areas: 'chart ticket' 'tabs ticket'; }
 .tr-chart { grid-area: chart; display: flex; min-width: 0; min-height: 0; border-bottom: 1px solid var(--border); }
-.tr-body.with-dom { grid-template-columns: minmax(0, 1fr) minmax(300px, 26%) 280px; grid-template-areas: 'chart dom ticket' 'tabs dom ticket'; }
-.tr-dom { grid-area: dom; display: flex; min-width: 0; min-height: 0; border-left: 1px solid var(--border); }
+.tr-body.with-dom { grid-template-columns: minmax(0, 1fr) var(--tr-dom-w, minmax(300px, 26%)) var(--tr-ticket-w, 280px); grid-template-areas: 'chart dom ticket' 'tabs dom ticket'; }
+.tr-dom { position: relative; grid-area: dom; display: flex; min-width: 0; min-height: 0; border-left: 1px solid var(--border); }
 .dom-coin { padding: 0 4px; font-weight: 700; }
-.tr-ticket { grid-area: ticket; display: flex; flex-direction: column; gap: 9px; min-height: 0; padding: 10px; overflow-y: auto; border-left: 1px solid var(--border); background: var(--surface); font-size: .6875rem; }
+.tr-ticket-wrap { position: relative; grid-area: ticket; display: flex; min-width: 0; min-height: 0; }
+.tr-ticket { flex: 1; display: flex; flex-direction: column; gap: 9px; min-width: 0; min-height: 0; padding: 10px; overflow-y: auto; border-left: 1px solid var(--border); background: var(--surface); font-size: .6875rem; }
+.tr-hsplit { position: absolute; top: -3px; left: 0; right: 0; height: 6px; z-index: 6; cursor: row-resize; transition: background 0.1s; }
+.tr-vsplit { position: absolute; top: 0; bottom: 0; left: -3px; width: 6px; z-index: 6; cursor: col-resize; transition: background 0.1s; }
+.tr-hsplit:hover, .tr-hsplit.active, .tr-vsplit:hover, .tr-vsplit.active { background: color-mix(in oklab, var(--primary) 45%, transparent); }
 .tr-price { display: flex; align-items: baseline; justify-content: space-between; font-size: .9375rem; font-weight: 600; }
 .tr-price .tr-coin { color: var(--muted); font-size: .6875rem; font-weight: 500; }
 .tr-types, .tr-steps { padding: 0; }
@@ -1848,7 +1858,7 @@ textarea.jr-in { resize: vertical; line-height: 1.5; }
 .tr-sides button:disabled { opacity: 0.45; }
 .tr-buy { background: var(--bull); }
 .tr-sell { background: var(--bear); }
-.tr-tabs { grid-area: tabs; display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+.tr-tabs { position: relative; grid-area: tabs; display: flex; flex-direction: column; min-width: 0; min-height: 0; }
 .tr-tab { flex: 1; min-height: 0; overflow: auto; }
 .tr-tab .jr-empty { margin: 20px auto; }
 .tr-table { min-width: 0; }

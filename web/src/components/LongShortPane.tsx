@@ -139,6 +139,45 @@ export default function LongShortPane(props: LongShortPaneProps) {
   });
   const [themeTick, setThemeTick] = createSignal(0);
   const [retryTick, setRetryTick] = createSignal(0);
+  const LS_H_KEY = 'tradoor:ls-h';
+  const readLsH = () => {
+    try {
+      const n = Number(localStorage.getItem(LS_H_KEY));
+      return Number.isFinite(n) && n >= 64 && n <= 380 ? n : 92;
+    } catch {
+      return 92;
+    }
+  };
+  const [paneH, setPaneH] = createSignal(readLsH());
+  const [resizing, setResizing] = createSignal(false);
+  const saveLsH = (v: number) => {
+    try {
+      localStorage.setItem(LS_H_KEY, String(Math.round(v)));
+    } catch {}
+  };
+  const startResize = (e: PointerEvent) => {
+    e.preventDefault();
+    const el = e.currentTarget as HTMLElement;
+    el.setPointerCapture(e.pointerId);
+    const startY = e.clientY;
+    const startH = paneH();
+    setResizing(true);
+    const move = (ev: PointerEvent) => setPaneH(Math.max(64, Math.min(380, Math.round(startH + (startY - ev.clientY)))));
+    const end = () => {
+      el.removeEventListener('pointermove', move);
+      el.removeEventListener('pointerup', end);
+      el.removeEventListener('pointercancel', end);
+      setResizing(false);
+      saveLsH(paneH());
+    };
+    el.addEventListener('pointermove', move);
+    el.addEventListener('pointerup', end);
+    el.addEventListener('pointercancel', end);
+  };
+  const resetResize = () => {
+    setPaneH(92);
+    saveLsH(92);
+  };
 
   let wrapEl: HTMLDivElement | undefined;
   let canvasEl: HTMLCanvasElement | undefined;
@@ -563,6 +602,7 @@ export default function LongShortPane(props: LongShortPaneProps) {
 
   return (
     <section class="ls-pane" aria-label="Long/Short Ratio">
+      <div class="ls-resize" classList={{ active: resizing() }} data-tip="Drag to resize · double-click to reset" onPointerDown={startResize} onDblClick={resetResize} />
       <header class="ls-head">
         <span class="ls-title">Long/Short Ratio</span>
         <Show when={coin()}>
@@ -627,6 +667,7 @@ export default function LongShortPane(props: LongShortPaneProps) {
 
       <div
         class="ls-canvas-wrap"
+        style={{ height: `${paneH()}px` }}
         ref={wrapEl}
         onPointerMove={onPointerMove}
         onPointerLeave={() => setHover(null)}

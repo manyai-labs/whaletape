@@ -1,6 +1,7 @@
 /* Lazy styles for Top-Trader Long/Short Ratio sub-pane (LongShortPane.tsx). */
 
 .ls-pane {
+  position: relative;
   flex: none;
   display: flex;
   flex-direction: column;
@@ -9,6 +10,21 @@
   color: var(--text);
   font-size: .6875rem;
   user-select: none;
+}
+
+.ls-resize {
+  position: absolute;
+  top: -3px;
+  left: 0;
+  right: 0;
+  height: 6px;
+  z-index: 6;
+  cursor: row-resize;
+  transition: background 0.1s;
+}
+.ls-resize:hover,
+.ls-resize.active {
+  background: color-mix(in oklab, var(--primary) 45%, transparent);
 }
 
 .ls-head {
