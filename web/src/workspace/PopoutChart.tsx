@@ -4,46 +4,18 @@
  */
 import { createEffect, onCleanup } from 'solid-js';
 import type { ChartPanel } from '../panels/ChartPanel';
-import { symbolOf } from '../lib/markets';
-import { tfLabel } from '../lib/timeframes';
-import { bareChart, LINK_COLORS, type ChartPanelState, type LinkColor } from './model';
+import { POPOUT_ID, popoutTitle, resolvePopoutPanel } from './popout-model';
 import { detached, doc, focusPanel, holdDetached, setPanelMarket, setPanelTimeframe } from './store';
 
-const POPOUT_ID = 'popout-chart';
-
-function parseLink(raw: string | null): LinkColor | null {
-  return raw && (LINK_COLORS as readonly string[]).includes(raw) ? (raw as LinkColor) : null;
-}
-
-function initialPanel(): { panel: ChartPanelState; link: LinkColor | null } {
-  const sp = new URLSearchParams(location.search);
-  const srcId = sp.get('popout') ?? '';
-  const market = sp.get('market') || undefined;
-  const timeframe = sp.get('tf') || undefined;
-  const link = parseLink(sp.get('link'));
-  const src = doc.panels[srcId];
-  const base: ChartPanelState =
-    src?.type === 'chart'
-      ? {
-          ...structuredClone(src),
-          id: POPOUT_ID,
-          link: null,
-          market: market ?? src.market,
-          timeframe: timeframe ?? src.timeframe,
-        }
-      : { ...bareChart({ market, timeframe }), id: POPOUT_ID, link: null };
-  return { panel: base, link };
-}
-
 export function PopoutChart(props: { chart: typeof ChartPanel }) {
-  const { panel: seed, link } = initialPanel();
+  const { panel: seed, link } = resolvePopoutPanel(location.search, doc.panels);
   holdDetached(seed);
   focusPanel(POPOUT_ID);
   const panel = () => detached[POPOUT_ID] ?? seed;
 
   createEffect(() => {
     const p = panel();
-    document.title = `${symbolOf(p.market)} ${tfLabel(p.timeframe)} — Tradoor`;
+    document.title = popoutTitle(p.market, p.timeframe);
   });
 
   // Two-way link-group sync with main workspace window (same origin).

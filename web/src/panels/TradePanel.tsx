@@ -21,7 +21,6 @@ import { catalog } from '../lib/api';
 import { symbolOf } from '../lib/markets';
 import { readJson, writePref } from '../lib/prefs';
 import { toast } from '../lib/toasts';
-import { AccountsView } from '../trade/AccountsView';
 import { ALGO_KINDS, AlgoForm, type AlgoKind } from '../trade/AlgoForm';
 import { Basket, Hedge } from '../trade/Basket';
 import { ConditionsEditor, useConditions } from '../trade/Conditions';

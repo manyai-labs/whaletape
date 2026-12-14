@@ -984,7 +984,10 @@ type SoundPlace = 'alerts' | 'liquidations' | 'trades';
 /** What a place's preview plays: a buy then a sell, or a long then a short closed out, at ten times the smallest size. */
 function preview(place: SoundPlace): void {
   const use = soundPrefs()[place];
-  if (place === 'alerts') return playSound(use.sound, use.volume);
+  if (place === 'alerts') {
+    playSound(use.sound, use.volume);
+    return;
+  }
   const min = (use as SizedUse).minUsd;
   const shape = place === 'trades' ? tradeShape : liquidationShape;
   playSound(use.sound, use.volume, shape(min * 10, min, place === 'trades'));

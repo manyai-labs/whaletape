@@ -64,6 +64,10 @@ jobs:
         working-directory: web
         run: deno task check
 
+      - name: Web lint
+        working-directory: web
+        run: deno task lint
+
       - name: Web tests
         working-directory: web
         run: deno task test
@@ -108,7 +112,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: Apply all SQL migrations (V1..V58) & test decision schema
+      - name: Apply all SQL migrations (V1..V67) & test desk schemas
         run: cargo test -p tradoor-server --locked db_migrations_and_decision_eval_schema_apply_cleanly -- --ignored --nocapture
 
       - name: Run Postgres server integration tests

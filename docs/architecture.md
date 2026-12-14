@@ -731,6 +731,21 @@ frees a dropped one lazily, so a context per mount blanks charts after a few tab
 switches. A hidden chart is not drawn but keeps its bars and streams, and shows
 again at once.
 
+## Desk & Intelligence Engines (WhaleTape)
+
+Alongside the core charting engine, `bins/server` runs six modular intelligence and paper-desk engines backed by PostgreSQL migrations `V1..V67`:
+
+- **Whale Watcher & Orderflow (`whales.rs`, `whale_onchain.rs`, `whale_perp_dex.rs`, `whale_hl.rs`, `long_short.rs`):** Aggregates cross-venue prints, sweeps, orderbook walls/spoofs, liquidations, keyless BTC/EVM CEX flows, Hyperliquid/GMX v2/Lighter/Drift perp DEX trades, and multi-venue Long/Short ratios. Streams live via `/api/whales/live` SSE and persists to `whale_event` (7-day retention).
+- **News Radar (`news.rs`, `news_feeds.rs`, `news_telegram.rs`, `news_hn.rs`, `news_polymarket.rs`, `news_wm.rs`):** Polls RSS/Atom feeds (with fallback URLs, empty-feed classification, and exponential backoff), public Telegram channels, Hacker News, Polymarket odds shocks, and macro/stablecoin telemetry. Clusters items into `news_story`, runs LLM classification with hourly token/call budgets, opens `news_event_eval` watch windows for tape confirmation, sends denial follow-up and stablecoin depeg alerts, and exposes `/api/news/stories`, `/api/news/status`, `/api/news/eval`, and `/api/news/events` (drawn as `t0` chart pins in `WhaleChart.tsx`).
+- **System-1 Decision Gate & LLM Router (`llm.rs`, `decisions.rs`, `whale_visual.rs`):** Multi-provider LLM router (`auto` failover with 60-minute billing/auth cooldown) powering deterministic + ensemble signal gating (`off|shadow|gate`), bounded-window outcome grading (`whale_decision_eval`), and 3-hour heatmap multimodal visual verification (`POST /api/whales/visual/verify`).
+- **Paper Risk Engine & AI Trader (`paper_trades.rs`, `ai_trader.rs`, `daily_report.rs`):** Epoch-anchored directional paper engine (`whale_paper_trade`) with Binance VIP-0 fees/slippage, archetype quarantine (`passive_absorption` and `macro` news routed to `risk_mult = 0.0` shadow telemetry by default), +1.0R stop-lock (`be_lock`) on `gate_alert`/`ai`, hourly `ai_trader` reflection & trade sheets, and daily desk digests (`/api/daily-report`).
+- **Paper Market Maker (`market_maker.rs`):** Runs `fixed`, `stoikov` (GLFT vol-scaled), and `flow` (defensive asymmetric widen + whale/BTC contagion defense, non-chasing) across BTC/ETH/SOL on Binance USD-M Futures WebSockets (with 25s ping/pong keepalive), 500ms default refresh, emergency adverse-drift retreat, VIP-0 vs 0-fee dual accounting, staged unwind state machine, and 1s/10s/60s markouts (`mm_fill`, `mm_risk_state`).
+- **Operations, Auth, MCP & Live Execution (`retention.rs`, `presence.rs`, `whale_brief.rs`, `live_exec.rs`):**
+  - Hourly DB retention cleaner (`retention.rs`) pruning aged `mm_fill`, `news_item`, `whale_decision_eval`, `ai_trade_decision`, and `whale_paper_trade` rows while preserving all open trades and active-epoch records.
+  - Operator/admin guards (`require_operator_auth`, `require_strict_admin_auth`, `require_desk_read_auth`) protecting cost-incurring, private, and execution routes on proxied hosts, plus desk health telemetry in `/api/admin/status` (`/online.html`).
+  - Read-only Streamable HTTP MCP JSON-RPC 2.0 server (`/api/mcp`) with 12 tools covering whale context, confluence, slicers, levels, OI/NLNS, funding/liq map, recent events, News Radar, paper trades, AI trader, market maker, and daily digest.
+  - Strictly opt-in micro-capital execution adapter (`live_exec.rs`, default `TRADOOR_LIVE_EXEC=off`) supporting `dry_run`, `testnet`, and explicit-confirmation `live` modes with hard USD notional/daily-loss caps, exchange-side `STOP_MARKET` protection, position reconciliation, and an instant kill switch (`/api/live-exec/kill` and Telegram `/kill`).
+
 ## Why these choices
 
 - **WebGL2 written by hand, not wgpu.** Measured on this renderer: 11 KB gzip

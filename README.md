@@ -66,6 +66,13 @@
 - Synchronized to the active chart's visible `{from, to}` time window and plot width as you pan or zoom.
 - Aggregates account and position long/short ratios across **Binance**, **Bybit**, **OKX**, and **Bitget** via `/api/long-short`.
 
+### News Radar, System-1 Decision Gate &amp; Desk Engines
+- **News Radar (`bins/server/src/news.rs`):** Multi-lane ingest (fast RSS/Atom feeds with automatic fallback &amp; exponential backoff, public Telegram channels, Hacker News, Polymarket real-time odds shocks, and macro/stablecoin depeg context), story clustering, LLM direction/magnitude classification, tape confirmation (`t0` pins drawn directly on charts), denial follow-up alerts, and an automated 15m/1h/4h/24h outcome scorecard.
+- **System-1 Decision Gate &amp; Visual Verify (`bins/server/src/decisions.rs`):** Deterministic orderflow confluence paired with an optional multi-provider LLM ensemble (Claude / OpenAI / OpenRouter / Venice / Gemini / Ollama with automatic 60-minute billing/auth cooldown) plus on-demand 3-hour heatmap multimodal verification (`/api/whales/visual/verify`).
+- **Paper Trading &amp; Paper Market Making (`paper_trades.rs`, `ai_trader.rs`, `market_maker.rs`):** Epoch-anchored directional paper risk engine (with VIP-0 fee/slippage accounting, archetype quarantine, and +1.0R profit-lock stops), hourly AI paper trader, and three side-by-side paper market-making engines (`fixed`, `stoikov`, `flow`) running on BTC/ETH/SOL with 500ms refresh, asymmetric adverse-drift retreat, and 1s/10s/60s markout grading.
+- **Telegram Desk &amp; Native MCP:** Interactive Telegram commands (`/brief`, `/scan`, `/levels`, `/eval`, `/mm`, `/ai`, `/watch`, `/model`, `/kill`, `/help`) plus a 12-tool read-only Streamable HTTP MCP server at `/api/mcp`.
+- **Opt-In Micro-Capital Execution Adapter (`live_exec.rs`):** Strictly disabled by default (`TRADOOR_LIVE_EXEC=off`); supports `dry_run`, `testnet`, and explicit-confirmation `live` execution with hard per-order/total/daily-loss caps, mandatory exchange-side `STOP_MARKET` protection, position reconciliation, and an instant kill switch (`/api/live-exec/kill` &amp; Telegram `/kill`).
+
 ---
 
 ## Features
@@ -136,10 +143,10 @@ cd web && deno install && deno task dev   # http://127.0.0.1:5173
 
 Markets are written `venue:SYMBOL`, for example `binance-perp:BTCUSDT`. Markets not backfilled still chart directly from each exchange's REST API.
 
-**Tests &amp; bundle checks:**
+**Tests, lint &amp; bundle checks:**
 ```sh
 cargo test --workspace --exclude tradoor-wasm --locked
-cd web && deno task check && deno task test && deno task build && deno task size
+cd web && deno task check && deno task lint && deno task test && deno task build && deno task size
 ```
 
 **Keys:** `a–z` symbol · `← →` timeframe · `/` or `Ctrl K` commands · `?` help · `Esc` cancel · `Delete` remove a drawing.
@@ -214,6 +221,8 @@ Migrations run automatically when the server starts. Without Docker, `deploy/sys
 - **`TRADOOR_ADMIN_KEY`** (server `.env`, `openssl rand -hex 32`): Opens `/online.html` status page with active readers, server load, Frost Script moderation, and announcements.
 - **`TRADOOR_TELEGRAM_TOKEN`**: Enables Telegram sign-in and price/signal alert delivery.
 - **`TRADOOR_WHALE_COINS` / `TRADOOR_WHALE_ONCHAIN` / `TRADOOR_WHALE_PERP_DEX`**: Tune watched whale coins and Track 2 background scanners.
+- **`TRADOOR_PRIVATE_DESK`** (`false` by default): Require operator auth on read-only desk dashboards (`/api/ai-trader`, `/api/market-maker`, `/api/paper-trades`, `/api/news/status`) on proxied hosts.
+- **`TRADOOR_RETENTION_*` &amp; `scripts/backup-postgres.sh`**: Automatic PostgreSQL table retention (preserving open paper trades and active epochs) plus daily `pg_dump` backup/restore tooling (`deploy/systemd/tradoor-backup.timer`).
 - **Analytics:** None bundled by default.
 
 </details>
@@ -223,6 +232,7 @@ Migrations run automatically when the server starts. Without Docker, `deploy/sys
 ## Security
 
 - **Sessions:** Telegram sign-in issues a random token; the server stores only its hash. `/signout` revokes every session.
+- **Operator &amp; Desk Guards:** Cost-incurring LLM endpoints (`/api/whales/ai/ask`, `/api/whales/decisions/test`, `/api/whales/visual/verify`), private reports/MCP (`/api/daily-report`, `/api/ai-trader/sheet`, `/api/mcp`), and live-execution controls require operator/admin authentication on proxied public hosts (`TRADOOR_DECISION_ADMIN_TOKEN`, `TRADOOR_ADMIN_KEY`, or a linked Telegram/Discord session).
 - **Rate limits:** Per-IP and per-endpoint token buckets, including dedicated limits for Whale Watcher, Long/Short, and exchange relays (`bins/server/src/limits.rs`).
 - **Relay:** Market-data HTTPS only, no redirects.
 - **Database:** Parameterized queries throughout.

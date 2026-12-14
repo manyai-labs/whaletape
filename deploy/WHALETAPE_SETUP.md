@@ -73,7 +73,11 @@ WhaleTape uses Telegram **long polling**, so Telegram alerts work identically on
 
 ## 3. Connect External LLM Clients via Native MCP (`/api/mcp`)
 
-WhaleTape exposes a strictly **read-only Streamable HTTP MCP JSON-RPC 2.0** server at `/api/mcp` with 7 tools (`get_market_brief`, `scan_confluence`, `list_active_slicers`, `get_whale_levels`, `get_oi_nlns`, `get_funding_and_liq_map`, `get_recent_whale_events`):
+WhaleTape exposes a strictly **read-only Streamable HTTP MCP JSON-RPC 2.0** server at `/api/mcp` with **12 tools**:
+- Whale &amp; orderflow: `get_market_brief`, `scan_confluence`, `list_active_slicers`, `get_whale_levels`, `get_oi_nlns`, `get_funding_and_liq_map`, `get_recent_whale_events`
+- Desk &amp; intelligence: `get_news_radar`, `get_paper_trades`, `get_ai_trader`, `get_market_maker`, `get_daily_report`
+
+On proxied public hosts, `/api/mcp` requires operator authentication (`Authorization: Bearer <TRADOOR_DECISION_ADMIN_TOKEN or TRADOOR_ADMIN_KEY>` or a linked session). Localhost loopback clients work without extra headers:
 
 ```json
 {
@@ -107,7 +111,8 @@ You can also click **Copy MCP URL** in the Whales panel **`CTX`** drawer.
    - Generate secrets: `openssl rand -hex 24` for `POSTGRES_PASSWORD`, `openssl rand -hex 32` for `TRADOOR_ADMIN_KEY`.
    - Set `TRADOOR_SITE_URL=https://your-domain.com` (adds clickable chart deep-links in Telegram alerts).
    - Set `TRADOOR_TELEGRAM_TOKEN=...`, optional `TRADOOR_LLM_*` keys, and optional System-1 Decision API settings (`TRADOOR_DECISION_MODE=shadow`, `TRADOOR_JEV_API_KEY=...`, `TRADOOR_DECISION_ADMIN_TOKEN=...`).
-   - Linked Telegram chats support interactive Q&A plus `/brief`, `/scan`, `/levels`, `/eval` (alias `/stats`), `/watch`, `/model`, `/clear`, and `/help`.
+   - Set `TRADOOR_PRIVATE_DESK=true` if you want read-only desk panels (`/api/ai-trader`, `/api/market-maker`, `/api/paper-trades`, `/api/news/status`) gated behind operator auth on public hosts.
+   - Linked Telegram chats support interactive Q&A plus `/brief`, `/scan`, `/levels`, `/eval` (alias `/stats`), `/mm`, `/ai`, `/watch`, `/model`, `/kill`, `/clear`, and `/help`.
 3. **Build & start containers:**
    ```bash
    docker build -t tradoor:latest .
@@ -115,8 +120,10 @@ You can also click **Copy MCP URL** in the Whales panel **`CTX`** drawer.
    docker compose up -d
    ```
    - `postgres` runs PostgreSQL 18 on the internal Compose network only.
-   - `server` applies all SQL migrations automatically on startup (`V1..V58`, including `whale_decision_eval`) and binds `127.0.0.1:8080`.
+   - `server` applies all SQL migrations automatically on startup (`V1..V67`, including `whale_decision_eval`, News Radar, AI Trader, Paper Risk, and Market Maker tables) and binds `127.0.0.1:8080`.
    - `web` copies the precompressed static frontend (`br` + `gz`) into `/var/www/tradoor/web` for nginx.
+   - Backups: install `deploy/systemd/tradoor-backup.service` and `deploy/systemd/tradoor-backup.timer` (powered by `scripts/backup-postgres.sh`, supporting both local `pg_dump` and Docker Compose backups + `--restore <file>`).
+   - Live execution (`TRADOOR_LIVE_EXEC`): defaults to `off` (strictly paper-only). Only enable `dry_run`, `testnet`, or `live` (requires `TRADOOR_LIVE_CONFIRM=I_ACCEPT_REAL_LOSSES` plus explicit strategy allowlist and notional/daily-loss caps) once paper metrics justify micro-capital deployment. Use `POST /api/live-exec/kill` or Telegram `/kill` as an immediate emergency stop.
 4. **Configure nginx + Cloudflare origin lock-down + TLS:**
    ```bash
    sudo cp deploy/nginx/tradoor.conf /etc/nginx/sites-available/tradoor

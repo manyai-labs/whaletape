@@ -8,6 +8,7 @@
     "build": "vite build",
     "preview": "vite preview",
     "check": "tsc --noEmit",
+    "lint": "biome lint src",
     "test": "deno test --quiet --allow-read=src/wasm",
     "size": "size-limit"
   },

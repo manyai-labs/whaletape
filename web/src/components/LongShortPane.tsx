@@ -20,6 +20,7 @@ import {
   type LongShortResponse,
   type LongShortVenue,
 } from '../lib/long-short';
+import { dragPaneHeight, formatRatio, parseStoredPaneHeight } from '../lib/pane-sizing';
 import './long-short.css';
 
 export interface LongShortPaneProps {
@@ -81,11 +82,6 @@ function colorLuminance(color: string): number | null {
   return null;
 }
 
-function formatRatio(r: number): string {
-  if (!Number.isFinite(r)) return '—';
-  return r >= 10 ? r.toFixed(1) : r.toFixed(2);
-}
-
 function formatPct(r: number): string {
   return `${(r * 100).toFixed(1)}%`;
 }
@@ -142,8 +138,7 @@ export default function LongShortPane(props: LongShortPaneProps) {
   const LS_H_KEY = 'tradoor:ls-h';
   const readLsH = () => {
     try {
-      const n = Number(localStorage.getItem(LS_H_KEY));
-      return Number.isFinite(n) && n >= 64 && n <= 380 ? n : 92;
+      return parseStoredPaneHeight(localStorage.getItem(LS_H_KEY), 92, 64, 380);
     } catch {
       return 92;
     }
@@ -162,7 +157,7 @@ export default function LongShortPane(props: LongShortPaneProps) {
     const startY = e.clientY;
     const startH = paneH();
     setResizing(true);
-    const move = (ev: PointerEvent) => setPaneH(Math.max(64, Math.min(380, Math.round(startH + (startY - ev.clientY)))));
+    const move = (ev: PointerEvent) => setPaneH(dragPaneHeight(startH, startY, ev.clientY, 64, 380));
     const end = () => {
       el.removeEventListener('pointermove', move);
       el.removeEventListener('pointerup', end);

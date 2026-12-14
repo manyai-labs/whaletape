@@ -34,6 +34,7 @@ import {
   type SyncRange,
 } from '../lib/microstructure';
 import { formatClock } from '../lib/timezone';
+import { dragPaneHeight, formatSignedPct, parseStoredPaneHeight } from '../lib/pane-sizing';
 import './orderflow-panes.css';
 
 export interface OrderflowDockProps {
@@ -77,15 +78,14 @@ function fmtSignedUsd(v: number): string {
 }
 
 function fmtPct(v: number, digits = 3): string {
-  return `${v >= 0 ? '+' : ''}${(v * 100).toFixed(digits)}%`;
+  return formatSignedPct(v, digits);
 }
 
 function usePaneHeight(key: string, def: number, min = 56, max = 420) {
   const storeKey = `tradoor:of-h:${key}`;
   const read = () => {
     try {
-      const n = Number(localStorage.getItem(storeKey));
-      return Number.isFinite(n) && n >= min && n <= max ? n : def;
+      return parseStoredPaneHeight(localStorage.getItem(storeKey), def, min, max);
     } catch {
       return def;
     }
@@ -104,7 +104,7 @@ function usePaneHeight(key: string, def: number, min = 56, max = 420) {
     const startY = e.clientY;
     const startH = h();
     setDragging(true);
-    const move = (ev: PointerEvent) => setH(Math.max(min, Math.min(max, Math.round(startH + (startY - ev.clientY)))));
+    const move = (ev: PointerEvent) => setH(dragPaneHeight(startH, startY, ev.clientY, min, max));
     const end = () => {
       el.removeEventListener('pointermove', move);
       el.removeEventListener('pointerup', end);
