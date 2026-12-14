@@ -172,6 +172,21 @@ impl AiTrader {
         }
     }
 
+    /// Lightweight in-memory status snapshot for `/api/admin/status`.
+    pub fn health_summary(&self) -> Value {
+        let st = self.stats.lock().unwrap_or_else(|e| e.into_inner());
+        json!({
+            "mode": self.mode.as_str(),
+            "liveBudget": ai_live_budget(),
+            "coins": self.coins,
+            "checks": st.checks,
+            "trades": st.trades,
+            "skips": st.skips,
+            "failures": st.failures,
+            "lastCheckAt": st.last_check_at,
+        })
+    }
+
     fn take_budget(&self, now: i64) -> bool {
         let mut calls = self.calls.lock().unwrap();
         while calls.front().is_some_and(|t| now - *t >= HOUR) {
@@ -773,7 +788,12 @@ impl LeanStats {
 }
 
 /// `GET /api/ai-trader?hours=&coin=&limit=`: status, recent checks, and the paper scorecard of AI trades next to the others.
-pub async fn get_ai_trader(State(state): State<AppState>, Query(q): Query<AiQuery>) -> ApiResult<Json<Value>> {
+pub async fn get_ai_trader(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    Query(q): Query<AiQuery>,
+) -> ApiResult<Json<Value>> {
+    crate::decisions::require_desk_read_auth(&state, &headers, "read AI trader data").await?;
     let ai = &state.ai_trader;
     let hours = q.hours.unwrap_or(24 * 7).clamp(1, 24 * 90);
     let limit = q.limit.unwrap_or(50).clamp(1, 300);
@@ -897,7 +917,12 @@ pub async fn get_ai_trader(State(state): State<AppState>, Query(q): Query<AiQuer
 }
 
 /// `GET /api/ai-trader/sheet?coin=`: the signal sheet the models would read now.
-pub async fn get_sheet(State(state): State<AppState>, Query(q): Query<AiQuery>) -> ApiResult<Json<Value>> {
+pub async fn get_sheet(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    Query(q): Query<AiQuery>,
+) -> ApiResult<Json<Value>> {
+    crate::decisions::require_operator_auth(&state, &headers, "read AI trader signal sheets").await?;
     let coin = q.coin.as_deref().map(str::trim).unwrap_or("BTC").to_ascii_uppercase();
     if !crate::whales::valid_coin(&coin) {
         return Err(ApiError::bad_request("invalid coin"));

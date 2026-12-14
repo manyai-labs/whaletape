@@ -8,20 +8,21 @@
 # and only a commit already on main is taken, so a stolen key can do no more than
 # deploy tradoor again at a commit of main.
 set -euo pipefail
-REPO=tradoor-terminal/tradoor
-IMAGE=ghcr.io/$REPO
-DIR=/var/www/tradoor
+REPO="${TRADOOR_REPO:-manyai-labs/whaletape}"
+IMAGE="ghcr.io/${REPO,,}"
+DIR="${TRADOOR_DIR:-/var/www/tradoor}"
+ALLOWED_SITE_RE="${TRADOOR_ALLOWED_SITE_RE:-^https://[A-Za-z0-9.-]+\.[A-Za-z]{2,}$}"
 
 # Through the key the words come in SSH_ORIGINAL_COMMAND; run by hand, as arguments.
 read -r -a words <<< "${SSH_ORIGINAL_COMMAND:-$*}"
 if [ "${words[0]:-}" = /usr/local/bin/tradoor-deploy ] || [ "${words[0]:-}" = tradoor-deploy ]; then words=("${words[@]:1}"); fi
 sha=${words[0]:-}
-user=${words[1]:-tradoor}
+user=${words[1]:-whaletape}
 site=${words[2]:-}
 if ! [[ $sha =~ ^[0-9a-f]{40}$ ]]; then echo "usage: tradoor-deploy <commit, 40 hex> [registry user] [https://site]" >&2; exit 2; fi
-if ! [[ $user =~ ^[A-Za-z0-9][A-Za-z0-9-]{0,38}$ ]]; then user=tradoor; fi
-# Telegram messages link to it, so only tradoor's own addresses.
-if [ -n "$site" ] && ! [[ $site =~ ^https://(tradoorterminal\.com|tradoor\.rsalianto\.com)$ ]]; then echo "not tradoor's address: $site" >&2; exit 2; fi
+if ! [[ $user =~ ^[A-Za-z0-9][A-Za-z0-9-]{0,38}$ ]]; then user=whaletape; fi
+# Telegram messages link to it, so only a bare HTTPS origin matching ALLOWED_SITE_RE.
+if [ -n "$site" ] && ! [[ $site =~ $ALLOWED_SITE_RE ]]; then echo "invalid site origin: $site" >&2; exit 2; fi
 
 # A commit pushed to a fork is reachable by the same URLs, so ask GitHub whether
 # this one is on main: "identical" or "behind" main is.

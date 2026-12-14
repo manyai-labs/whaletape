@@ -145,7 +145,7 @@ impl Presence {
     }
 
     /// Whether `headers` carry the key: false when there is none to carry.
-    fn admits(&self, headers: &HeaderMap) -> bool {
+    pub fn admits(&self, headers: &HeaderMap) -> bool {
         let Some(key) = &self.key else { return false };
         let given = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer ")).unwrap_or("");
         same(given.as_bytes(), key.as_bytes())
@@ -265,6 +265,26 @@ pub async fn status(State(state): State<AppState>, headers: HeaderMap) -> Respon
         let s = p.status();
         json!({ "max": s.max_size, "open": s.size, "inUse": s.size.saturating_sub(s.available), "waiting": s.waiting })
     };
+    let liq_retrying: Vec<String> = state
+        .liquidations
+        .as_ref()
+        .map(|l| {
+            l.states()
+                .into_iter()
+                .filter(|v| v.state != "connected" && v.error.is_some())
+                .map(|v| v.venue.to_string())
+                .collect()
+        })
+        .unwrap_or_default();
+    let desk = json!({
+        "llm": state.llm.provider_statuses(),
+        "decisions": state.decisions.status_json(),
+        "news": state.news.health_summary(),
+        "aiTrader": state.ai_trader.health_summary(),
+        "marketMaker": state.market_maker.health_summary(),
+        "liveExec": state.live_exec.health_summary(),
+        "liqRetrying": liq_retrying,
+    });
     let body = json!({
         "now": now,
         "users": { "online": counts.online, "signedIn": signed_in, "last15m": counts.recent, "today": counts.today, "peakToday": peak.0, "peakAt": peak.1, "history": history, "sampleMs": SAMPLE_MS },
@@ -273,6 +293,7 @@ pub async fn status(State(state): State<AppState>, headers: HeaderMap) -> Respon
         "discord": discord,
         "push": push,
         "scripts": scripts,
+        "desk": desk,
         "server": {
             "version": env!("CARGO_PKG_VERSION"),
             "startedAt": presence.started,

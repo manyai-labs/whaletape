@@ -143,7 +143,7 @@ fn mm_line(s: &Value) -> String {
 /// Paper market-making bots: per-strategy VIP-0 & zero-fee PnL split, risk/unwind state, beta-delta, 24h fills, and markouts.
 async fn market_maker_section(state: &AppState) -> Vec<String> {
     let q = crate::market_maker::MmQuery { hours: Some(24) };
-    let Ok(Json(v)) = crate::market_maker::get_market_maker(State(state.clone()), Query(q)).await else {
+    let Ok(Json(v)) = crate::market_maker::get_market_maker(State(state.clone()), axum::http::HeaderMap::new(), Query(q)).await else {
         return vec!["⚖️ Market maker: not available".into()];
     };
     let on = v["on"].as_bool().unwrap_or(false);
@@ -303,8 +303,8 @@ fn ai_mode_label(mode: &str, risk: &Value) -> String {
 /// AI checks of the last 24h, leans over 7 days, and the paper scorecard per source.
 async fn ai_section(state: &AppState) -> Vec<String> {
     let q = |hours| crate::ai_trader::AiQuery { hours: Some(hours), coin: None, limit: Some(1) };
-    let day = crate::ai_trader::get_ai_trader(State(state.clone()), Query(q(24))).await;
-    let week = crate::ai_trader::get_ai_trader(State(state.clone()), Query(q(24 * 7))).await;
+    let day = crate::ai_trader::get_ai_trader(State(state.clone()), axum::http::HeaderMap::new(), Query(q(24))).await;
+    let week = crate::ai_trader::get_ai_trader(State(state.clone()), axum::http::HeaderMap::new(), Query(q(24 * 7))).await;
     let (Ok(Json(day)), Ok(Json(week))) = (day, week) else {
         return vec!["🤖 AI trader: not available".into()];
     };
@@ -375,7 +375,11 @@ pub async fn build(state: &AppState) -> String {
 }
 
 /// `GET /api/daily-report`: the report text as it would be sent now.
-pub async fn get_daily_report(State(state): State<AppState>) -> ApiResult<Json<Value>> {
+pub async fn get_daily_report(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+) -> ApiResult<Json<Value>> {
+    crate::decisions::require_operator_auth(&state, &headers, "read the daily desk report").await?;
     Ok(Json(json!({ "text": build(&state).await, "now": now_ms() })))
 }
 

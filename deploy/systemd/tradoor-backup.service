@@ -1,0 +1,12 @@
+[Unit]
+Description=WhaleTape PostgreSQL daily compressed backup
+After=network-online.target docker.service
+
+[Service]
+Type=oneshot
+EnvironmentFile=-/var/www/tradoor/.env
+Environment=TRADOOR_BACKUP_DIR=/var/backups/tradoor
+Environment=TRADOOR_BACKUP_KEEP_DAYS=14
+ExecStart=/var/www/tradoor/scripts/backup-postgres.sh
+NoNewPrivileges=true
+PrivateTmp=true
