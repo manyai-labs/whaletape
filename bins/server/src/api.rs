@@ -51,6 +51,8 @@ pub struct AppState {
     pub news: Arc<crate::news::News>,
     pub ai_trader: Arc<crate::ai_trader::AiTrader>,
     pub market_maker: Arc<crate::market_maker::MarketMaker>,
+    /// Opt-in micro-capital live execution adapter (strictly `off` by default).
+    pub live_exec: Arc<crate::live_exec::LiveExecutor>,
     /// Event-driven multi-pillar confluence alert tracker & ring buffer.
     pub confluence_alerts: Arc<whale_alerts::ConfluenceAlerts>,
     /// Absent when no Telegram bot token was given.
@@ -247,6 +249,8 @@ pub fn router(state: AppState, data_dir: PathBuf, web_dir: Option<PathBuf>) -> R
         .route("/market-maker", get(crate::market_maker::get_market_maker))
         .route("/ai-trader/sheet", get(crate::ai_trader::get_sheet))
         .route("/daily-report", get(crate::daily_report::get_daily_report))
+        .route("/live-exec/status", get(crate::live_exec::get_status))
+        .route("/live-exec/kill", axum::routing::post(crate::live_exec::post_kill))
         .route("/whales/visual/heatmap.png", get(heatmap_vision::get_heatmap_png))
         .route("/whales/visual/verify", axum::routing::post(decisions::post_visual_verify))
         .route("/whales/positions", get(whale_positions))

@@ -34,6 +34,7 @@ mod import;
 mod indices;
 mod journal;
 mod limits;
+mod live_exec;
 mod llm;
 mod long_short;
 mod messenger;
@@ -57,6 +58,7 @@ mod push;
 mod scripts;
 mod username;
 mod relay;
+mod retention;
 mod rule_watch;
 mod research;
 mod session;
@@ -541,6 +543,7 @@ async fn main() -> anyhow::Result<()> {
             confluence_alerts.load(&pool).await;
             let market_maker = market_maker::MarketMaker::new(&cli.market_maker, cli.market_maker_daily_loss_usd);
             market_maker.start(work.clone(), doh.clone(), confluence_alerts.clone());
+            let live_exec = live_exec::LiveExecutor::from_env();
             let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
             let state = api::AppState {
                 econ,
@@ -555,6 +558,7 @@ async fn main() -> anyhow::Result<()> {
                 news,
                 ai_trader,
                 market_maker,
+                live_exec,
                 confluence_alerts,
                 telegram,
                 discord,
@@ -582,6 +586,8 @@ async fn main() -> anyhow::Result<()> {
             news::spawn(state.clone());
             ai_trader::spawn(state.clone());
             daily_report::spawn(state.clone(), daily_report::parse_schedule(&cli.daily_report, cli.daily_report_hour_utc));
+            retention::spawn(state.work.clone(), state.market_maker.epoch_ms());
+            state.live_exec.clone().spawn_reconcile_loop();
             let app = api::router(state, cli.data_dir.clone(), cli.web_dir.clone());
             let listener = tokio::net::TcpListener::bind(cli.bind).await.with_context(|| format!("binding {}", cli.bind))?;
             tracing::info!(addr = %cli.bind, "listening");
