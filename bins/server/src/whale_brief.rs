@@ -1195,6 +1195,62 @@ pub fn mcp_tools_schema() -> Value {
                     "limit": { "type": "integer", "minimum": 1, "maximum": 100, "description": "Max events returned (default 25)." }
                 }
             }
+        },
+        {
+            "name": "get_news_radar",
+            "description": "Get graded breaking crypto/macro/security stories from News Radar, plus optional lane health (RSS, Telegram, Hacker News, Polymarket CLOB shocks, World Monitor) and 7-day hit-rate scorecard.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "coin": { "type": "string", "description": "Optional base asset filter (e.g. BTC, ETH, SOL)." },
+                    "minScore": { "type": "integer", "minimum": 0, "maximum": 100, "description": "Minimum story score 0..100 (default 20)." },
+                    "hours": { "type": "integer", "minimum": 1, "maximum": 720, "description": "Lookback hours (default 24)." },
+                    "includeStatus": { "type": "boolean", "description": "Include live lane health, Polymarket odds/shocks, and LLM budget (default true)." },
+                    "includeEval": { "type": "boolean", "description": "Include News Radar graded scorecard (default false)." }
+                }
+            }
+        },
+        {
+            "name": "get_paper_trades",
+            "description": "Get directional shadow paper-trade scorecards (gate_alert, news, news_only, ai) with honest Binance VIP-0 net-of-cost R, win rates, open positions, and cross-track portfolio risk/drawdown state.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "hours": { "type": "integer", "minimum": 1, "maximum": 2160, "description": "Lookback window in hours (default 168)." },
+                    "coin": { "type": "string", "description": "Optional coin filter." },
+                    "source": { "type": "string", "description": "Optional source filter (gate_alert, ai, news, news_only)." }
+                }
+            }
+        },
+        {
+            "name": "get_ai_trader",
+            "description": "Get AI paper trader status (probation vs live budget), recent Jev + OpenAI consensus picks, 7d lean hit-rate calibration, open AI trades, and optional live signal sheet for a coin.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "hours": { "type": "integer", "minimum": 1, "maximum": 2160, "description": "Lookback hours (default 168)." },
+                    "coin": { "type": "string", "description": "Optional coin filter (also selects coin for includeSheet)." },
+                    "includeSheet": { "type": "boolean", "description": "Include the live text signal sheet the AI reads (default false)." }
+                }
+            }
+        },
+        {
+            "name": "get_market_maker",
+            "description": "Get live paper market-making status across fixed, stoikov, and flow strategies on BTC/ETH/SOL: VIP-0 and zero-fee PnL, spread edge, 1s/10s/60s markouts, breakeven fee bps, beta-delta exposure, and risk/unwind state.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "hours": { "type": "integer", "minimum": 1, "maximum": 2160, "description": "Markout/fill window in hours (default 24)." }
+                }
+            }
+        },
+        {
+            "name": "get_daily_report",
+            "description": "Get the full daily desk digest covering top graded news, AI trader checks and leans, whale alerts with news alignment, directional paper scorecards, and paper market-making performance.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {}
+            }
         }
     ])
 }
@@ -1366,13 +1422,87 @@ async fn call_mcp_tool(state: &AppState, name: &str, args: &Value) -> Result<(St
             });
             Ok((serde_json::to_string_pretty(&res).unwrap_or_default(), res))
         }
+        "get_news_radar" => {
+            let coin = parse_coin_arg(args, false)?;
+            let min_score = args.get("minScore").and_then(Value::as_i64).unwrap_or(20).clamp(0, 100) as i32;
+            let hours = args.get("hours").and_then(Value::as_i64).unwrap_or(24).clamp(1, 24 * 30);
+            let include_status = args.get("includeStatus").and_then(Value::as_bool).unwrap_or(true);
+            let include_eval = args.get("includeEval").and_then(Value::as_bool).unwrap_or(false);
+            let q = crate::news::NewsQuery {
+                coin: coin.clone(),
+                since: None,
+                limit: Some(50),
+                hours: Some(hours),
+                min_score: Some(min_score),
+            };
+            let stories = crate::news::get_stories(State(state.clone()), Query(q))
+                .await
+                .map(|Json(v)| v)
+                .map_err(|e| e.1)?;
+            let mut out = json!({ "stories": stories["stories"], "now": stories["now"] });
+            if include_status {
+                if let Ok(Json(st)) = crate::news::get_status(State(state.clone()), axum::http::HeaderMap::new()).await {
+                    out["status"] = st;
+                }
+            }
+            if include_eval {
+                let eq = crate::news::NewsQuery { coin, since: None, limit: None, hours: Some(hours.max(168)), min_score: None };
+                if let Ok(Json(ev)) = crate::news::get_eval(State(state.clone()), Query(eq)).await {
+                    out["eval"] = ev;
+                }
+            }
+            Ok((serde_json::to_string_pretty(&out).unwrap_or_default(), out))
+        }
+        "get_paper_trades" => {
+            let hours = args.get("hours").and_then(Value::as_i64).unwrap_or(168).clamp(1, 24 * 90);
+            let coin = parse_coin_arg(args, false)?;
+            let source = args.get("source").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+            let q = crate::paper_trades::PaperQuery { hours: Some(hours), coin, source };
+            let Json(res) = crate::paper_trades::get_paper_trades(State(state.clone()), axum::http::HeaderMap::new(), Query(q))
+                .await
+                .map_err(|e| e.1)?;
+            Ok((serde_json::to_string_pretty(&res).unwrap_or_default(), res))
+        }
+        "get_ai_trader" => {
+            let hours = args.get("hours").and_then(Value::as_i64).unwrap_or(168).clamp(1, 24 * 90);
+            let coin = parse_coin_arg(args, false)?;
+            let include_sheet = args.get("includeSheet").and_then(Value::as_bool).unwrap_or(false);
+            let q = crate::ai_trader::AiQuery { hours: Some(hours), coin: coin.clone(), limit: Some(30) };
+            let Json(mut res) = crate::ai_trader::get_ai_trader(State(state.clone()), axum::http::HeaderMap::new(), Query(q))
+                .await
+                .map_err(|e| e.1)?;
+            if include_sheet {
+                let sq = crate::ai_trader::AiQuery { hours: None, coin: Some(coin.unwrap_or_else(|| "BTC".into())), limit: None };
+                if let Ok(Json(sh)) = crate::ai_trader::get_sheet(State(state.clone()), axum::http::HeaderMap::new(), Query(sq)).await {
+                    res["liveSheet"] = sh;
+                }
+            }
+            Ok((serde_json::to_string_pretty(&res).unwrap_or_default(), res))
+        }
+        "get_market_maker" => {
+            let hours = args.get("hours").and_then(Value::as_i64).unwrap_or(24).clamp(1, 24 * 90);
+            let q = crate::market_maker::MmQuery { hours: Some(hours) };
+            let Json(res) = crate::market_maker::get_market_maker(State(state.clone()), axum::http::HeaderMap::new(), Query(q))
+                .await
+                .map_err(|e| e.1)?;
+            Ok((serde_json::to_string_pretty(&res).unwrap_or_default(), res))
+        }
+        "get_daily_report" => {
+            let text = crate::daily_report::build(state).await;
+            let res = json!({ "text": text, "now": now_ms() });
+            Ok((text, res))
+        }
         other => Err(format!("unknown MCP tool: {other}")),
     }
 }
 
 /// `GET /api/mcp`: discovery metadata so humans or clients browsing the URL see available tools.
-pub async fn mcp_info() -> Json<Value> {
-    Json(json!({
+pub async fn mcp_info(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+) -> ApiResult<Json<Value>> {
+    crate::decisions::require_operator_auth(&state, &headers, "inspect the MCP endpoint").await?;
+    Ok(Json(json!({
         "name": SERVER_NAME,
         "version": env!("CARGO_PKG_VERSION"),
         "protocolVersion": MCP_PROTOCOL_VERSION,
@@ -1380,11 +1510,18 @@ pub async fn mcp_info() -> Json<Value> {
         "readOnly": true,
         "endpoint": "/api/mcp",
         "tools": mcp_tools_schema(),
-    }))
+    })))
 }
 
 /// `POST /api/mcp`: stateless Streamable HTTP MCP JSON-RPC 2.0 handler.
-pub async fn mcp_rpc(State(state): State<AppState>, Json(req): Json<RpcRequest>) -> Response {
+pub async fn mcp_rpc(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    Json(req): Json<RpcRequest>,
+) -> Response {
+    if let Err(err) = crate::decisions::require_operator_auth(&state, &headers, "call MCP tools").await {
+        return err.into_response();
+    }
     // Notifications have no `id` and expect 202 Accepted with empty body per MCP spec.
     if req.id.is_none() || req.method.starts_with("notifications/") {
         return StatusCode::ACCEPTED.into_response();
@@ -1402,7 +1539,7 @@ pub async fn mcp_rpc(State(state): State<AppState>, Json(req): Json<RpcRequest>)
                     "name": SERVER_NAME,
                     "version": env!("CARGO_PKG_VERSION"),
                 },
-                "instructions": "Read-only crypto market microstructure intelligence from WhaleTape (Whale Watcher, TWAP slicers, Whale Buy/Sell VWAP, Spot/Perp tiered CVD, NL/NS OI attribution, ±X% depth percentiles, cross-exchange 8h funding rates, 24h OI-by-Price buildup zones, ±25% Standing Liquidation Map clusters, Hyperliquid whale positions/orders, and on-chain CEX flows). Start with scan_confluence, get_market_brief, or get_funding_and_liq_map."
+                "instructions": "Read-only crypto orderflow, news, and quant desk intelligence from WhaleTape: Whale Watcher microstructure (get_market_brief, scan_confluence, list_active_slicers, get_whale_levels, get_oi_nlns, get_funding_and_liq_map, get_recent_whale_events), News Radar & Polymarket shocks (get_news_radar), directional paper trades (get_paper_trades), AI paper trader (get_ai_trader), paper market making (get_market_maker), and the full daily digest (get_daily_report)."
             }),
         ),
         "ping" => rpc_ok(id, json!({})),
@@ -1557,10 +1694,19 @@ mod tests {
     fn brief_markdown_and_mcp_tool_schema_are_well_formed() {
         let tools = mcp_tools_schema();
         let arr = tools.as_array().expect("tools schema array");
-        assert_eq!(arr.len(), 7);
-        assert!(arr.iter().any(|t| t["name"] == "get_market_brief"));
-        assert!(arr.iter().any(|t| t["name"] == "scan_confluence"));
-        assert!(arr.iter().any(|t| t["name"] == "get_funding_and_liq_map"));
+        assert_eq!(arr.len(), 12);
+        for name in [
+            "get_market_brief",
+            "scan_confluence",
+            "get_funding_and_liq_map",
+            "get_news_radar",
+            "get_paper_trades",
+            "get_ai_trader",
+            "get_market_maker",
+            "get_daily_report",
+        ] {
+            assert!(arr.iter().any(|t| t["name"] == name), "missing MCP tool {name}");
+        }
 
         let sample = json!({
             "coin": "BTC",

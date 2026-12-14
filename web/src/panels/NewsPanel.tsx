@@ -5,8 +5,9 @@
  * trader: each check both models made, the trades it opened (paper only), and its scorecard
  * next to the other paper-trade sources.
  */
-import { createSignal, For, onCleanup, Show } from 'solid-js';
-import { api, errorText, type AiDecision, type AiTraderData, type NewsStory, type PaperReportSummary } from '../lib/api';
+import { createSignal, For, Match, onCleanup, Show, Switch } from 'solid-js';
+import { errorText, type AiDecision, type NewsStory, type PaperReportSummary } from '../lib/api';
+import { deskApi, summarizeFeedHealth } from '../lib/desk-api';
 import { formatHm } from '../lib/timezone';
 import type { NewsPanelState } from '../workspace/model';
 import { patchPanel } from '../workspace/store';
@@ -15,6 +16,9 @@ import { Segmented, Tabs } from '../components/controls';
 
 const NEWS_EVERY_MS = 30_000;
 const AI_EVERY_MS = 60_000;
+const STATUS_EVERY_MS = 30_000;
+
+type NewsViewTab = 'news' | 'ai' | 'status' | 'digest';
 
 const age = (ms: number) => {
   const m = Math.max(0, Math.round(ms / 60_000));
@@ -28,7 +32,16 @@ const prob = (v: number | null | undefined) => (v === null || v === undefined ? 
 const withSide = (dir: string | null, v: number | null | undefined) => (v === null || v === undefined ? null : dir === 'bearish' ? -v : v);
 
 export function NewsPanel(props: { panel: NewsPanelState }) {
-  const tab = () => props.panel.tab;
+  const [extraTab, setExtraTab] = createSignal<'status' | 'digest' | null>(null);
+  const tab = (): NewsViewTab => extraTab() ?? props.panel.tab;
+  const setTab = (t: NewsViewTab) => {
+    if (t === 'news' || t === 'ai') {
+      setExtraTab(null);
+      patchPanel(props.panel.id, { tab: t });
+    } else {
+      setExtraTab(t);
+    }
+  };
   return (
     <div class="panelcol nw">
       <div class="toolbar">
@@ -36,14 +49,27 @@ export function NewsPanel(props: { panel: NewsPanelState }) {
           items={[
             { id: 'news', label: tl('News'), tip: 'Important stories with their score' },
             { id: 'ai', label: tl('AI trades'), tip: 'The AI paper trader: its picks and results. Paper only, no real orders.' },
+            { id: 'status', label: tl('Lanes & Eval'), tip: 'News Radar lane health, Polymarket shocks, LLM budget, and graded scorecard' },
+            { id: 'digest', label: tl('Digest'), tip: 'Live daily desk report across news, AI, whales, paper trades, and MM' },
           ]}
           value={tab()}
-          onChange={(t) => patchPanel(props.panel.id, { tab: t })}
+          onChange={setTab}
         />
       </div>
-      <Show when={tab() === 'news'} fallback={<AiView />}>
-        <NewsView panel={props.panel} />
-      </Show>
+      <Switch fallback={<NewsView panel={props.panel} />}>
+        <Match when={tab() === 'news'}>
+          <NewsView panel={props.panel} />
+        </Match>
+        <Match when={tab() === 'ai'}>
+          <AiView />
+        </Match>
+        <Match when={tab() === 'status'}>
+          <StatusEvalView />
+        </Match>
+        <Match when={tab() === 'digest'}>
+          <DigestView />
+        </Match>
+      </Switch>
     </div>
   );
 }
@@ -80,7 +106,7 @@ function usePoll<T>(load: () => Promise<T>, every: number) {
 
 function NewsView(props: { panel: NewsPanelState }) {
   const min = () => props.panel.minScore;
-  const { data, error, again } = usePoll(() => api.newsStories(min()), NEWS_EVERY_MS);
+  const { data, error, again } = usePoll(() => deskApi.newsStories(min()), NEWS_EVERY_MS);
   const setMin = (v: number) => {
     patchPanel(props.panel.id, { minScore: v });
     queueMicrotask(again);
@@ -218,7 +244,7 @@ function ReportCard(props: { name: string; r: PaperReportSummary; main?: boolean
 }
 
 function AiView() {
-  const { data, error } = usePoll(() => api.aiTrader(168), AI_EVERY_MS);
+  const { data, error } = usePoll(() => deskApi.aiTrader(168), AI_EVERY_MS);
   const [sheet, setSheet] = createSignal<string | null>(null);
   const [sheetCoin, setSheetCoin] = createSignal('');
   const showSheet = async (coin: string) => {
@@ -230,7 +256,7 @@ function AiView() {
     setSheetCoin(coin);
     setSheet(tl('Reading…'));
     try {
-      setSheet((await api.aiSheet(coin)).sheet);
+      setSheet((await deskApi.aiSheet(coin)).sheet);
     } catch (e) {
       setSheet(errorText(e));
     }
@@ -369,6 +395,160 @@ function AiView() {
             </Show>
           </>
         )}
+      </Show>
+    </div>
+  );
+}
+
+function StatusEvalView() {
+  const { data, error, again } = usePoll(
+    async () => {
+      const [status, evalData, events] = await Promise.all([
+        deskApi.newsStatus(),
+        deskApi.newsEval(168),
+        deskApi.newsEvents(72),
+      ]);
+      return { status, evalData, events: events.events };
+    },
+    STATUS_EVERY_MS,
+  );
+
+  return (
+    <div class="nw-list">
+      <Show
+        when={data()}
+        fallback={<div class="empty" classList={{ warn: !!error() }}>{error() ? `${tl('News status not loaded:')} ${error()}` : tl('Reading')}</div>}
+      >
+        {(bundle) => {
+          const st = () => bundle().status;
+          const ev = () => bundle().evalData;
+          const feedHealth = () => summarizeFeedHealth(st().fastLane?.status?.feeds ?? []);
+          const cats = () => Object.entries(ev().byCategory ?? {}).sort((a, b) => (b[1].count ?? 0) - (a[1].count ?? 0));
+          return (
+            <>
+              <div class="nw-status">
+                <span class="nw-tag" classList={{ ok: st().mode !== 'off' }}>
+                  {tl('Mode')}: {st().mode}
+                </span>
+                <span class="num">
+                  LLM {st().llm.usedThisHour}/{st().llm.maxPerHour}/h
+                </span>
+                <span class="num">
+                  RSS {feedHealth().ok}/{st().fastLane?.status?.feeds?.length ?? 0}
+                </span>
+                <span class="num">
+                  PM {st().polymarket?.enabled ? `${st().polymarket?.trackedMarkets ?? 0} mkts` : 'off'}
+                </span>
+                <button class="tb nw-sheetbtn" style={{ 'margin-left': 'auto' }} onClick={() => again()}>
+                  {tl('Refresh')}
+                </button>
+              </div>
+
+              <Show when={feedHealth().failing.length > 0}>
+                <div class="nw-sect">{tl('Failing feeds')}</div>
+                <For each={feedHealth().failing}>
+                  {(f) => (
+                    <div class="nw-trade">
+                      <b>{f.name}</b> <span class="nw-dim">{f.error}</span>
+                    </div>
+                  )}
+                </For>
+              </Show>
+
+              <div class="nw-sect">{tl('News Radar scorecard (7d)')}</div>
+              <div class="nw-cards">
+                <div class="nw-card main">
+                  <b>{tl('Confirmed')}</b>
+                  <span class="num">{ev().confirmed?.count ?? 0}</span>
+                  <span class="num">1h {prob(ev().confirmed?.hitRate1h)}</span>
+                  <span class="num" classList={{ up: (ev().confirmed?.avgDirRet1hPct ?? 0) > 0, down: (ev().confirmed?.avgDirRet1hPct ?? 0) < 0 }}>
+                    {pct(ev().confirmed?.avgDirRet1hPct)}
+                  </span>
+                </div>
+                <Show when={ev().expired}>
+                  {(ex) => (
+                    <div class="nw-card">
+                      <b>{tl('Unconfirmed')}</b>
+                      <span class="num">{ex().count}</span>
+                      <span class="num">1h {prob(ex().hitRate1h)}</span>
+                      <span class="num" classList={{ up: (ex().avgDirRet1hPct ?? 0) > 0, down: (ex().avgDirRet1hPct ?? 0) < 0 }}>
+                        {pct(ex().avgDirRet1hPct)}
+                      </span>
+                    </div>
+                  )}
+                </Show>
+              </div>
+
+              <Show when={cats().length > 0}>
+                <div class="nw-sect">{tl('By category (7d)')}</div>
+                <div class="nw-leans">
+                  <span class="nw-dim">{tl('Category')}</span>
+                  <span class="nw-dim">n</span>
+                  <span class="nw-dim">1h {tl('hit')}</span>
+                  <span class="nw-dim">1h {tl('avg')}</span>
+                  <span class="nw-dim">4h {tl('hit')}</span>
+                  <span class="nw-dim">4h {tl('avg')}</span>
+                  <For each={cats()}>
+                    {([name, b]) => (
+                      <>
+                        <b>{name}</b>
+                        <span class="num">{b.count}</span>
+                        <span class="num">{prob(b.hitRate1h)}</span>
+                        <span class="num" classList={{ up: (b.avgDirRet1hPct ?? 0) > 0, down: (b.avgDirRet1hPct ?? 0) < 0 }}>
+                          {pct(b.avgDirRet1hPct)}
+                        </span>
+                        <span class="num">{prob(b.hitRate4h)}</span>
+                        <span class="num" classList={{ up: (b.avgDirRet4hPct ?? 0) > 0, down: (b.avgDirRet4hPct ?? 0) < 0 }}>
+                          {pct(b.avgDirRet4hPct)}
+                        </span>
+                      </>
+                    )}
+                  </For>
+                </div>
+              </Show>
+
+              <Show when={bundle().events.length > 0}>
+                <div class="nw-sect">{tl('Recent watched & confirmed events (72h)')}</div>
+                <For each={bundle().events.slice(0, 15)}>
+                  {(e) => (
+                    <div class="nw-trade">
+                      <b classList={{ up: e.direction === 'bullish', down: e.direction === 'bearish' }}>
+                        {e.coin} {e.direction === 'bullish' ? '▲' : '▼'}
+                      </b>{' '}
+                      <span class="nw-tag" classList={{ ok: e.tapeConfirmed }}>
+                        {e.category} · {e.tapeConfirmed ? 'confirmed' : e.state}
+                      </span>{' '}
+                      <span class="nw-dim num">
+                        1h {pct(withSide(e.direction, e.ret1hPct))} · 4h {pct(withSide(e.direction, e.ret4hPct))}
+                      </span>
+                      <div class="nw-dim">{e.headline}</div>
+                    </div>
+                  )}
+                </For>
+              </Show>
+            </>
+          );
+        }}
+      </Show>
+    </div>
+  );
+}
+
+function DigestView() {
+  const { data, error, again } = usePoll(() => deskApi.dailyReport(), 5 * 60_000);
+  return (
+    <div class="nw-list">
+      <div class="nw-status">
+        <span class="nw-tag ok">{tl('Daily desk digest')}</span>
+        <button class="tb nw-sheetbtn" style={{ 'margin-left': 'auto' }} onClick={() => again()}>
+          {tl('Refresh')}
+        </button>
+      </div>
+      <Show
+        when={data()}
+        fallback={<div class="empty" classList={{ warn: !!error() }}>{error() ? `${tl('Digest not loaded:')} ${error()}` : tl('Reading')}</div>}
+      >
+        {(d) => <pre class="nw-sheet">{d().text}</pre>}
       </Show>
     </div>
   );

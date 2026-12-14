@@ -12,6 +12,7 @@ import { catalog } from '../lib/api';
 import { useDismiss } from '../lib/dismiss';
 import { ExchangeLogo, exchangeOfVenue } from '../lib/exchanges';
 import { formatPrice, formatTurnover, priceDecimals } from '../lib/format';
+import { deskApi, type VisualVerifyResponse } from '../lib/desk-api';
 import { tl } from '../lib/i18n';
 import { Icon } from '../lib/icons';
 import { isMarket, parseMarket, symbolOf, venueLabel } from '../lib/markets';
@@ -178,6 +179,9 @@ export default function WhalesPanel(props: { panel: WhalesPanelState }) {
   const [aiErr, setAiErr] = createSignal('');
   const [testAlertMsg, setTestAlertMsg] = createSignal('');
   const [testAlertBusy, setTestAlertBusy] = createSignal(false);
+  const [visualBusy, setVisualBusy] = createSignal(false);
+  const [visualRes, setVisualRes] = createSignal<VisualVerifyResponse | null>(null);
+  const [visualErr, setVisualErr] = createSignal('');
   const [aiTab, setAiTab] = createSignal<'chat' | 'eval'>('chat');
   const [evalHours, setEvalHours] = createSignal<24 | 72 | 168>(72);
   const [evalSnap, setEvalSnap] = createSignal<DecisionEvalResponse | null>(null);
@@ -485,6 +489,20 @@ export default function WhalesPanel(props: { panel: WhalesPanelState }) {
       setTestAlertMsg(e instanceof Error ? e.message : 'Test alert failed');
     } finally {
       setTestAlertBusy(false);
+    }
+  };
+
+  const triggerVisualVerify = async () => {
+    if (visualBusy()) return;
+    setVisualBusy(true);
+    setVisualErr('');
+    try {
+      const res = await deskApi.visualVerify(coin(), 180);
+      setVisualRes(res);
+    } catch (e) {
+      setVisualErr(e instanceof Error ? e.message : 'Visual heatmap check failed');
+    } finally {
+      setVisualBusy(false);
     }
   };
 
@@ -1726,9 +1744,20 @@ export default function WhalesPanel(props: { panel: WhalesPanelState }) {
                     ? 'Alerts ✓'
                     : 'TG Unlinked'}
               </span>
+              <Show when={['BTC', 'ETH', 'SOL'].includes(coin())}>
+                <button
+                  class="wh-hl-tab"
+                  style={{ 'margin-left': 'auto' }}
+                  disabled={visualBusy()}
+                  data-tip="Render 3h orderbook heatmap and run multimodal structure & sweep check"
+                  onClick={() => void triggerVisualVerify()}
+                >
+                  {visualBusy() ? 'Checking…' : 'Visual 3h'}
+                </button>
+              </Show>
               <button
                 class="wh-hl-tab"
-                style={{ 'margin-left': 'auto' }}
+                style={{ 'margin-left': ['BTC', 'ETH', 'SOL'].includes(coin()) ? '4px' : 'auto' }}
                 disabled={testAlertBusy()}
                 data-tip="Send a live [TEST] confluence alert to your linked Telegram / Discord / Push"
                 onClick={() => void triggerTestConfluenceAlert()}
@@ -1736,6 +1765,30 @@ export default function WhalesPanel(props: { panel: WhalesPanelState }) {
                 {testAlertBusy() ? 'Sending…' : 'Test Alert'}
               </button>
             </div>
+
+            <Show when={visualErr()}>
+              {(msg) => <div class="wh-ai-note">{msg()}</div>}
+            </Show>
+            <Show when={visualRes()}>
+              {(vr) => (
+                <div class="wh-ctx-card" style={{ 'margin-bottom': '6px' }}>
+                  <div class="wh-ctx-title">
+                    <span>3h Heatmap Vision — {vr().coin}</span>
+                    <button class="wh-hl-tab" onClick={() => setVisualRes(null)}>×</button>
+                  </div>
+                  <div class="wh-ctx-row" style={{ 'font-size': '.61rem' }}>{vr().summary}</div>
+                  <div class="wh-ctx-row dim num" style={{ 'font-size': '.57rem' }}>
+                    <span>Align {vr().visual.structureAlignment.toFixed(2)}/4 · Sweep {Math.round(vr().visual.liquiditySweepDetected * 100)}%</span>
+                    <span>Clean {Math.round(vr().visual.cleanVisualSetup * 100)}% · {vr().visual.latencyMs}ms</span>
+                  </div>
+                  <img
+                    src={`${vr().heatmapUrl}&t=${Date.now()}`}
+                    alt={`${vr().coin} 3h orderbook heatmap`}
+                    style={{ width: '100%', 'border-radius': '3px', 'margin-top': '4px', border: '1px solid var(--border)' }}
+                  />
+                </div>
+              )}
+            </Show>
 
             <Show when={testAlertMsg()}>
               {(msg) => <div class="wh-ai-note">{msg()}</div>}

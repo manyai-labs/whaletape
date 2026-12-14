@@ -839,9 +839,6 @@ export const api = {
     return body ?? { ok: false, db: false };
   },
   /** `fresh`: today read again from Nasdaq, which the server allows once a minute whoever asks. */
-  newsStories: (minScore: number, hours = 24) => json<{ stories: NewsStory[]; now: number }>(`/api/news/stories?minScore=${minScore}&limit=100&since=${Date.now() - hours * 3_600_000}`),
-  aiTrader: (hours = 168) => json<AiTraderData>(`/api/ai-trader?hours=${hours}`),
-  aiSheet: (coin: string) => json<{ coin: string; sheet: string }>(`/api/ai-trader/sheet?coin=${encodeURIComponent(coin)}`),
   econ: (fresh = false) => json<{ events: EconEvent[]; pending: number }>(fresh ? '/api/econ?fresh=1' : '/api/econ'),
   drawings: (market: string, timeframe: string, chart: ChartKind) => json<{ count: number; drawings: Drawing[] }>(`/api/drawings?${scope(market, timeframe, chart)}`),
   createDrawing: (market: string, timeframe: string, chart: ChartKind, input: { kind: string; points: DrawingPoint[]; label?: string; style?: Style }) =>
