@@ -15,7 +15,6 @@ import { api, catalog, errorText, type AlertStyle, type ChartKind, type Drawing,
 import type { DrawingPatch } from '../components/DrawingSettings';
 import { defaultStyle, engineKind, rememberLook, visibleOn, type Style } from '../lib/drawing-style';
 import { before, DrawingHistory, type DrawingChange, type DrawingRef, type Step } from '../lib/drawing-history';
-import { captureChart } from '../lib/capture';
 import { demoRate, forceFlatRenderer } from '../lib/demo';
 import { flowMarks, watchFlowMarks } from '../lib/flow-marks';
 import type { Levels, Minute } from '../lib/footprint';
@@ -25,7 +24,7 @@ import { recordable, recordedMarkets, recorderSettings } from '../lib/fp-setting
 type FpKit = typeof import('../lib/fp-kit');
 import { FOOTPRINT_EXTRAS, FOOTPRINT_MODES } from '../workspace/model';
 import { useDismiss } from '../lib/dismiss';
-import { decimalsOf, formatPrice, formatTurnover, MAX_PRICE_DECIMALS } from '../lib/format';
+import { decimalsOf, formatPrice, MAX_PRICE_DECIMALS } from '../lib/format';
 import type { LastPrice } from '../lib/last-price';
 import { Icon, type IconName } from '../lib/icons';
 import { readPref, writePref } from '../lib/prefs';
@@ -1513,7 +1512,9 @@ export function ChartPanel(props: { panel: ChartPanelState; training?: TrainingC
       time: `${at === null ? '' : 'Replay · '}${formatAlertTime(at ?? Date.now())} ${zoneLabel(timeZone())}`,
       mark: l?.mark ? { x: l.mark.x, y: l.mark.y } : undefined,
     };
-    captureChart(sid, `whaletape ${symbolOf(market())} ${tfLabel(timeframe())} ${formatFileTime(Date.now())}.png`, title, save);
+    void import('../lib/capture').then(({ captureChart }) =>
+      captureChart(sid, `whaletape ${symbolOf(market())} ${tfLabel(timeframe())} ${formatFileTime(Date.now())}.png`, title, save),
+    );
   };
 
   const undo = () => {

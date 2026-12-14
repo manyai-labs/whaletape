@@ -10,6 +10,8 @@ Group=tradoor
 WorkingDirectory=/var/www/tradoor
 EnvironmentFile=/var/www/tradoor/.env
 Environment=TRADOOR_DATA_DIR=/var/www/tradoor/data
+Environment=MALLOC_ARENA_MAX=2
+Environment=TOKIO_WORKER_THREADS=4
 ExecStart=/var/www/tradoor/bin/tradoor-server
 Restart=on-failure
 RestartSec=3

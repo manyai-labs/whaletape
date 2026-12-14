@@ -11,15 +11,20 @@
 //! - **Legacy single-key:**  `TRADOOR_LLM_API_KEY`, `TRADOOR_LLM_MODEL`, `TRADOOR_LLM_BASE_URL`
 //! - **Default selector:**   `TRADOOR_LLM_PROVIDER` (`auto` | `anthropic` | `openai` | `openrouter` | `venice` | `gemini` | `ollama`)
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use tradoor_store::now_ms;
 
 use crate::dns::Doh;
 
 const LLM_TIMEOUT: Duration = Duration::from_secs(45);
+/// Cooldown applied to a provider after a billing/quota/invalid-key error so auto-failover
+/// does not re-hit a dead provider on every single call.
+pub const BILLING_COOLDOWN_MS: i64 = 60 * 60_000;
 pub const DEFAULT_ANTHROPIC_MODEL: &str = "claude-sonnet-5-5";
 pub const DEFAULT_OPENAI_MODEL: &str = "gpt-6.2-sol";
 pub const DEFAULT_OPENAI_REASONING_EFFORT: &str = "medium";
@@ -138,6 +143,25 @@ pub struct ProviderStatus {
     pub label: &'static str,
     pub model: String,
     pub configured: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cooldown_until: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cooldown_reason: Option<String>,
+}
+
+/// Whether an upstream LLM error indicates exhausted credits, quota, or an invalid API key
+/// (where retrying every minute adds latency without succeeding).
+pub fn is_billing_or_auth_error(err: &str) -> bool {
+    let low = err.to_ascii_lowercase();
+    low.contains("credit balance is too low")
+        || low.contains("insufficient_quota")
+        || low.contains("insufficient credits")
+        || low.contains("billing")
+        || low.contains("402 payment")
+        || low.contains("invalid x-api-key")
+        || low.contains("invalid_api_key")
+        || low.contains("incorrect api key")
+        || low.contains("401 unauthorized")
 }
 
 /// All env/CLI inputs used to build the multi-provider router.
@@ -308,6 +332,7 @@ pub struct LlmRouter {
     http_local: reqwest::Client,
     configs: Vec<LlmConfig>,
     default: Option<LlmProvider>,
+    cooldowns: Mutex<HashMap<LlmProvider, (i64, String)>>,
 }
 
 impl LlmRouter {
@@ -323,7 +348,55 @@ impl LlmRouter {
                 "llm router configured"
             );
         }
-        Ok(Arc::new(Self { http_doh, http_local, configs, default }))
+        Ok(Arc::new(Self { http_doh, http_local, configs, default, cooldowns: Mutex::new(HashMap::new()) }))
+    }
+
+    pub fn record_cooldown(&self, provider: LlmProvider, reason: &str, now: i64) {
+        if let Ok(mut map) = self.cooldowns.lock() {
+            let short: String = reason.chars().take(160).collect();
+            map.insert(provider, (now + BILLING_COOLDOWN_MS, short));
+        }
+    }
+
+    pub fn clear_cooldown(&self, provider: LlmProvider) {
+        if let Ok(mut map) = self.cooldowns.lock() {
+            map.remove(&provider);
+        }
+    }
+
+    pub fn active_cooldown(&self, provider: LlmProvider, now: i64) -> Option<(i64, String)> {
+        let map = self.cooldowns.lock().ok()?;
+        let (until, reason) = map.get(&provider)?;
+        (*until > now).then(|| (*until, reason.clone()))
+    }
+
+    /// Resolve automatic failover order, skipping providers currently in billing/auth cooldown
+    /// whenever at least one healthy provider is configured.
+    pub fn failover_order(&self, hint: Option<LlmProvider>, now: i64) -> Vec<&LlmConfig> {
+        let mut all: Vec<&LlmConfig> = Vec::with_capacity(self.configs.len());
+        if let Some(h) = hint.and_then(|p| self.get(p)) {
+            all.push(h);
+        }
+        if let Some(def) = self.default_config() {
+            if !all.iter().any(|x| x.provider == def.provider) {
+                all.push(def);
+            }
+        }
+        for c in &self.configs {
+            if !all.iter().any(|x| x.provider == c.provider) {
+                all.push(c);
+            }
+        }
+        let healthy: Vec<&LlmConfig> = all
+            .iter()
+            .copied()
+            .filter(|c| self.active_cooldown(c.provider, now).is_none())
+            .collect();
+        if !healthy.is_empty() {
+            healthy
+        } else {
+            all
+        }
     }
 
     pub fn is_configured(&self) -> bool {
@@ -342,6 +415,10 @@ impl LlmRouter {
     /// Return status for all 4 primary providers (Claude, OpenAI, OpenRouter, Venice AI) plus any
     /// additional configured providers (Gemini, Ollama), never exposing secrets.
     pub fn provider_statuses(&self) -> Vec<ProviderStatus> {
+        self.provider_statuses_at(now_ms())
+    }
+
+    pub fn provider_statuses_at(&self, now: i64) -> Vec<ProviderStatus> {
         let fmt_model = |cfg: Option<&LlmConfig>, p: LlmProvider| match cfg {
             Some(c) => match c.reasoning_effort.as_deref() {
                 Some(eff) => format!("{} ({eff})", c.model),
@@ -352,20 +429,26 @@ impl LlmRouter {
         let mut out = Vec::new();
         for p in PRIMARY_UI_PROVIDERS {
             let cfg = self.get(p);
+            let cd = cfg.and_then(|_| self.active_cooldown(p, now));
             out.push(ProviderStatus {
                 id: p.as_str(),
                 label: p.label(),
                 model: fmt_model(cfg, p),
                 configured: cfg.is_some(),
+                cooldown_until: cd.as_ref().map(|(u, _)| *u),
+                cooldown_reason: cd.map(|(_, r)| r),
             });
         }
         for cfg in &self.configs {
             if !PRIMARY_UI_PROVIDERS.contains(&cfg.provider) {
+                let cd = self.active_cooldown(cfg.provider, now);
                 out.push(ProviderStatus {
                     id: cfg.provider.as_str(),
                     label: cfg.provider.label(),
                     model: fmt_model(Some(cfg), cfg.provider),
                     configured: true,
+                    cooldown_until: cd.as_ref().map(|(u, _)| *u),
+                    cooldown_reason: cd.map(|(_, r)| r),
                 });
             }
         }
@@ -387,6 +470,7 @@ impl LlmRouter {
                 .get(p)
                 .ok_or_else(|| anyhow::anyhow!("{} is not configured — add its API key in .env and restart", p.label()))?;
             let text = self.call_one(cfg, system, turns, max_tokens).await?;
+            self.clear_cooldown(cfg.provider);
             return Ok((cfg.provider, cfg.model.clone(), text));
         }
         self.complete_with_hint(None, system, turns, max_tokens).await
@@ -402,20 +486,8 @@ impl LlmRouter {
         max_tokens: u32,
     ) -> anyhow::Result<(LlmProvider, String, String)> {
         let max_tokens = max_tokens.clamp(64, 1500);
-        let mut order: Vec<&LlmConfig> = Vec::with_capacity(self.configs.len());
-        if let Some(h) = hint.and_then(|p| self.get(p)) {
-            order.push(h);
-        }
-        if let Some(def) = self.default_config() {
-            if !order.iter().any(|x| x.provider == def.provider) {
-                order.push(def);
-            }
-        }
-        for c in &self.configs {
-            if !order.iter().any(|x| x.provider == c.provider) {
-                order.push(c);
-            }
-        }
+        let now = now_ms();
+        let order = self.failover_order(hint, now);
         if order.is_empty() {
             anyhow::bail!("no LLM provider configured");
         }
@@ -423,9 +495,23 @@ impl LlmRouter {
         let mut last_err = anyhow::anyhow!("no LLM provider configured");
         for cfg in order {
             match self.call_one(cfg, system, turns, max_tokens).await {
-                Ok(text) => return Ok((cfg.provider, cfg.model.clone(), text)),
+                Ok(text) => {
+                    self.clear_cooldown(cfg.provider);
+                    return Ok((cfg.provider, cfg.model.clone(), text));
+                }
                 Err(e) => {
-                    tracing::warn!(provider = cfg.provider.as_str(), error = %e, "llm provider failed; trying fallback if available");
+                    let msg = e.to_string();
+                    if is_billing_or_auth_error(&msg) {
+                        self.record_cooldown(cfg.provider, &msg, now_ms());
+                        tracing::warn!(
+                            provider = cfg.provider.as_str(),
+                            cooldown_min = BILLING_COOLDOWN_MS / 60_000,
+                            error = %msg,
+                            "llm provider billing/auth error; cooling down and trying fallback"
+                        );
+                    } else {
+                        tracing::warn!(provider = cfg.provider.as_str(), error = %msg, "llm provider failed; trying fallback if available");
+                    }
                     last_err = e;
                 }
             }
@@ -699,5 +785,41 @@ mod tests {
             strip_all_secrets("err sk-ant-xyz and venice-secret-99", &cfgs),
             "err [REDACTED] and [REDACTED]"
         );
+    }
+
+    #[test]
+    fn billing_and_auth_errors_trigger_cooldown_and_skip_in_auto_order() {
+        assert!(is_billing_or_auth_error("Anthropic 400 Bad Request: Your credit balance is too low to access the Anthropic API."));
+        assert!(is_billing_or_auth_error("OpenAI 429 insufficient_quota"));
+        assert!(is_billing_or_auth_error("Anthropic 401 invalid x-api-key"));
+        assert!(!is_billing_or_auth_error("request timed out"));
+        assert!(!is_billing_or_auth_error("502 Bad Gateway"));
+
+        let inp = LlmEnvInputs {
+            default_provider: "auto".into(),
+            anthropic_key: "sk-ant-test".into(),
+            openai_key: "sk-proj-test".into(),
+            ..Default::default()
+        };
+        let doh = Doh::new().unwrap();
+        let router = LlmRouter::start(&inp, &doh).unwrap();
+        let now = 1_700_000_000_000i64;
+        assert_eq!(router.failover_order(None, now)[0].provider, LlmProvider::Anthropic);
+
+        router.record_cooldown(LlmProvider::Anthropic, "credit balance is too low", now);
+        let order = router.failover_order(None, now + 60_000);
+        assert_eq!(order[0].provider, LlmProvider::OpenAi, "cooled-down Anthropic must be demoted behind healthy providers");
+        assert!(order.iter().all(|c| c.provider != LlmProvider::Anthropic), "cooled-down provider skipped while healthy ones exist");
+
+        // After cooldown expires, Anthropic returns to front.
+        let after = router.failover_order(None, now + BILLING_COOLDOWN_MS + 1);
+        assert_eq!(after[0].provider, LlmProvider::Anthropic);
+
+        // Status surfaces cooldown metadata while active.
+        router.record_cooldown(LlmProvider::Anthropic, "credit balance is too low", now);
+        let st = router.provider_statuses_at(now + 1_000);
+        let ant = st.iter().find(|s| s.id == "anthropic").unwrap();
+        assert_eq!(ant.cooldown_until, Some(now + BILLING_COOLDOWN_MS));
+        assert!(ant.cooldown_reason.as_deref().unwrap_or("").contains("credit"));
     }
 }

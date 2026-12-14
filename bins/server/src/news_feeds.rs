@@ -98,6 +98,8 @@ pub struct FeedSpec {
     pub name: String,
     pub url: String,
     #[serde(default)]
+    pub fallback_url: Option<String>,
+    #[serde(default)]
     pub prefilter: bool,
 }
 
@@ -109,6 +111,19 @@ struct FeedState {
     last_ok: i64,
     last_fail_log: i64,
     last_error: Option<String>,
+    consecutive_fails: u32,
+    next_try_at: i64,
+}
+
+/// Exponential backoff for failing feeds: 5m -> 15m -> 45m -> 60m cap.
+pub fn feed_backoff_ms(consecutive_fails: u32) -> i64 {
+    match consecutive_fails {
+        0 => 0,
+        1 => 5 * 60_000,
+        2 => 15 * 60_000,
+        3 => 45 * 60_000,
+        _ => 60 * 60_000,
+    }
 }
 
 pub struct FastLane {
@@ -132,7 +147,16 @@ pub fn load_feed_list(path: &str) -> Vec<FeedSpec> {
             Err(e) => tracing::warn!(path, error = %e, "news feed list not read; using the built-in list"),
         }
     }
-    DEFAULT_FEEDS.iter().map(|(n, u, p)| FeedSpec { name: (*n).to_string(), url: (*u).to_string(), prefilter: *p }).collect()
+    DEFAULT_FEEDS
+        .iter()
+        .map(|(n, u, p)| FeedSpec {
+            name: (*n).to_string(),
+            url: (*u).to_string(),
+            fallback_url: (*n == "Federal Reserve")
+                .then(|| "https://www.federalreserve.gov/feeds/press_monetary.xml".to_string()),
+            prefilter: *p,
+        })
+        .collect()
 }
 
 /// Promote exact whole-hour timestamps aged `90m..=36h` to `now` on non-baseline
@@ -167,8 +191,9 @@ fn decode_body(bytes: &[u8]) -> Result<Cow<'_, [u8]>, String> {
 }
 
 /// Parse an RSS or Atom body into items, newest first.
-pub fn parse_feed(source: &str, body: &[u8], baseline: bool) -> Vec<RawItem> {
-    let Ok(feed) = feed_rs::parser::parse(body) else { return Vec::new() };
+/// Distinguishes invalid XML (`Err`) from a valid XML feed with zero items (`Ok(vec![])`).
+pub fn parse_feed_checked(source: &str, body: &[u8], baseline: bool) -> Result<Vec<RawItem>, String> {
+    let feed = feed_rs::parser::parse(body).map_err(|_| "invalid feed XML".to_string())?;
     let mut out: Vec<RawItem> = feed
         .entries
         .into_iter()
@@ -191,7 +216,13 @@ pub fn parse_feed(source: &str, body: &[u8], baseline: bool) -> Vec<RawItem> {
         .collect();
     out.sort_by_key(|i| std::cmp::Reverse(i.published_at.unwrap_or(0)));
     out.truncate(ITEMS_PER_READ);
-    out
+    Ok(out)
+}
+
+/// Parse an RSS or Atom body into items, newest first (infallible wrapper for tests).
+#[cfg(test)]
+pub fn parse_feed(source: &str, body: &[u8], baseline: bool) -> Vec<RawItem> {
+    parse_feed_checked(source, body, baseline).unwrap_or_default()
 }
 
 impl FastLane {
@@ -209,45 +240,72 @@ impl FastLane {
         futures_util::future::join_all(reads).await.into_iter().flatten().collect()
     }
 
-    async fn read_one(&self, feed: &FeedSpec) -> Vec<RawItem> {
-        let (etag, modified, baseline) = {
-            let st = self.state.lock().unwrap();
-            let s = st.get(&feed.name);
-            (s.and_then(|s| s.etag.clone()), s.and_then(|s| s.last_modified.clone()), !s.is_some_and(|s| s.read_once))
-        };
+    async fn fetch_url(&self, url: &str, etag: Option<&str>, modified: Option<&str>) -> Result<Option<(Vec<u8>, Option<String>, Option<String>)>, String> {
         let mut req = self
             .http
-            .get(&feed.url)
+            .get(url)
             .header("accept", FEED_ACCEPT)
             .header("accept-language", FEED_ACCEPT_LANG)
             .timeout(FEED_TIMEOUT);
-        if let Some(e) = &etag {
+        if let Some(e) = etag {
             req = req.header("if-none-match", e);
         }
-        if let Some(m) = &modified {
+        if let Some(m) = modified {
             req = req.header("if-modified-since", m);
         }
+        let resp = req.send().await.map_err(|e| e.without_url().to_string())?;
+        let status = resp.status();
+        if status.as_u16() == 304 {
+            return Ok(None);
+        }
+        if !status.is_success() {
+            return Err(format!("HTTP {}", status.as_u16()));
+        }
+        let header = |name: &str| resp.headers().get(name).and_then(|v| v.to_str().ok()).map(String::from);
+        let (new_etag, new_modified) = (header("etag"), header("last-modified"));
+        let bytes = resp.bytes().await.map_err(|e| e.without_url().to_string())?;
+        if bytes.len() > MAX_FEED_BYTES {
+            return Err(format!("feed is {} bytes", bytes.len()));
+        }
+        Ok(Some((bytes.to_vec(), new_etag, new_modified)))
+    }
+
+    async fn read_one(&self, feed: &FeedSpec) -> Vec<RawItem> {
+        let now_before = now_ms();
+        let (etag, modified, baseline, skip) = {
+            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let s = st.get(&feed.name);
+            let skip = s.is_some_and(|s| s.next_try_at > now_before);
+            (
+                s.and_then(|s| s.etag.clone()),
+                s.and_then(|s| s.last_modified.clone()),
+                !s.is_some_and(|s| s.read_once),
+                skip,
+            )
+        };
+        if skip {
+            return Vec::new();
+        }
         let result: Result<Vec<RawItem>, String> = async {
-            let resp = req.send().await.map_err(|e| e.without_url().to_string())?;
-            let status = resp.status();
-            if status.as_u16() == 304 {
+            let fetched = match self.fetch_url(&feed.url, etag.as_deref(), modified.as_deref()).await {
+                Ok(v) => v,
+                Err(primary_err) => {
+                    if let Some(fb) = feed.fallback_url.as_deref() {
+                        match self.fetch_url(fb, None, None).await {
+                            Ok(v) => v,
+                            Err(_) => return Err(primary_err),
+                        }
+                    } else {
+                        return Err(primary_err);
+                    }
+                }
+            };
+            let Some((bytes, new_etag, new_modified)) = fetched else {
                 return Ok(Vec::new());
-            }
-            if !status.is_success() {
-                return Err(format!("HTTP {}", status.as_u16()));
-            }
-            let header = |name: &str| resp.headers().get(name).and_then(|v| v.to_str().ok()).map(String::from);
-            let (new_etag, new_modified) = (header("etag"), header("last-modified"));
-            let bytes = resp.bytes().await.map_err(|e| e.without_url().to_string())?;
-            if bytes.len() > MAX_FEED_BYTES {
-                return Err(format!("feed is {} bytes", bytes.len()));
-            }
+            };
             let body = decode_body(&bytes)?;
-            let mut items = parse_feed(&feed.name, &body, baseline);
-            if items.is_empty() {
-                return Err("no items parsed".to_string());
-            }
-            let mut st = self.state.lock().unwrap();
+            let mut items = parse_feed_checked(&feed.name, &body, baseline)?;
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let s = st.entry(feed.name.clone()).or_default();
             s.etag = new_etag;
             s.last_modified = new_modified;
@@ -266,19 +324,23 @@ impl FastLane {
         .await;
 
         let now = now_ms();
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let s = st.entry(feed.name.clone()).or_default();
         match result {
             Ok(items) => {
                 s.read_once = true;
                 s.last_ok = now;
                 s.last_error = None;
+                s.consecutive_fails = 0;
+                s.next_try_at = 0;
                 items
             }
             Err(e) => {
+                s.consecutive_fails = s.consecutive_fails.saturating_add(1);
+                s.next_try_at = now + feed_backoff_ms(s.consecutive_fails);
                 if now - s.last_fail_log >= FAIL_LOG_EVERY_MS {
                     s.last_fail_log = now;
-                    tracing::warn!(feed = %feed.name, error = %e, "news feed not read");
+                    tracing::warn!(feed = %feed.name, fails = s.consecutive_fails, error = %e, "news feed not read");
                 }
                 s.last_error = Some(e);
                 Vec::new()
@@ -288,7 +350,7 @@ impl FastLane {
 
     /// Each feed's health, for the status endpoint.
     pub fn status(&self) -> serde_json::Value {
-        let st = self.state.lock().unwrap();
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let feeds: Vec<serde_json::Value> = self
             .feeds
             .iter()
@@ -299,6 +361,8 @@ impl FastLane {
                     "prefilter": f.prefilter,
                     "lastOk": s.map_or(0, |s| s.last_ok),
                     "error": s.and_then(|s| s.last_error.clone()),
+                    "fails": s.map_or(0, |s| s.consecutive_fails),
+                    "nextTryAt": s.map_or(0, |s| s.next_try_at),
                 })
             })
             .collect();
@@ -433,5 +497,24 @@ mod tests {
     fn built_in_list_when_no_file() {
         assert_eq!(load_feed_list("").len(), DEFAULT_FEEDS.len());
         assert_eq!(load_feed_list("/nonexistent/feeds.json").len(), DEFAULT_FEEDS.len());
+    }
+
+    #[test]
+    fn distinguishes_valid_empty_feed_from_invalid_xml_and_backs_off_failures() {
+        let empty_rss = br#"<?xml version="1.0"?><rss version="2.0"><channel><title>Bank of Japan</title></channel></rss>"#;
+        let ok = parse_feed_checked("Bank of Japan", empty_rss, false).expect("valid empty feed must not error");
+        assert!(ok.is_empty());
+        assert!(parse_feed_checked("Broken", b"<html>not xml", false).is_err());
+
+        // Backoff grows exponentially on consecutive failures and caps at 60m.
+        assert_eq!(feed_backoff_ms(1), 5 * 60_000);
+        assert_eq!(feed_backoff_ms(2), 15 * 60_000);
+        assert_eq!(feed_backoff_ms(3), 45 * 60_000);
+        assert_eq!(feed_backoff_ms(10), 60 * 60_000);
+
+        // Federal Reserve has a monetary policy fallback URL so press_all 404 still delivers.
+        let feeds = load_feed_list("");
+        let fed = feeds.iter().find(|f| f.name == "Federal Reserve").unwrap();
+        assert!(fed.fallback_url.as_deref().unwrap_or("").contains("press_monetary.xml"));
     }
 }

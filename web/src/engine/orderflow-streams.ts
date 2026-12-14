@@ -227,7 +227,7 @@ const SOCKETS: Record<string, () => Protocol> = {
   hyperliquid: () => hyperliquid(['wss://api.hyperliquid.xyz/ws', ...relay('hyperliquid')]),
   'kraken-spot': () => krakenSpot(['wss://ws.kraken.com/v2', ...relay('kraken-spot')]),
   'kraken-perp': () => krakenFutures(['wss://futures.kraken.com/ws/v1', ...relay('kraken-perp')]),
-  lighter: () => lighter(['wss://mainnet.zklighter.elliot.ai/stream', ...relay('lighter')]),
+  lighter: () => lighter(['wss://mainnet.zklighter.elliot.ai/stream?readonly=true', ...relay('lighter')]),
 };
 
 export function socketFor(venue: Venue, kind: FlowKind): string {

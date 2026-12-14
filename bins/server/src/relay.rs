@@ -85,7 +85,7 @@ fn stream_url(venue: &str) -> Option<&'static str> {
         "hyperliquid" => "wss://api.hyperliquid.xyz/ws",
         "kraken-spot" => "wss://ws.kraken.com/v2",
         "kraken-perp" => "wss://futures.kraken.com/ws/v1",
-        "lighter" => "wss://mainnet.zklighter.elliot.ai/stream",
+        "lighter" => "wss://mainnet.zklighter.elliot.ai/stream?readonly=true",
         "gate-spot" => "wss://api.gateio.ws/ws/v4/",
         "gate-perp" => "wss://fx-ws.gateio.ws/v4/ws/usdt",
         "aster-spot" => "wss://sstream.asterdex.com/ws",
@@ -203,7 +203,25 @@ async fn pipe(client: WebSocket, doh: &Doh, url: &str) {
     let upstream = match doh.connect_ws(url).await {
         Ok(ws) => ws,
         Err(e) => {
-            tracing::warn!(url, error = %e, "relayed stream could not connect");
+            static LAST_WARN: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, Instant>>> = std::sync::OnceLock::new();
+            let should_warn = LAST_WARN
+                .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+                .lock()
+                .ok()
+                .map(|mut map| {
+                    let now = Instant::now();
+                    let ok = map.get(url).is_none_or(|t| now.duration_since(*t) >= Duration::from_secs(60));
+                    if ok {
+                        map.insert(url.to_string(), now);
+                    }
+                    ok
+                })
+                .unwrap_or(true);
+            if should_warn {
+                tracing::warn!(url, error = %e, "relayed stream could not connect");
+            } else {
+                tracing::debug!(url, error = %e, "relayed stream could not connect");
+            }
             return;
         }
     };

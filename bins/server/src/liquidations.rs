@@ -24,8 +24,6 @@ use crate::api::{ApiError, ApiResult, AppState};
 pub const DAY_MS: i64 = 86_400_000;
 /// The totals the panel shows, shortest first.
 const WINDOWS: [(&str, i64); 4] = [("1h", 3_600_000), ("4h", 14_400_000), ("12h", 43_200_000), ("24h", DAY_MS)];
-/// Seconds between reconnects, growing while an exchange stays unreachable.
-const RETRY_SECS: [u64; 5] = [1, 3, 5, 10, 30];
 /// Rows the panel's tape opens with.
 const RECENT_ROWS: i64 = 200;
 /// Hits waiting to be written before the writer stops waiting for the second.
@@ -115,7 +113,7 @@ pub const VENUES: [Venue; 11] = [
     Venue { ping: Some((gate_ping, secs(18))), silence: secs(60), prepare: Prepare::GateSizes, ..venue("gate-perp", "wss://fx-ws.gateio.ws/v4/ws/usdt", gate_subscribe, parse_gate) },
     Venue { reply: htx_reply, silence: secs(60), gzip: true, ..venue("htx-perp", "wss://api.hbdm.com/linear-swap-notification", htx_subscribe, parse_htx) },
     venue("bitfinex-perp", "wss://api-pub.bitfinex.com/ws/2", bitfinex_subscribe, parse_bitfinex),
-    Venue { ping: Some((|| r#"{"type":"ping"}"#.into(), secs(30))), silence: secs(120), prepare: Prepare::LighterMarkets, ..venue("lighter-perp", "wss://mainnet.zklighter.elliot.ai/stream", lighter_subscribe, parse_lighter) },
+    Venue { ping: Some((|| r#"{"type":"ping"}"#.into(), secs(30))), silence: secs(120), prepare: Prepare::LighterMarkets, ..venue("lighter-perp", "wss://mainnet.zklighter.elliot.ai/stream?readonly=true", lighter_subscribe, parse_lighter) },
     venue("aster-perp", "wss://fstream.asterdex.com/ws", binance_subscribe, parse_aster),
     Venue { reply: deribit_reply, silence: secs(90), ..venue("deribit-perp", "wss://www.deribit.com/ws/api/v2", deribit_subscribe, parse_deribit) },
     Venue { silence: secs(120), ..venue("kraken-perp", "wss://futures.kraken.com/ws/v1", kraken_subscribe, parse_kraken) },
@@ -504,9 +502,10 @@ async fn follow(venue: Venue, url: String, collector: Arc<Collector>, tx: Tx) {
             Ok(false) => return,
             Err(e) => e.to_string(),
         };
-        tracing::warn!(venue = venue.id, error = %error, "liquidation stream lost");
+        let wait = crate::trade_hub::retry_wait(attempt, &error);
+        tracing::warn!(venue = venue.id, retry_s = wait.as_secs(), error = %error, "liquidation stream lost");
         collector.set(venue.id, "retrying", Some(error));
-        sleep(Duration::from_secs(RETRY_SECS[attempt.min(RETRY_SECS.len() - 1)])).await;
+        sleep(wait).await;
         attempt += 1;
     }
 }

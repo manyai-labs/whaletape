@@ -23,8 +23,26 @@ use crate::dns::Doh;
 use crate::trades::{self, Channels};
 
 const RETRY_SECS: [u64; 5] = [1, 3, 5, 10, 30];
+const RETRY_4XX_SECS: [u64; 5] = [60, 180, 300, 600, 900];
 const SILENCE: Duration = Duration::from_secs(90);
-const NO_TRADES: Duration = Duration::from_secs(180);
+const NO_TRADES: Duration = Duration::from_secs(900);
+
+/// Whether a WebSocket handshake error is an HTTP 4xx client/geo rejection
+/// that should back off aggressively rather than hammering every 30s.
+pub fn is_http_4xx_error(err: &str) -> bool {
+    let low = err.to_ascii_lowercase();
+    low.contains("http error: 400")
+        || low.contains("http error: 401")
+        || low.contains("http error: 403")
+        || low.contains("http error: 404")
+        || low.contains("http error: 451")
+}
+
+/// Reconnect backoff: fast for transient drops, escalating up to 15m for HTTP 4xx rejections.
+pub fn retry_wait(attempt: usize, err: &str) -> Duration {
+    let table = if is_http_4xx_error(err) { &RETRY_4XX_SECS } else { &RETRY_SECS };
+    Duration::from_secs(table[attempt.min(table.len() - 1)])
+}
 const PING: Duration = Duration::from_secs(15);
 const RELOAD_DEBOUNCE: Duration = Duration::from_millis(350);
 const CONTRACT_CACHE_TTL: Duration = Duration::from_secs(6 * 3_600);
@@ -333,9 +351,9 @@ async fn follow_venue(venue: Venue, hub: Arc<TradeHub>, mut rx: watch::Receiver<
             }
             Err(e) => {
                 let err = e.to_string();
-                tracing::warn!(venue = venue.id(), url, symbols = symbols.len(), error = %err, "trade hub stream lost");
+                let wait = retry_wait(attempt, &err);
+                tracing::warn!(venue = venue.id(), url, symbols = symbols.len(), retry_s = wait.as_secs(), error = %err, "trade hub stream lost");
                 hub.set_state(venue, "retrying", symbols.len(), Some(err));
-                let wait = Duration::from_secs(RETRY_SECS[attempt.min(RETRY_SECS.len() - 1)]);
                 tokio::select! {
                     () = sleep(wait) => {}
                     changed = rx.changed() => {
@@ -589,5 +607,16 @@ mod tests {
         // Even with all symbols present, cache older than 6h refreshes.
         assert!(!should_refresh_contracts(Some(&cached), &needed, t0 + Duration::from_secs(6 * 3_600 - 1)));
         assert!(should_refresh_contracts(Some(&cached), &needed, t0 + Duration::from_secs(6 * 3_600)));
+    }
+
+    #[test]
+    fn http_4xx_handshake_errors_escalate_backoff_and_lighter_uses_readonly() {
+        assert!(trades::stream_urls(Venue::LighterPerp)[0].contains("readonly=true"));
+        assert_eq!(retry_wait(0, "Connection reset by peer"), Duration::from_secs(1));
+        assert_eq!(retry_wait(10, "Connection reset by peer"), Duration::from_secs(30));
+        assert_eq!(retry_wait(0, "HTTP error: 400 Bad Request"), Duration::from_secs(60));
+        assert_eq!(retry_wait(1, "HTTP error: 403 Forbidden"), Duration::from_secs(180));
+        assert_eq!(retry_wait(5, "HTTP error: 400 Bad Request"), Duration::from_secs(900));
+        assert!(NO_TRADES >= Duration::from_secs(900), "quiet venues should not churn every 180s");
     }
 }

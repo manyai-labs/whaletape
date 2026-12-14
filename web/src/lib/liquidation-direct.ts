@@ -111,7 +111,7 @@ const PROTOCOLS: Record<string, () => Protocol> = {
   }),
   // Topic: the market's number. Its trades carry the liquidations among them.
   'lighter-perp': () => ({
-    urls: ['wss://mainnet.zklighter.elliot.ai/stream'],
+    urls: ['wss://mainnet.zklighter.elliot.ai/stream?readonly=true'],
     quiet: true,
     heartbeat: { type: 'ping' },
     topic: (spec) => spec.symbol,

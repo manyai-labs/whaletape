@@ -23,7 +23,7 @@ pub fn stream_urls(venue: Venue) -> &'static [&'static str] {
         Venue::BitgetSpot | Venue::BitgetPerp => &["wss://ws.bitget.com/v2/ws/public"],
         Venue::KrakenSpot => &["wss://ws.kraken.com/v2"],
         Venue::KrakenPerp => &["wss://futures.kraken.com/ws/v1"],
-        Venue::LighterPerp => &["wss://mainnet.zklighter.elliot.ai/stream"],
+        Venue::LighterPerp => &["wss://mainnet.zklighter.elliot.ai/stream?readonly=true"],
         Venue::GateSpot => &["wss://api.gateio.ws/ws/v4/"],
         Venue::GatePerp => &["wss://fx-ws.gateio.ws/v4/ws/usdt"],
         Venue::AsterSpot => &["wss://sstream.asterdex.com/ws"],
