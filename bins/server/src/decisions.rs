@@ -1480,34 +1480,68 @@ pub async fn record_decision_eval(
     }
 }
 
+/// Pure window predicate for eval horizon grading: due only when `age_ms` is inside `[min_ms, max_ms]`.
+/// Enforcing the upper bound in SQL prevents expired stale rows from starving `LIMIT`.
+pub fn eval_horizon_in_window(age_ms: i64, min_ms: i64, max_ms: i64) -> bool {
+    age_ms >= min_ms && age_ms <= max_ms
+}
+
 /// Backfill realized +15m, +1h, +4h, +24h outcomes and rolling 24h MFE/MAE price extremes.
 pub async fn grade_pending_outcomes(state: &AppState) -> usize {
     let Ok(client) = state.work.get().await else { return 0 };
     let now = now_ms();
-    let cut_15m = now - 15 * 60_000;
-    let cut_1h = now - 60 * 60_000;
-    let cut_4h = now - 4 * 60 * 60_000;
-    let cut_24h = now - 24 * 60 * 60_000;
-    // Ignore rows older than 48h so stale gaps don't distort returns with far-future prices.
-    let min_at = now - 48 * 60 * 60_000;
+    let min_15m = now - 45 * 60_000;
+    let max_15m = now - 15 * 60_000;
+    let min_1h = now - 2 * 60 * 60_000;
+    let max_1h = now - 60 * 60_000;
+    let min_4h = now - 8 * 60 * 60_000;
+    let max_4h = now - 4 * 60 * 60_000;
+    let min_24h = now - 36 * 60 * 60_000;
+    let max_24h = now - 24 * 60 * 60_000;
 
+    let mut price_cache: HashMap<String, f64> = HashMap::new();
+
+    // 1. Bulk-update rolling 24h MFE/MAE extremes per active coin so excursion tracking
+    // covers ALL rows in the last 24h without starving horizon grading.
+    if let Ok(active_coins) = client
+        .query("SELECT DISTINCT coin FROM whale_decision_eval WHERE at >= $1", &[&max_24h])
+        .await
+    {
+        for r in active_coins {
+            let coin: String = r.get(0);
+            let brief = build_coin_brief(state, &coin, 5, false).await;
+            let Some(p) = brief["price"].as_f64().filter(|v| v.is_finite() && *v > 0.0) else {
+                continue;
+            };
+            price_cache.insert(coin.clone(), p);
+            let _ = client
+                .execute(
+                    "UPDATE whale_decision_eval
+                     SET max_price_24h = GREATEST(COALESCE(max_price_24h, price_t0), $2),
+                         min_price_24h = LEAST(COALESCE(min_price_24h, price_t0), $2)
+                     WHERE coin = $1 AND at >= $3",
+                    &[&coin, &p, &max_24h],
+                )
+                .await;
+        }
+    }
+
+    // 2. Select ONLY rows whose ungraded horizons are still inside their valid lag window.
     let Ok(rows) = client
         .query(
             "SELECT id, coin, at, price_t0,
-                    graded_15m_at IS NULL AND at <= $1 AS need_15m,
-                    graded_1h_at  IS NULL AND at <= $2 AS need_1h,
-                    graded_4h_at  IS NULL AND at <= $3 AS need_4h,
-                    graded_24h_at IS NULL AND at <= $4 AS need_24h
+                    graded_15m_at IS NULL AND at BETWEEN $1 AND $2 AS need_15m,
+                    graded_1h_at  IS NULL AND at BETWEEN $3 AND $4 AS need_1h,
+                    graded_4h_at  IS NULL AND at BETWEEN $5 AND $6 AS need_4h,
+                    graded_24h_at IS NULL AND at BETWEEN $7 AND $8 AS need_24h
              FROM whale_decision_eval
-             WHERE at >= $5
-               AND (at >= $4
-                 OR (graded_15m_at IS NULL AND at <= $1)
-                 OR (graded_1h_at  IS NULL AND at <= $2)
-                 OR (graded_4h_at  IS NULL AND at <= $3)
-                 OR (graded_24h_at IS NULL AND at <= $4))
-             ORDER BY at ASC
-             LIMIT 200",
-            &[&cut_15m, &cut_1h, &cut_4h, &cut_24h, &min_at],
+             WHERE (graded_15m_at IS NULL AND at BETWEEN $1 AND $2)
+                OR (graded_1h_at  IS NULL AND at BETWEEN $3 AND $4)
+                OR (graded_4h_at  IS NULL AND at BETWEEN $5 AND $6)
+                OR (graded_24h_at IS NULL AND at BETWEEN $7 AND $8)
+             ORDER BY at DESC
+             LIMIT 500",
+            &[&min_15m, &max_15m, &min_1h, &max_1h, &min_4h, &max_4h, &min_24h, &max_24h],
         )
         .await
     else {
@@ -1518,7 +1552,6 @@ pub async fn grade_pending_outcomes(state: &AppState) -> usize {
         return 0;
     }
 
-    let mut price_cache: HashMap<String, f64> = HashMap::new();
     let mut graded = 0usize;
 
     for row in rows {
@@ -1547,22 +1580,7 @@ pub async fn grade_pending_outcomes(state: &AppState) -> usize {
         let ret_pct = ((current_px - p0) / p0) * 100.0;
         let age_ms = now - at;
 
-        // Track rolling 24h high/low price excursion (MFE/MAE) on every 5m tick while inside 24h.
-        if age_ms >= 0 && age_ms <= 24 * 60 * 60_000 {
-            let _ = client
-                .execute(
-                    "UPDATE whale_decision_eval
-                     SET max_price_24h = GREATEST(COALESCE(max_price_24h, price_t0), $2),
-                         min_price_24h = LEAST(COALESCE(min_price_24h, price_t0), $2)
-                     WHERE id = $1",
-                    &[&id, &current_px],
-                )
-                .await;
-        }
-
-        // Only grade each horizon while within a sensible lag window so a multi-hour downtime
-        // doesn't label a 5h-old price as a "15m return".
-        if need_15m && age_ms <= 45 * 60_000 {
+        if need_15m && eval_horizon_in_window(age_ms, 15 * 60_000, 45 * 60_000) {
             let _ = client
                 .execute(
                     "UPDATE whale_decision_eval SET price_15m = $2, ret_15m_pct = $3, graded_15m_at = $4 WHERE id = $1",
@@ -1571,7 +1589,7 @@ pub async fn grade_pending_outcomes(state: &AppState) -> usize {
                 .await;
             graded += 1;
         }
-        if need_1h && age_ms <= 2 * 60 * 60_000 {
+        if need_1h && eval_horizon_in_window(age_ms, 60 * 60_000, 2 * 60 * 60_000) {
             let _ = client
                 .execute(
                     "UPDATE whale_decision_eval SET price_1h = $2, ret_1h_pct = $3, graded_1h_at = $4 WHERE id = $1",
@@ -1580,7 +1598,7 @@ pub async fn grade_pending_outcomes(state: &AppState) -> usize {
                 .await;
             graded += 1;
         }
-        if need_4h && age_ms <= 8 * 60 * 60_000 {
+        if need_4h && eval_horizon_in_window(age_ms, 4 * 60 * 60_000, 8 * 60 * 60_000) {
             let _ = client
                 .execute(
                     "UPDATE whale_decision_eval SET price_4h = $2, ret_4h_pct = $3, graded_4h_at = $4 WHERE id = $1",
@@ -1589,7 +1607,7 @@ pub async fn grade_pending_outcomes(state: &AppState) -> usize {
                 .await;
             graded += 1;
         }
-        if need_24h && age_ms <= 30 * 60 * 60_000 {
+        if need_24h && eval_horizon_in_window(age_ms, 24 * 60 * 60_000, 36 * 60 * 60_000) {
             let _ = client
                 .execute(
                     "UPDATE whale_decision_eval
@@ -2300,12 +2318,109 @@ pub struct TestDecisionBody {
     pub record: Option<bool>,
 }
 
+/// Manual decision tests default to `record = false` so ad-hoc probes do not pollute `whale_decision_eval`.
+pub fn should_record_manual_test(body: &TestDecisionBody) -> bool {
+    body.record.unwrap_or(false)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AuthDecision {
+    Allow,
+    RequireLinkedOwner,
+    Deny(&'static str),
+}
+
+/// Pure policy check for operator-grade / cost-incurring endpoints.
+/// - Valid `TRADOOR_ADMIN_KEY` or `TRADOOR_DECISION_ADMIN_TOKEN` always allows.
+/// - Direct non-proxied localhost requests are allowed in dev (unless `strict_admin` + token configured).
+/// - Proxied/public requests require a linked owner (or strict admin token when `strict_admin == true`).
+pub fn evaluate_operator_auth(
+    headers: &HeaderMap,
+    presence_admin_ok: bool,
+    decision_admin_configured: bool,
+    decision_admin_ok: bool,
+    strict_admin: bool,
+) -> AuthDecision {
+    if presence_admin_ok || (decision_admin_configured && decision_admin_ok) {
+        return AuthDecision::Allow;
+    }
+    if strict_admin {
+        if decision_admin_configured || is_proxied_request(headers) {
+            return AuthDecision::Deny("valid admin bearer token (TRADOOR_ADMIN_KEY or TRADOOR_DECISION_ADMIN_TOKEN) required");
+        }
+        return AuthDecision::Allow;
+    }
+    if !is_proxied_request(headers) {
+        return AuthDecision::Allow;
+    }
+    AuthDecision::RequireLinkedOwner
+}
+
+/// Whether `TRADOOR_PRIVATE_DESK` is set (`true`/`1`/`yes`/`on`), gating read-only desk dashboards on public hosts.
+pub fn private_desk_enabled() -> bool {
+    std::env::var("TRADOOR_PRIVATE_DESK")
+        .ok()
+        .is_some_and(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+}
+
+/// Guard cost-incurring or private desk endpoints on proxied/public deployments.
+pub async fn require_operator_auth(state: &AppState, headers: &HeaderMap, action: &str) -> ApiResult<()> {
+    let presence_ok = state.presence.admits(headers);
+    let dec_cfg = state.decisions.has_admin_token();
+    let dec_ok = dec_cfg && state.decisions.verify_admin_token(extract_bearer_or_admin_token(headers));
+    match evaluate_operator_auth(headers, presence_ok, dec_cfg, dec_ok, false) {
+        AuthDecision::Allow => Ok(()),
+        AuthDecision::Deny(msg) => Err(ApiError(StatusCode::FORBIDDEN, format!("{msg} to {action}"))),
+        AuthDecision::RequireLinkedOwner => {
+            let own = crate::api::owner(headers).map_err(|_| {
+                ApiError(
+                    StatusCode::FORBIDDEN,
+                    format!("link Telegram/Discord in Settings or provide an admin bearer token to {action}"),
+                )
+            })?;
+            let linked = match &state.notify {
+                Some(n) => n.linked(&own).await.unwrap_or(false),
+                None => false,
+            };
+            if !linked {
+                return Err(ApiError(
+                    StatusCode::FORBIDDEN,
+                    format!("link Telegram/Discord in Settings or provide an admin bearer token to {action}"),
+                ));
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Strict admin guard for high-risk mutations (e.g. live execution kill-switch).
+pub fn require_strict_admin_auth(state: &AppState, headers: &HeaderMap, action: &str) -> ApiResult<()> {
+    let presence_ok = state.presence.admits(headers);
+    let dec_cfg = state.decisions.has_admin_token();
+    let dec_ok = dec_cfg && state.decisions.verify_admin_token(extract_bearer_or_admin_token(headers));
+    match evaluate_operator_auth(headers, presence_ok, dec_cfg, dec_ok, true) {
+        AuthDecision::Allow => Ok(()),
+        AuthDecision::Deny(msg) => Err(ApiError(StatusCode::FORBIDDEN, format!("{msg} to {action}"))),
+        AuthDecision::RequireLinkedOwner => Err(ApiError(StatusCode::FORBIDDEN, format!("admin token required to {action}"))),
+    }
+}
+
+/// Optional read guard for desk dashboards (active only when `TRADOOR_PRIVATE_DESK=true`).
+pub async fn require_desk_read_auth(state: &AppState, headers: &HeaderMap, action: &str) -> ApiResult<()> {
+    if private_desk_enabled() {
+        require_operator_auth(state, headers, action).await
+    } else {
+        Ok(())
+    }
+}
+
 /// `POST /api/whales/decisions/test` — live side-by-side Jev vs OpenAI Decisions test on one coin.
 pub async fn post_test(
     State(state): State<AppState>,
     headers: HeaderMap,
     Json(body): Json<TestDecisionBody>,
 ) -> ApiResult<Json<Value>> {
+    require_operator_auth(&state, &headers, "run System-1 decision tests").await?;
     let client_key = limits::client(&headers).unwrap_or_else(|| "local".to_string());
     if !state.limits.take(AI_ASK, &client_key) || !state.limits.take(AI_GLOBAL, "global") {
         return Err(ApiError(StatusCode::TOO_MANY_REQUESTS, "rate limit reached — wait a moment".into()));
@@ -2332,7 +2447,7 @@ pub async fn post_test(
         return Err(ApiError(StatusCode::BAD_GATEWAY, "both decision providers failed".into()));
     };
 
-    if body.record.unwrap_or(true) {
+    if should_record_manual_test(&body) {
         if let Some(px) = brief["price"].as_f64() {
             record_decision_eval(&state.work, &coin, "manual", px, det_bias, det_score, det_anomalies, &bundle).await;
         }
@@ -2427,6 +2542,7 @@ pub async fn post_visual_verify(
     headers: HeaderMap,
     Json(body): Json<VisualVerifyBody>,
 ) -> ApiResult<Json<Value>> {
+    require_operator_auth(&state, &headers, "run visual heatmap verification").await?;
     let client_key = limits::client(&headers).unwrap_or_else(|| "local".to_string());
     if !state.limits.take(AI_ASK, &client_key) || !state.limits.take(AI_GLOBAL, "global") {
         return Err(ApiError(StatusCode::TOO_MANY_REQUESTS, "rate limit reached — wait a moment".into()));
@@ -2756,19 +2872,68 @@ mod tests {
         assert!(!ct_eq("abc", "abcd"));
     }
 
-    /// Applies all embedded migrations (`V1..V58`) against a fresh or existing Postgres at
-    /// `DATABASE_URL` and verifies `whale_decision_eval` (including V58 +24h/MFE/MAE columns).
+    #[test]
+    fn operator_auth_allows_local_and_admin_tokens_but_guards_proxied_requests() {
+        let local = HeaderMap::new();
+        assert_eq!(evaluate_operator_auth(&local, false, false, false, false), AuthDecision::Allow);
+        assert_eq!(evaluate_operator_auth(&local, false, true, false, false), AuthDecision::Allow);
+
+        let mut proxied = HeaderMap::new();
+        proxied.insert("cf-connecting-ip", "203.0.113.5".parse().unwrap());
+        assert_eq!(evaluate_operator_auth(&proxied, false, false, false, false), AuthDecision::RequireLinkedOwner);
+        assert_eq!(evaluate_operator_auth(&proxied, true, false, false, false), AuthDecision::Allow);
+        assert_eq!(evaluate_operator_auth(&proxied, false, true, true, false), AuthDecision::Allow);
+        // Strict admin mode (e.g. live kill switch or explicit admin token on proxied host) never accepts unauthenticated callers.
+        assert!(matches!(evaluate_operator_auth(&proxied, false, true, false, true), AuthDecision::Deny(_)));
+        assert!(matches!(evaluate_operator_auth(&proxied, false, false, false, true), AuthDecision::Deny(_)));
+        assert_eq!(evaluate_operator_auth(&proxied, true, false, false, true), AuthDecision::Allow);
+
+        // Manual decision test defaults `record` to false so casual calls never pollute evals.
+        let body: TestDecisionBody = serde_json::from_str(r#"{"coin":"BTC"}"#).unwrap();
+        assert!(!should_record_manual_test(&body));
+        let body_rec: TestDecisionBody = serde_json::from_str(r#"{"coin":"BTC","record":true}"#).unwrap();
+        assert!(should_record_manual_test(&body_rec));
+    }
+
+    #[test]
+    fn eval_horizon_windows_exclude_stale_expired_rows_from_grader_selection() {
+        // 15m window: [15m, 45m]
+        assert!(!eval_horizon_in_window(10 * 60_000, 15 * 60_000, 45 * 60_000));
+        assert!(eval_horizon_in_window(20 * 60_000, 15 * 60_000, 45 * 60_000));
+        assert!(!eval_horizon_in_window(25 * 3_600_000, 15 * 60_000, 45 * 60_000), "expired 25h-old rows must NOT re-enter 15m grader query");
+        // 24h window: [24h, 36h]
+        assert!(eval_horizon_in_window(25 * 3_600_000, 24 * 3_600_000, 36 * 3_600_000));
+        assert!(!eval_horizon_in_window(40 * 3_600_000, 24 * 3_600_000, 36 * 3_600_000));
+    }
+
+    /// Applies all embedded migrations (`V1..V67`) against a fresh or existing Postgres at
+    /// `DATABASE_URL` and verifies `whale_decision_eval`, `whale_paper_trade` (V66 net-R),
+    /// `news_*` (V60/V65), `ai_trade_decision` (V61/V63), and `mm_fill`/`mm_risk_state` (V64/V67).
     #[tokio::test]
     #[ignore = "needs a Postgres at DATABASE_URL"]
     async fn db_migrations_and_decision_eval_schema_apply_cleanly() {
         let url = std::env::var("DATABASE_URL").expect("DATABASE_URL");
         let mut db = tradoor_store::Db::connect(&url).await.expect("connect db");
-        db.migrate().await.expect("apply all V1..V58 migrations");
+        db.migrate().await.expect("apply all V1..V67 migrations");
 
         let pool = deadpool_postgres::Config { url: Some(url), ..Default::default() }
             .create_pool(Some(deadpool_postgres::Runtime::Tokio1), tokio_postgres::NoTls)
             .expect("create pool");
         let rows = load_eval_rows(&pool, 24, Some("ZZTEST")).await.expect("query whale_decision_eval with V58 columns");
         assert!(rows.is_empty());
+
+        // Verify V60..V67 schemas exist and match expected column sets.
+        let client = pool.get().await.expect("pool client");
+        for q in [
+            "SELECT id, net_r, gross_r, fee_r, slippage_r, funding_r, risk_mult, risk_note, story_id FROM whale_paper_trade WHERE coin = 'ZZTEST' LIMIT 1",
+            "SELECT id, bypass_prefilter, reclass_count, meta_json FROM news_story WHERE id = -1 LIMIT 1",
+            "SELECT id, story_id, primary_coin FROM news_event_eval WHERE coin = 'ZZTEST' LIMIT 1",
+            "SELECT id, jev_lean_p, oai_lean_p, jev_edge_p, oai_edge_p FROM ai_trade_decision WHERE coin = 'ZZTEST' LIMIT 1",
+            "SELECT id, strategy, kind, mo_1s, mo_10s, mo_60s FROM mm_fill WHERE symbol = 'ZZTEST' LIMIT 1",
+            "SELECT strategy, hwm_equity, hwm_killed_at, updated_at FROM mm_risk_state WHERE strategy = 'zztest' LIMIT 1",
+        ] {
+            let r = client.query(q, &[]).await.unwrap_or_else(|e| panic!("schema check failed for `{q}`: {e}"));
+            assert!(r.is_empty());
+        }
     }
 }

@@ -171,6 +171,8 @@ pub struct News {
     stories: Mutex<Vec<StoryKey>>,
     llm_calls: Mutex<VecDeque<i64>>,
     classify_tries: Mutex<HashMap<i64, u8>>,
+    denial_alerted: Mutex<std::collections::HashSet<i64>>,
+    depeg_alerted: Mutex<HashMap<String, i64>>,
     stats: Mutex<Stats>,
 }
 
@@ -219,8 +221,36 @@ impl News {
             stories: Mutex::new(Vec::new()),
             llm_calls: Mutex::new(VecDeque::new()),
             classify_tries: Mutex::new(HashMap::new()),
+            denial_alerted: Mutex::new(std::collections::HashSet::new()),
+            depeg_alerted: Mutex::new(HashMap::new()),
             stats: Mutex::new(Stats { started_at: now_ms(), ..Stats::default() }),
         }))
+    }
+
+    /// Lightweight in-memory status snapshot for `/api/admin/status` (zero DB queries).
+    pub fn health_summary(&self) -> Value {
+        let now = now_ms();
+        let fast = self.fast.status();
+        let feeds = fast["feeds"].as_array().map(|a| a.as_slice()).unwrap_or(&[]);
+        let failing_feeds: Vec<&str> = feeds
+            .iter()
+            .filter(|f| f["error"].as_str().is_some())
+            .filter_map(|f| f["name"].as_str())
+            .collect();
+        let pm = self.pm.status();
+        let st = self.stats.lock().unwrap_or_else(|e| e.into_inner());
+        json!({
+            "mode": self.mode.as_str(),
+            "feedsTotal": feeds.len(),
+            "feedsFailing": failing_feeds,
+            "pmEnabled": pm["enabled"],
+            "pmMarkets": pm["trackedMarkets"],
+            "llmUsedHour": self.llm_used(now),
+            "llmMaxHour": self.llm_max_per_hour,
+            "storiesClassified": st.stories_classified,
+            "eventsConfirmed": st.events_confirmed,
+            "earlyAlertsSent": st.early_alerts_sent,
+        })
     }
 
     /// One model slot this hour, if the budget has one.
@@ -299,6 +329,7 @@ pub fn spawn(state: AppState) {
                 _ = context_tick.tick() => {
                     if let Some(wm) = &news.wm {
                         wm.refresh_context().await;
+                        check_stablecoin_depeg(&state).await;
                     }
                 }
                 _ = shutdown.changed() => {
@@ -650,6 +681,9 @@ async fn classify_pending(state: &AppState) {
             "news story graded"
         );
 
+        if v.novelty == "denial" {
+            maybe_send_denial_followup(state, &client, id, &coins, &headline, &url, now).await;
+        }
         if !classify::crosses_threshold_with_sources(&v, news.min_relevance, news.min_magnitude, source_count) {
             continue;
         }
@@ -678,7 +712,8 @@ async fn classify_pending(state: &AppState) {
                 .unwrap_or(0);
             opened += n;
             if n > 0 {
-                state.ai_trader.nudge(coin, "news_watch");
+                // Live data showed unconfirmed `news_watch` AI triggers had 0/9 winners;
+                // wait for `news_confirmed` before nudging AI Trader.
                 if primary_coin && open_news_only {
                     let side = if v.direction == "bullish" { "long" } else { "short" };
                     let _ = crate::paper_trades::open_news_paper_trade(
@@ -857,6 +892,9 @@ async fn open_paper_trade(state: &AppState, w: &WatchRow, entry: f64, brief: &Va
         w.primary_coin,
     )
     .await?;
+    if pt.risk_mult > 0.0 && state.live_exec.is_armed() {
+        let _ = state.live_exec.submit_paper_trade(&pt).await;
+    }
     Some(format!(
         "Paper Trade (2h, {:.2}x): {} @ {} · Stop {} ({:.2}%, {}) · TP1(60%) {} / TP2 {}",
         pt.risk_mult,
@@ -943,6 +981,134 @@ async fn send_alert(state: &AppState, w: &WatchRow, price: f64, tape: &Value, pa
     for own in owners {
         notify.send_to_owner(&own, |offset| format_alert(mode, w, price, tape, paper, now, offset)).await;
     }
+}
+
+/// Send one short follow-up Telegram alert if a `denial` joins a story that previously alerted.
+async fn maybe_send_denial_followup(
+    state: &AppState,
+    client: &tokio_postgres::Client,
+    story_id: i64,
+    coins: &[String],
+    headline: &str,
+    url: &str,
+    now: i64,
+) {
+    let Some(notify) = &state.notify else { return };
+    {
+        let mut seen = state.news.denial_alerted.lock().unwrap_or_else(|e| e.into_inner());
+        if !seen.insert(story_id) {
+            return;
+        }
+        if seen.len() > 500 {
+            seen.clear();
+            seen.insert(story_id);
+        }
+    }
+    let was_alerted = client
+        .query_opt("SELECT 1 FROM news_event_eval WHERE story_id = $1 AND alerted = TRUE LIMIT 1", &[&story_id])
+        .await
+        .ok()
+        .flatten()
+        .is_some();
+    if !was_alerted {
+        return;
+    }
+    let owners = alert_owners(state, coins).await;
+    let coin_str = if coins.is_empty() { "MARKET".to_string() } else { coins.join(", ") };
+    let head = headline.chars().take(180).collect::<String>();
+    for own in owners {
+        let coin_c = coin_str.clone();
+        let head_c = head.clone();
+        let url_c = url.to_string();
+        notify
+            .send_to_owner(&own, move |offset| {
+                let mut msg = format!(
+                    "⚠️ [DENIAL UPDATE] News Radar — {coin_c}\nEarlier story has a denial/retraction update:\n{head_c}\n{}",
+                    crate::telegram::stamp(now, offset)
+                );
+                if !url_c.is_empty() {
+                    msg.push('\n');
+                    msg.push_str(&url_c);
+                }
+                msg
+            })
+            .await;
+    }
+    tracing::info!(story = story_id, coins = %coin_str, "sent denial follow-up alert");
+}
+
+const MAJOR_STABLECOINS: [&str; 6] = ["USDT", "USDC", "DAI", "FDUSD", "USDE", "USDS"];
+
+/// Extract major stablecoins deviating from $1.00 by `>= threshold_pct` from WM macro context.
+pub fn find_depegged_stablecoins(macro_ctx: &Value, threshold_pct: f64) -> Vec<(String, f64, f64)> {
+    let sc = &macro_ctx["stablecoins"];
+    let arr = sc["offPeg"]
+        .as_array()
+        .or_else(|| sc["coins"].as_array())
+        .map(|a| a.as_slice())
+        .unwrap_or(&[]);
+    let mut out = Vec::new();
+    for item in arr {
+        let Some(sym) = item["symbol"].as_str().map(|s| s.trim().to_ascii_uppercase()) else { continue };
+        if !MAJOR_STABLECOINS.contains(&sym.as_str()) {
+            continue;
+        }
+        let price = item["price"].as_f64().unwrap_or(1.0);
+        let dev = item["deviationPct"]
+            .as_f64()
+            .or_else(|| item["depegPct"].as_f64())
+            .unwrap_or_else(|| (price - 1.0) * 100.0);
+        if dev.is_finite() && dev.abs() >= threshold_pct {
+            out.push((sym, price, dev));
+        }
+    }
+    out
+}
+
+async fn check_stablecoin_depeg(state: &AppState) {
+    let Some(notify) = &state.notify else { return };
+    let Some(ctx) = state.news.wm.as_ref().and_then(WorldMonitor::context) else { return };
+    let thresh = std::env::var("TRADOOR_NEWS_DEPEG_ALERT_PCT")
+        .ok()
+        .and_then(|s| s.trim().parse::<f64>().ok())
+        .filter(|v| v.is_finite() && *v >= 0.3 && *v <= 20.0)
+        .unwrap_or(1.5);
+    let hits = find_depegged_stablecoins(&ctx, thresh);
+    if hits.is_empty() {
+        return;
+    }
+    let now = now_ms();
+    let mut to_alert = Vec::new();
+    {
+        let mut last = state.news.depeg_alerted.lock().unwrap_or_else(|e| e.into_inner());
+        for (sym, px, dev) in hits {
+            if last.get(&sym).is_none_or(|t| now - *t >= HOUR) {
+                last.insert(sym.clone(), now);
+                to_alert.push((sym, px, dev));
+            }
+        }
+    }
+    if to_alert.is_empty() {
+        return;
+    }
+    let owners = alert_owners(state, &["BTC".to_string()]).await;
+    let lines: Vec<String> = to_alert
+        .iter()
+        .map(|(sym, px, dev)| format!("• {sym}: ${px:.4} ({dev:+.2}% from peg)"))
+        .collect();
+    let body = lines.join("\n");
+    for own in owners {
+        let b = body.clone();
+        notify
+            .send_to_owner(&own, move |offset| {
+                format!(
+                    "🚨 [STABLECOIN DEPEG] Market-wide peg risk detected (≥{thresh:.1}%):\n{b}\n{}",
+                    crate::telegram::stamp(now, offset)
+                )
+            })
+            .await;
+    }
+    tracing::warn!(coins = ?to_alert, "stablecoin depeg alert dispatched");
 }
 
 /// Immediate pre-tape breaking shock message for high-impact security / macro / regulatory stories.
@@ -1202,6 +1368,72 @@ pub fn news_score_adj(score: i32, agrees: Option<bool>) -> i32 {
         Some(false) if score != 0 => -score.signum(),
         _ => 0,
     }
+}
+
+/// Hard risk-filter predicate: suppress a whale alert in `gate` mode when `gate_suppress`
+/// is enabled and an opposite-direction `confirmed` story with magnitude >= 4.0 fired within 60m.
+#[allow(clippy::too_many_arguments)]
+pub fn should_suppress_conflicting_alert(
+    gate_suppress: bool,
+    decision_mode: &str,
+    alert_bias: &str,
+    story_direction: &str,
+    story_state: &str,
+    story_magnitude: f64,
+    story_at: i64,
+    now: i64,
+) -> bool {
+    if !gate_suppress || decision_mode != "gate" || story_state != "confirmed" || story_magnitude < 4.0 {
+        return false;
+    }
+    if now - story_at > HOUR || story_at > now + 5 * MINUTE {
+        return false;
+    }
+    matches!((alert_bias, story_direction), ("bullish", "bearish") | ("bearish", "bullish"))
+}
+
+/// Look up whether a fresh confirmed mag>=4 opposite-direction story should hard-suppress a whale alert.
+/// Enabled only when `TRADOOR_NEWS_GATE_SUPPRESS=true` and `decision_mode == "gate"`.
+pub async fn conflicting_gate_story(
+    state: &AppState,
+    coin: &str,
+    alert_bias: &str,
+    decision_mode: &str,
+) -> Option<(i64, String)> {
+    let enabled = std::env::var("TRADOOR_NEWS_GATE_SUPPRESS")
+        .ok()
+        .is_some_and(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"));
+    if !enabled || decision_mode != "gate" || state.news.mode == NewsMode::Off {
+        return None;
+    }
+    let now = now_ms();
+    let client = state.work.get().await.ok()?;
+    let rows = client
+        .query(
+            "SELECT id, headline, COALESCE(direction, 'neutral'), COALESCE(magnitude, 0),
+                    state, COALESCE(classified_at, last_seen_at)
+             FROM news_story
+             WHERE $1 = ANY(coins) AND state = 'confirmed' AND magnitude >= 4.0
+               AND COALESCE(classified_at, last_seen_at) >= $2
+               AND COALESCE(novelty, '') NOT IN ('recap', 'denial')
+             ORDER BY magnitude DESC, id DESC
+             LIMIT 5",
+            &[&coin, &(now - HOUR)],
+        )
+        .await
+        .ok()?;
+    for r in rows {
+        let id: i64 = r.get(0);
+        let headline: String = r.get(1);
+        let dir: String = r.get(2);
+        let mag: f64 = r.get(3);
+        let st: String = r.get(4);
+        let at: i64 = r.get(5);
+        if should_suppress_conflicting_alert(true, decision_mode, alert_bias, &dir, &st, mag, at, now) {
+            return Some((id, headline));
+        }
+    }
+    None
 }
 
 /// The news check for a whale alert: the highest-scored story on this coin in the last 3h.
@@ -1757,11 +1989,15 @@ pub async fn get_eval(State(state): State<AppState>, Query(q): Query<NewsQuery>)
 }
 
 /// `GET /api/news/status`: lane health and budget. Holds no secret and no address.
-pub async fn get_status(State(state): State<AppState>) -> Json<Value> {
+pub async fn get_status(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+) -> ApiResult<Json<Value>> {
+    crate::decisions::require_desk_read_auth(&state, &headers, "read News Radar status").await?;
     let news = &state.news;
     let now = now_ms();
     let st = news.stats.lock().unwrap();
-    Json(json!({
+    Ok(Json(json!({
         "mode": news.mode.as_str(),
         "contextMode": match news.context_mode { ContextMode::Off => "off", ContextMode::Shadow => "shadow", ContextMode::On => "on" },
         "earlyAlerts": news.early_alerts,
@@ -1785,7 +2021,7 @@ pub async fn get_status(State(state): State<AppState>) -> Json<Value> {
         },
         "storiesInMemory": news.stories.lock().unwrap().len(),
         "macro": news.wm.as_ref().and_then(WorldMonitor::context),
-    }))
+    })))
 }
 
 #[cfg(test)]
@@ -2058,5 +2294,33 @@ mod tests {
         assert!(pm_msg.contains("Odds: 15% → 28% · Spread 1.0¢ · Depth $2317 · Liq $45k"));
         assert!(pm_msg.contains("Shadow shock signal (no paper trade opened)"));
         assert!(pm_msg.ends_with("https://polymarket.com/event/fed-jan-2027"));
+    }
+
+    #[test]
+    fn hard_news_gate_and_stablecoin_depeg_alert_rules() {
+        // Hard suppression triggers ONLY when gate_suppress is enabled, confirmed, mag >= 4.0, opposite side, <= 60m old.
+        let now = 1_800_000_000_000i64;
+        assert!(should_suppress_conflicting_alert(true, "gate", "bullish", "bearish", "confirmed", 4.2, now - 20 * MINUTE, now));
+        assert!(!should_suppress_conflicting_alert(false, "gate", "bullish", "bearish", "confirmed", 4.5, now - 20 * MINUTE, now));
+        assert!(!should_suppress_conflicting_alert(true, "shadow", "bullish", "bearish", "confirmed", 4.5, now - 20 * MINUTE, now));
+        assert!(!should_suppress_conflicting_alert(true, "gate", "bullish", "bearish", "watch", 4.5, now - 20 * MINUTE, now));
+        assert!(!should_suppress_conflicting_alert(true, "gate", "bullish", "bearish", "confirmed", 3.5, now - 20 * MINUTE, now));
+        assert!(!should_suppress_conflicting_alert(true, "gate", "bullish", "bearish", "confirmed", 4.5, now - 61 * MINUTE, now));
+        assert!(!should_suppress_conflicting_alert(true, "gate", "bullish", "bullish", "confirmed", 4.5, now - 10 * MINUTE, now));
+
+        // Stablecoin depeg detector flags major coins >= threshold and ignores minor jitter.
+        let ctx = json!({
+            "stablecoins": {
+                "coins": [
+                    { "symbol": "USDT", "price": 0.9995, "deviationPct": -0.05 },
+                    { "symbol": "USDC", "price": 0.978, "deviationPct": -2.20 },
+                    { "symbol": "TINY", "price": 0.90, "deviationPct": -10.0 }
+                ]
+            }
+        });
+        let hits = find_depegged_stablecoins(&ctx, 1.5);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].0, "USDC");
+        assert!((hits[0].2 + 2.20).abs() < 1e-6);
     }
 }

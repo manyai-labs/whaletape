@@ -497,6 +497,20 @@ async fn scan_once(state: &AppState) -> anyhow::Result<()> {
                 continue;
             }
         }
+        // Optional hard News Radar risk-filter suppression in `gate` mode (`TRADOOR_NEWS_GATE_SUPPRESS=true`).
+        let dec_mode = decision.as_ref().map(|b| b.mode).unwrap_or_else(|| state.decisions.mode().as_str());
+        if let Some((story_id, headline)) = crate::news::conflicting_gate_story(state, &coin, bias, dec_mode).await {
+            state.confluence_alerts.mark_suppressed(&coin, now);
+            tracing::info!(
+                coin = %coin,
+                bias,
+                score,
+                story_id,
+                headline = %headline.chars().take(90).collect::<String>(),
+                "confluence alert suppressed by confirmed conflicting mag>=4 news story"
+            );
+            continue;
+        }
         state.confluence_alerts.mark_fired(&coin, bias, score, now);
         state.ai_trader.nudge(&coin, "whale_alert");
         state.market_maker.on_whale_alert(&coin, bias, score, now);
@@ -515,6 +529,11 @@ async fn scan_once(state: &AppState) -> anyhow::Result<()> {
         } else {
             None
         };
+        if let Some(ref pt) = opened_paper {
+            if pt.risk_mult > 0.0 && state.live_exec.is_armed() {
+                let _ = state.live_exec.submit_paper_trade(pt).await;
+            }
+        }
 
         // Tier-1.5 Multimodal 3h Heatmap Structure Check (OpenAI gpt-6-luna, BTC/ETH/SOL substantive alerts).
         let run_visual = state.decisions.openai_configured()
@@ -892,6 +911,7 @@ pub async fn post_ai_ask(
     headers: HeaderMap,
     Json(body): Json<AskAiBody>,
 ) -> ApiResult<Json<Value>> {
+    decisions::require_operator_auth(&state, &headers, "query live AI microstructure Q&A").await?;
     let coin = body.coin.as_deref().unwrap_or("BTC").trim().to_ascii_uppercase();
     if !valid_coin(&coin) {
         return Err(ApiError::bad_request("invalid coin"));
@@ -1290,9 +1310,12 @@ fn telegram_help_text(state: &AppState, chat_provider: Option<LlmProvider>) -> S
          /watch [COIN] [250k|500k|1m|off] — View or edit alert coins\n\
          /eval [24h|72h|test COIN|mode shadow|gate] — System-1 scorecard & bake-off (alias: /stats)\n\
          /paper [7d|30d|COIN] — Shadow paper-trade R-multiple scorecard & open positions\n\
+         /mm [1h|6h|24h|7d] — Paper market-making scorecard, markouts, inventory & risk state\n\
+         /ai [24h|7d|sheet COIN] — AI paper trader status, leans, open trades & live signal sheet\n\
          /news [eval 7d|macro] — News Radar: top graded stories, scorecard, macro context\n\
          /digest — Daily report now: top news, AI checks and leans, whale alerts, paper scorecard\n\
          /visual [BTC|ETH|SOL] — 3h heatmap PNG photo + multimodal sweep & structure check\n\
+         /kill [reason] — Engage live-execution emergency kill switch immediately\n\
          /model [auto|claude|openai|openrouter|venice] — Switch AI model\n\
          /clear — Reset chat memory\n\
          /help — Show this menu\n\
@@ -1953,6 +1976,202 @@ async fn maybe_run_visual_check(
         .map(|(v, _)| v)
 }
 
+fn fmt_signed_money(v: f64) -> String {
+    if v >= 0.0 {
+        format!("+${v:.2}")
+    } else {
+        format!("-${:.2}", v.abs())
+    }
+}
+
+pub fn format_telegram_mm(v: &Value) -> String {
+    let on = v["on"].as_bool().unwrap_or(false);
+    let hours = v["hours"].as_i64().unwrap_or(24);
+    let eq = v["equityUsd"].as_f64().unwrap_or(10_000.0);
+    let refresh_ms = v["refreshMs"].as_i64().unwrap_or(500);
+    let mut lines = vec![format!(
+        "⚖️ Market Maker ({} · {hours}h · eq ${eq:.0} · {refresh_ms}ms)",
+        if on { "paper" } else { "off" }
+    )];
+    let strats = v["strategies"].as_array().map(|a| a.as_slice()).unwrap_or(&[]);
+    let bots = v["bots"].as_array().map(|a| a.as_slice()).unwrap_or(&[]);
+    for s in strats {
+        let name = s["strategy"].as_str().unwrap_or("?");
+        let pnl = s["pnl"].as_f64().unwrap_or(0.0);
+        let zf = s["zeroFeePnl"].as_f64().unwrap_or(pnl);
+        let day = s["dayPnl"].as_f64().unwrap_or(0.0);
+        let bd = s["betaDeltaUsd"].as_f64().unwrap_or(0.0);
+        let rs = s["riskState"].as_str().unwrap_or("normal");
+        let fills = s["fills"].as_u64().unwrap_or(0);
+        let vw_edge = s["vwEdgeBps"].as_f64();
+        let be = s["breakevenFeeBps"].as_f64();
+        let w = &s["window"];
+        let mo = |k: &str| {
+            w["markoutBps"][k]
+                .as_f64()
+                .map_or_else(|| "–".to_string(), |x| format!("{x:+.1}"))
+        };
+        let mut line = format!(
+            "• {name}: {} [0-fee {}] · day {} · {rs} · βΔ {}",
+            fmt_signed_money(pnl),
+            fmt_signed_money(zf),
+            fmt_signed_money(day),
+            fmt_signed_money(bd),
+        );
+        if let Some(e) = vw_edge {
+            line.push_str(&format!(" · edge {e:.1}bp"));
+        }
+        if let Some(b) = be {
+            line.push_str(&format!(" · BE {b:+.1}bp"));
+        }
+        line.push_str(&format!(
+            " · {fills} fills · mo {}/{}/{}bp",
+            mo("1s"),
+            mo("10s"),
+            mo("60s")
+        ));
+        lines.push(line);
+        let pos_parts: Vec<String> = bots
+            .iter()
+            .filter(|b| b["strategy"].as_str() == Some(name))
+            .filter_map(|b| {
+                let sym = b["symbol"].as_str()?.trim_end_matches("USDT");
+                let pos = b["posUsd"].as_f64().unwrap_or(0.0);
+                let hb = b["halfBps"].as_f64().unwrap_or(0.0);
+                Some(format!("{sym} {} ({hb:.1}bp)", fmt_signed_money(pos)))
+            })
+            .collect();
+        if !pos_parts.is_empty() {
+            lines.push(format!("  {}", pos_parts.join(" · ")));
+        }
+    }
+    if strats.is_empty() {
+        lines.push("No market-maker strategies loaded.".into());
+    }
+    lines.join("\n")
+}
+
+pub fn format_telegram_ai(v: &Value, hours: i64) -> String {
+    let st = &v["status"];
+    let mode = st["mode"].as_str().unwrap_or("off");
+    let live_budget = st["aiLiveBudget"].as_bool().unwrap_or(false);
+    let tag = if mode != "off" && !live_budget {
+        format!("{mode} · shadow_ai_probation")
+    } else {
+        mode.to_string()
+    };
+    let picks = &v["picks"];
+    let n = |k: &str| picks[k]["count"].as_u64().unwrap_or(0);
+    let mut lines = vec![
+        format!("🤖 AI Paper Trader ({tag} · {hours}h)"),
+        format!("Picks: {} long · {} short · {} skip", n("long"), n("short"), n("skip")),
+    ];
+    if let Some(rep) = v["reports"].get("ai").filter(|r| r.is_object()) {
+        let closed = rep["closedCount"].as_u64().unwrap_or(0);
+        let open = rep["openCount"].as_u64().unwrap_or(0);
+        let wr = rep["winRate"].as_f64().map_or_else(|| "–".into(), |x| format!("{:.0}%", x * 100.0));
+        let total_r = rep["totalR"].as_f64().unwrap_or(0.0);
+        lines.push(format!("Scorecard: {closed} closed ({open} open) · WR {wr} · Net {total_r:+.2}R"));
+    }
+    if let Some(both) = v["leans"]["models"].get("both").filter(|m| m.is_object()) {
+        let a = &both["all"];
+        let c = a["count"].as_u64().unwrap_or(0);
+        let h1 = a["hitRate1h"].as_f64().map_or_else(|| "–".into(), |x| format!("{:.0}%", x * 100.0));
+        let h4 = a["hitRate4h"].as_f64().map_or_else(|| "–".into(), |x| format!("{:.0}%", x * 100.0));
+        let avg4 = a["avgRet4hPct"].as_f64().map_or_else(|| "–".into(), |x| format!("{x:+.2}%"));
+        lines.push(format!("Both-lean consensus: {c} leans · 1h {h1} · 4h {h4} (avg {avg4})"));
+    }
+    if let Some(open) = v["open"].as_array().filter(|a| !a.is_empty()) {
+        lines.push(format!("Open AI trades ({}):", open.len()));
+        for t in open.iter().take(5) {
+            let coin = t["coin"].as_str().unwrap_or("?");
+            let side = t["side"].as_str().unwrap_or("?").to_uppercase();
+            let entry = t["entryPrice"].as_f64().map_or_else(|| "?".into(), fmt_alert_price);
+            let stop = t["stopPrice"].as_f64().map_or_else(|| "?".into(), fmt_alert_price);
+            let tp = t["target2r"].as_f64().map_or_else(|| "?".into(), fmt_alert_price);
+            lines.push(format!("• {coin} {side} @ {entry} (stop {stop} · 2R {tp})"));
+        }
+    }
+    lines.join("\n")
+}
+
+async fn handle_telegram_mm(state: &AppState, args: &str) -> String {
+    let mut hours: i64 = 24;
+    for raw in args.split_whitespace() {
+        let low = raw.to_ascii_lowercase();
+        if let Some(d) = low.strip_suffix('d').and_then(|s| s.parse::<i64>().ok()) {
+            hours = d * 24;
+        } else if let Some(h) = low.strip_suffix('h').and_then(|s| s.parse::<i64>().ok()) {
+            hours = h;
+        }
+    }
+    let hours = hours.clamp(1, 24 * 90);
+    let q = crate::market_maker::MmQuery { hours: Some(hours) };
+    match crate::market_maker::get_market_maker(
+        axum::extract::State(state.clone()),
+        axum::http::HeaderMap::new(),
+        axum::extract::Query(q),
+    )
+    .await
+    {
+        Ok(axum::Json(v)) => format_telegram_mm(&v),
+        Err(e) => format!("Could not load Market Maker scorecard: {}", e.1),
+    }
+}
+
+async fn handle_telegram_ai(state: &AppState, default_coin: &str, args: &str) -> String {
+    let parts: Vec<&str> = args.split_whitespace().collect();
+    if parts.first().is_some_and(|p| p.eq_ignore_ascii_case("sheet")) {
+        let raw_coin = parts.get(1).copied().unwrap_or(default_coin);
+        let sym = raw_coin.trim_start_matches('$').to_ascii_uppercase();
+        let coin = known_coin_alias(&sym).map_or(sym, str::to_string);
+        if !valid_coin(&coin) {
+            return "Invalid coin. Example: /ai sheet BTC".to_string();
+        }
+        let q = crate::ai_trader::AiQuery { hours: None, coin: Some(coin.clone()), limit: None };
+        return match crate::ai_trader::get_sheet(
+            axum::extract::State(state.clone()),
+            axum::http::HeaderMap::new(),
+            axum::extract::Query(q),
+        )
+        .await
+        {
+            Ok(axum::Json(v)) => v["sheet"].as_str().unwrap_or("No sheet available.").to_string(),
+            Err(e) => format!("Could not load AI signal sheet: {}", e.1),
+        };
+    }
+    let mut hours: i64 = 168;
+    let mut coin: Option<String> = None;
+    for raw in &parts {
+        let low = raw.to_ascii_lowercase();
+        if let Some(d) = low.strip_suffix('d').and_then(|s| s.parse::<i64>().ok()) {
+            hours = d * 24;
+            continue;
+        }
+        if let Some(h) = low.strip_suffix('h').and_then(|s| s.parse::<i64>().ok()) {
+            hours = h;
+            continue;
+        }
+        let sym = raw.trim_start_matches('$').to_ascii_uppercase();
+        let resolved = known_coin_alias(&sym).map_or(sym, str::to_string);
+        if valid_coin(&resolved) {
+            coin = Some(resolved);
+        }
+    }
+    let hours = hours.clamp(1, 24 * 90);
+    let q = crate::ai_trader::AiQuery { hours: Some(hours), coin, limit: Some(10) };
+    match crate::ai_trader::get_ai_trader(
+        axum::extract::State(state.clone()),
+        axum::http::HeaderMap::new(),
+        axum::extract::Query(q),
+    )
+    .await
+    {
+        Ok(axum::Json(v)) => format_telegram_ai(&v, hours),
+        Err(e) => format!("Could not load AI Trader status: {}", e.1),
+    }
+}
+
 async fn handle_telegram_paper(state: &AppState, args: &str) -> String {
     let mut hours: i64 = 168;
     let mut coin: Option<String> = None;
@@ -2062,9 +2281,28 @@ pub async fn handle_telegram_chat(state: &AppState, chat_id: i64, owner: &str, r
             "/watch" | "/watches" => handle_telegram_watch(state, owner, args).await,
             "/eval" | "/decisions" | "/stats" => handle_telegram_eval(state, chat_id, &snap.last_coin, args).await,
             "/paper" | "/pnl" => handle_telegram_paper(state, args).await,
+            "/mm" | "/marketmaker" => handle_telegram_mm(state, args).await,
+            "/ai" | "/aitrader" => handle_telegram_ai(state, &snap.last_coin, args).await,
             "/news" => crate::news::telegram_news(state, args).await,
             "/digest" | "/daily" => crate::daily_report::build(state).await,
             "/visual" | "/heatmap" => handle_telegram_visual(state, chat_id, &snap.last_coin, args).await,
+            "/kill" | "/killswitch" => {
+                let reason = if args.trim().is_empty() {
+                    format!("telegram_chat_{chat_id}")
+                } else {
+                    format!("telegram: {}", args.trim())
+                };
+                let res = state.live_exec.engage_kill_switch(&reason);
+                let exec = state.live_exec.clone();
+                tokio::spawn(async move {
+                    exec.cancel_open_orders_best_effort().await;
+                });
+                format!(
+                    "🛑 Live Execution Kill Switch ENGAGED\nMode: {} · Reason: {}\nAll new live/testnet/dry-run orders halted; open order cancel dispatched.",
+                    res["mode"].as_str().unwrap_or("off"),
+                    res["reason"].as_str().unwrap_or(&reason),
+                )
+            }
             "/scan" => {
                 let w_min = args
                     .split_whitespace()
@@ -2447,5 +2685,48 @@ mod tests {
         let s_txt = format_telegram_scan(&scan);
         assert!(s_txt.contains("WhaleTape Confluence Scan (15m)"));
         assert!(s_txt.contains("🟢 BTC · BULLISH (+4, 3 sig)"));
+    }
+
+    #[test]
+    fn formats_telegram_mm_and_ai_commands() {
+        let mm = json!({
+            "on": true,
+            "hours": 24,
+            "equityUsd": 10000.0,
+            "refreshMs": 500,
+            "strategies": [{
+                "strategy": "stoikov",
+                "pnl": -12.5,
+                "zeroFeePnl": 18.0,
+                "startingBalanceUsd": 10000.0,
+                "endingBalanceUsd": 9987.5,
+                "dayPnl": -4.2,
+                "betaDeltaUsd": 420.0,
+                "riskState": "normal",
+                "fills": 120,
+                "volumeUsd": 80000.0,
+                "vwEdgeBps": 4.2,
+                "breakevenFeeBps": 2.25,
+                "window": { "fills": 60, "markoutBps": { "1s": 0.4, "10s": 0.2, "60s": -0.3 } }
+            }],
+            "bots": [{ "strategy": "stoikov", "symbol": "BTCUSDT", "posUsd": 420.0, "halfBps": 7.5 }]
+        });
+        let mm_txt = format_telegram_mm(&mm);
+        assert!(mm_txt.contains("Market Maker (paper · 24h"), "{mm_txt}");
+        assert!(mm_txt.contains("stoikov"), "{mm_txt}");
+        assert!(mm_txt.contains("+$18.00"), "{mm_txt}");
+        assert!(mm_txt.contains("mo +0.4/+0.2/-0.3bp"), "{mm_txt}");
+
+        let ai = json!({
+            "status": { "mode": "paper", "aiLiveBudget": false, "coins": ["BTC", "ETH", "SOL"], "minP": 0.45, "everyMin": 60 },
+            "picks": { "long": { "count": 5, "hitRate4h": 0.4 }, "short": { "count": 4, "hitRate4h": 0.5 }, "skip": { "count": 12 } },
+            "leans": { "models": { "both": { "all": { "count": 15, "hitRate1h": 0.53, "hitRate4h": 0.6, "avgRet4hPct": 0.25 } } } },
+            "reports": { "ai": { "closedCount": 10, "openCount": 1, "winRate": 0.4, "totalR": -1.2 } },
+            "open": [{ "coin": "ETH", "side": "short", "entryPrice": 1460.0, "stopPrice": 1478.0, "target2r": 1424.0 }]
+        });
+        let ai_txt = format_telegram_ai(&ai, 168);
+        assert!(ai_txt.contains("AI Paper Trader (paper · shadow_ai_probation"), "{ai_txt}");
+        assert!(ai_txt.contains("5 long · 4 short · 12 skip"), "{ai_txt}");
+        assert!(ai_txt.contains("ETH SHORT @ 1,460.00"), "{ai_txt}");
     }
 }

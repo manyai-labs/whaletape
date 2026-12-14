@@ -77,7 +77,35 @@ pub const AI_CALIBRATION_MIN_SAMPLES: usize = 10;
 pub const AI_CALIBRATION_MAX_GAP: f64 = 0.25;
 pub const SHADOW_DO_NOT_DEPLOY: &str = "shadow_do_not_deploy";
 pub const SHADOW_AI_PROBATION: &str = "shadow_ai_probation";
+pub const SHADOW_PASSIVE_ABSORPTION: &str = "shadow_passive_absorption";
+pub const SHADOW_MACRO_NEWS: &str = "shadow_macro_news";
+/// Data-backed breakeven profit-lock on `gate_alert`/`ai`: once MFE hits +1.0R,
+/// ratchet stop to +0.10R while keeping 100% size running to 2R limit TP.
+pub const GATE_BE_TRIGGER_R: f64 = 1.0;
+pub const GATE_BE_LOCK_R: f64 = 0.10;
 pub const DEFAULT_PAPER_EQUITY_USD: f64 = 10_000.0;
+
+fn env_true(var: &str) -> bool {
+    std::env::var(var)
+        .ok()
+        .is_some_and(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+}
+
+/// Quarantine empirically negative-expectancy sub-regimes into shadow (`risk_mult = 0.0`)
+/// unless explicitly opted back in via env override:
+/// - `gate_alert` + `passive_absorption` (-18.70R net across 58 live trades; 25.9% WR)
+/// - `news` + `macro` (26.8% unconfirmed / -0.83% 4h fade in live news eval)
+pub fn shadow_quarantine_tag(source: &str, archetype_or_cat: Option<&str>, allow_override: bool) -> Option<&'static str> {
+    if allow_override {
+        return None;
+    }
+    let tag = archetype_or_cat.unwrap_or("").trim().to_ascii_lowercase();
+    match (source, tag.as_str()) {
+        ("gate_alert", "passive_absorption") => Some(SHADOW_PASSIVE_ABSORPTION),
+        ("news", "macro") => Some(SHADOW_MACRO_NEWS),
+        _ => None,
+    }
+}
 
 pub fn paper_equity_usd() -> f64 {
     std::env::var("TRADOOR_PAPER_EQUITY_USD")
@@ -1416,19 +1444,23 @@ pub fn evaluate_open_trade_step(
         return None;
     }
 
-    // Standard single-leg exit (`gate_alert`, `ai`, `news_only`): pure 2R passive limit TP (3R on gap-through).
+    // Standard single-leg exit (`gate_alert`, `ai`, `news_only`):
+    // `gate_alert` & `ai` ratchet stop to `+0.10R` once MFE hits `+1.0R` while keeping 100% size to `2R` limit TP.
     if (is_long && mark_price <= stop) || (!is_long && mark_price >= stop) {
-        let pnl_pct = -((initial_risk / entry) * 100.0);
+        let signed = if is_long { stop - entry } else { entry - stop };
+        let gross_r = signed / initial_risk;
+        let pnl_pct = (signed / entry) * 100.0;
+        let status = if partial_tp_hit && gross_r >= 0.0 { "be_lock" } else { "stopped" };
         return Some(TradeExitStep::Closed {
-            status: "stopped",
+            status,
             exit_price: stop,
-            gross_r: -1.0,
+            gross_r,
             pnl_pct,
             exit_cost_kind: ExitCostKind::TakerExit,
-            partial_tp_hit: false,
-            partial_tp_price: None,
+            partial_tp_hit,
+            partial_tp_price,
             partial_tp_frac: 0.0,
-            partial_tp_r: None,
+            partial_tp_r,
         });
     }
     if (is_long && mark_price >= target_3r) || (!is_long && mark_price <= target_3r) {
@@ -1441,10 +1473,10 @@ pub fn evaluate_open_trade_step(
             gross_r: r,
             pnl_pct,
             exit_cost_kind: ExitCostKind::LimitTp,
-            partial_tp_hit: false,
-            partial_tp_price: None,
+            partial_tp_hit,
+            partial_tp_price,
             partial_tp_frac: 0.0,
-            partial_tp_r: None,
+            partial_tp_r,
         });
     }
     if (is_long && mark_price >= target_2r) || (!is_long && mark_price <= target_2r) {
@@ -1457,11 +1489,32 @@ pub fn evaluate_open_trade_step(
             gross_r: r,
             pnl_pct,
             exit_cost_kind: ExitCostKind::LimitTp,
-            partial_tp_hit: false,
-            partial_tp_price: None,
+            partial_tp_hit,
+            partial_tp_price,
             partial_tp_frac: 0.0,
-            partial_tp_r: None,
+            partial_tp_r,
         });
+    }
+    // Ratchet stop to +0.10R profit-lock once MFE crosses +1.0R on `gate_alert`/`ai` (100% runner kept).
+    if matches!(source, "gate_alert" | "ai") && !partial_tp_hit {
+        let trigger_px = if is_long {
+            entry + GATE_BE_TRIGGER_R * initial_risk
+        } else {
+            entry - GATE_BE_TRIGGER_R * initial_risk
+        };
+        if (is_long && mark_price >= trigger_px) || (!is_long && mark_price <= trigger_px) {
+            let new_stop = if is_long {
+                entry + GATE_BE_LOCK_R * initial_risk
+            } else {
+                entry - GATE_BE_LOCK_R * initial_risk
+            };
+            return Some(TradeExitStep::PartialTp {
+                partial_price: trigger_px,
+                partial_frac: 0.0,
+                partial_r: GATE_BE_TRIGGER_R,
+                new_stop_price: new_stop,
+            });
+        }
     }
     if now >= deadline {
         let signed = if is_long { mark_price - entry } else { entry - mark_price };
@@ -1820,22 +1873,30 @@ pub async fn open_news_paper_trade(
         _ => false,
     };
 
-    let (risk_mult, risk_note, supersede_news_only) = match evaluate_entry_risk(
-        &snapshot,
-        &open_positions,
-        source,
-        coin,
-        side,
-        risk_pct,
-        story_id,
-        existing_story_news,
-    ) {
-        EntryRiskDecision::Allow { risk_mult, risk_note, supersede_news_only_story } => {
-            (risk_mult, risk_note, supersede_news_only_story)
-        }
-        EntryRiskDecision::Skip { reason } => {
-            tracing::info!(source, coin, side, ?story_id, reason = %reason, "skipped catalyst paper trade by risk engine");
+    let macro_quarantine = shadow_quarantine_tag(source, Some(category), env_true("TRADOOR_NEWS_ALLOW_MACRO"));
+    let (risk_mult, risk_note, supersede_news_only) = if let Some(tag) = macro_quarantine {
+        if open_positions.iter().any(|p| p.source == source && p.coin == coin) {
             return None;
+        }
+        (0.0, tag.to_string(), false)
+    } else {
+        match evaluate_entry_risk(
+            &snapshot,
+            &open_positions,
+            source,
+            coin,
+            side,
+            risk_pct,
+            story_id,
+            existing_story_news,
+        ) {
+            EntryRiskDecision::Allow { risk_mult, risk_note, supersede_news_only_story } => {
+                (risk_mult, risk_note, supersede_news_only_story)
+            }
+            EntryRiskDecision::Skip { reason } => {
+                tracing::info!(source, coin, side, ?story_id, reason = %reason, "skipped catalyst paper trade by risk engine");
+                return None;
+            }
         }
     };
 
@@ -1928,20 +1989,33 @@ pub async fn maybe_open_from_alert(
     let Ok((snapshot, open_positions)) = load_risk_inputs(&client, opened_at).await else { return None };
 
     let (stop_price, risk_pct, stop_reason) = select_structural_stop(side, coin, entry_price, brief);
-    let (risk_mult, risk_note) = match evaluate_entry_risk(
-        &snapshot,
-        &open_positions,
-        source,
-        coin,
-        side,
-        risk_pct,
-        None,
-        false,
-    ) {
-        EntryRiskDecision::Allow { risk_mult, risk_note, .. } => (risk_mult, risk_note),
-        EntryRiskDecision::Skip { reason } => {
-            tracing::info!(source, coin, side, risk_pct = format!("{risk_pct:.2}%"), reason = %reason, "skipped alert paper trade by risk engine");
+    let quarantine = shadow_quarantine_tag(source, Some(&c.archetype), env_true("TRADOOR_GATE_ALLOW_PASSIVE"));
+    let (risk_mult, risk_note) = if let Some(tag) = quarantine {
+        // Record & grade quarantined archetype honestly at 0.0x live budget without blocking live slots.
+        let min_stop = if matches!(coin, "BTC" | "ETH") { MIN_STOP_PCT_MAJOR * 100.0 } else { MIN_STOP_PCT_ALT * 100.0 };
+        if risk_pct < min_stop - EPS || risk_pct > MAX_STOP_PCT * 100.0 + EPS {
             return None;
+        }
+        if open_positions.iter().any(|p| p.source == source && p.coin == coin) {
+            return None;
+        }
+        (0.0, tag.to_string())
+    } else {
+        match evaluate_entry_risk(
+            &snapshot,
+            &open_positions,
+            source,
+            coin,
+            side,
+            risk_pct,
+            None,
+            false,
+        ) {
+            EntryRiskDecision::Allow { risk_mult, risk_note, .. } => (risk_mult, risk_note),
+            EntryRiskDecision::Skip { reason } => {
+                tracing::info!(source, coin, side, risk_pct = format!("{risk_pct:.2}%"), reason = %reason, "skipped alert paper trade by risk engine");
+                return None;
+            }
         }
     };
 
@@ -2705,8 +2779,10 @@ fn valid_source(s: &str) -> bool {
 /// `GET /api/whales/paper-trades?hours=168&coin=&source=`
 pub async fn get_paper_trades(
     State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
     Query(q): Query<PaperQuery>,
 ) -> ApiResult<Json<Value>> {
+    crate::decisions::require_desk_read_auth(&state, &headers, "read paper trades").await?;
     let hours = q.hours.unwrap_or(168).clamp(1, 24 * 90);
     let coin = q
         .coin
@@ -3173,19 +3249,30 @@ mod tests {
             other => panic!("expected 2h expiry close, got {other:?}"),
         }
 
-        // Verify gate_alert keeps PURE 2R exit (NO partial TP at 1.0R) and expires at 12h (not 24h).
+        // Verify gate_alert stays open below +1.0R, ratchets stop to +0.10R (0% partial size) once +1.0R is reached,
+        // keeps 100% size running to 2.0R limit TP, and expires at 12h.
         let ga_exp = Some(t0 + EXPIRY_MS);
         assert_eq!(EXPIRY_MS, 12 * 3_600_000);
         assert_eq!(
             evaluate_open_trade_step(
                 "gate_alert", "long", 100.0, 99.0, 102.0, 103.0, 1.0, t0, ga_exp,
-                false, None, 0.0, None, 101.5, t0 + 6 * 3_600_000,
+                false, None, 0.0, None, 100.8, t0 + 6 * 3_600_000,
             ),
             None
         );
         match evaluate_open_trade_step(
             "gate_alert", "long", 100.0, 99.0, 102.0, 103.0, 1.0, t0, ga_exp,
-            false, None, 0.0, None, 102.1, t0 + 6 * 3_600_000,
+            false, None, 0.0, None, 101.5, t0 + 6 * 3_600_000,
+        ) {
+            Some(TradeExitStep::PartialTp { partial_frac, new_stop_price, .. }) => {
+                assert_eq!(partial_frac, 0.0);
+                assert!((new_stop_price - 100.10).abs() < 1e-9);
+            }
+            other => panic!("expected gate_alert 0%-partial stop-lock at +1.5R, got {other:?}"),
+        }
+        match evaluate_open_trade_step(
+            "gate_alert", "long", 100.0, 100.10, 102.0, 103.0, 1.0, t0, ga_exp,
+            true, Some(101.5), 0.0, Some(1.0), 102.1, t0 + 6 * 3_600_000,
         ) {
             Some(TradeExitStep::Closed { status, gross_r, exit_cost_kind, .. }) => {
                 assert_eq!(status, "tp2");
@@ -3765,6 +3852,60 @@ mod tests {
                     other => panic!("expected SOL >1.50% skip for {src}, got {other:?}"),
                 }
             }
+        }
+    }
+
+    #[test]
+    fn passive_absorption_and_macro_news_quarantine_to_shadow_while_edge_archetypes_stay_live() {
+        assert_eq!(shadow_quarantine_tag("gate_alert", Some("passive_absorption"), false), Some(SHADOW_PASSIVE_ABSORPTION));
+        assert_eq!(shadow_quarantine_tag("gate_alert", Some("passive_absorption"), true), None);
+        assert_eq!(shadow_quarantine_tag("gate_alert", Some("spot_led_breakout"), false), None);
+        assert_eq!(shadow_quarantine_tag("gate_alert", Some("distribution_top"), false), None);
+        assert_eq!(shadow_quarantine_tag("news", Some("macro"), false), Some(SHADOW_MACRO_NEWS));
+        assert_eq!(shadow_quarantine_tag("news", Some("security"), false), None);
+        assert_eq!(shadow_quarantine_tag("news", Some("geopolitical"), false), None);
+    }
+
+    #[test]
+    fn gate_alert_locks_profit_stop_at_1r_and_exits_at_be_lock_or_full_2r() {
+        let entry = 100.0;
+        let stop = 99.0; // 1.0% risk = $1.00
+        let tp2 = 102.0;
+        let tp3 = 103.0;
+        let t0 = 1_000_000i64;
+
+        // 1. Price rallies to +1.05R -> triggers +0.10R stop profit-lock with 0% partial close.
+        match evaluate_open_trade_step(
+            "gate_alert", "long", entry, stop, tp2, tp3, 1.0, t0, None, false, None, 0.0, None, 101.05, t0 + 60_000,
+        ) {
+            Some(TradeExitStep::PartialTp { partial_frac, new_stop_price, .. }) => {
+                assert_eq!(partial_frac, 0.0, "gate_alert keeps 100% size running to 2R");
+                assert!((new_stop_price - 100.10).abs() < 1e-6, "stop moved to +0.10R: {new_stop_price}");
+            }
+            other => panic!("expected +1R profit-lock step, got {other:?}"),
+        }
+
+        // 2. Price reverses to hit the ratcheted stop at 100.10 -> closes as `be_lock` at +0.10R (NOT -1.0R!).
+        match evaluate_open_trade_step(
+            "gate_alert", "long", entry, 100.10, tp2, tp3, 1.0, t0, None, true, Some(101.0), 0.0, Some(1.0), 100.05, t0 + 120_000,
+        ) {
+            Some(TradeExitStep::Closed { status, gross_r, exit_price, .. }) => {
+                assert_eq!(status, "be_lock");
+                assert!((exit_price - 100.10).abs() < 1e-6);
+                assert!((gross_r - 0.10).abs() < 1e-6, "expected +0.10R, got {gross_r}");
+            }
+            other => panic!("expected be_lock close, got {other:?}"),
+        }
+
+        // 3. Price continues from locked state to 102.0 -> closes full 2.0R passive limit TP!
+        match evaluate_open_trade_step(
+            "gate_alert", "long", entry, 100.10, tp2, tp3, 1.0, t0, None, true, Some(101.0), 0.0, Some(1.0), 102.05, t0 + 180_000,
+        ) {
+            Some(TradeExitStep::Closed { status, gross_r, .. }) => {
+                assert_eq!(status, "tp2");
+                assert!((gross_r - 2.0).abs() < 1e-6);
+            }
+            other => panic!("expected full tp2 close, got {other:?}"),
         }
     }
 }

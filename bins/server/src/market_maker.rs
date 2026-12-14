@@ -43,7 +43,8 @@ pub const TAKER_FEE: f64 = 0.0005;
 /// Default reference equity per strategy, in USDT (env `TRADOOR_MM_EQUITY_USD`).
 pub const DEFAULT_EQUITY_USD: f64 = 10_000.0;
 /// Default resting quote refresh cadence, in milliseconds (env `TRADOOR_MM_REFRESH_MS`).
-pub const DEFAULT_REFRESH_MS: i64 = 1_500;
+/// Lowered from 1500ms -> 500ms after live fill analysis showed 27-32% negative-edge stale-quote pickoffs.
+pub const DEFAULT_REFRESH_MS: i64 = 500;
 /// Optional absolute UTC daily loss cap in USDT (`0` uses per-strategy % of equity ladder).
 /// When explicitly set `> 0`, caps the strategy's hard daily stop at `min(equity_hard, limit)`.
 pub const DEFAULT_DAILY_LOSS_USD: f64 = 0.0;
@@ -879,27 +880,28 @@ impl Bot {
                 let pull_bid = w <= -WHALE_PULL && inv >= -0.5;
                 let pull_ask = w >= WHALE_PULL && inv <= 0.5;
 
-                // Muted `lean = 0.25` from live trade flow only (never let whale pulls chase BBO on safe side).
-                let f_lean = if pull_bid || pull_ask { 0.0 } else { lean * f * h };
-                let micro_bps = if mid > 0.0 { (book.micro() - mid) / mid * 1e4 } else { 0.0 };
-                let raw_shift = inv_shift - f_lean - micro_bps;
+                // Defensive-only flow/whale model: never tighten quotes into short-term micro-bursts
+                // (live 60s markouts showed chasing flow caused -3.7 to -5.4 bp adverse selection).
                 let max_shift = if coin_reduce_only { h } else { (h - floor).max(0.0) };
-                let shift = raw_shift.clamp(-max_shift, max_shift);
+                let shift = inv_shift.clamp(-max_shift, max_shift);
 
                 let mut bd = h + shift;
                 let mut ad = h - shift;
 
-                // Never allow bullish/bearish whale alerts (or BTC contagion) to tighten the safe side below `h`.
-                if w > 0.0 || btc_w > 0.0 {
+                // Never allow flow, microprice, or whale signals to tighten either side below `h`.
+                if f > 0.0 || w > 0.0 || btc_w > 0.0 {
                     bd = bd.max(h);
                 }
-                if w < 0.0 || btc_w < 0.0 {
+                if f < 0.0 || w < 0.0 || btc_w < 0.0 {
                     ad = ad.max(h);
                 }
 
                 // Asymmetric widening on the endangered side only (purely additive >= 0).
-                let bid_pressure = (-f).max(0.0) + (-w).max(0.0) + (-btc_w).max(0.0) + conflict + btc_conflict;
-                let ask_pressure = f.max(0.0) + w.max(0.0) + btc_w.max(0.0) + conflict + btc_conflict;
+                let micro_bps = if mid > 0.0 { (book.micro() - mid) / mid * 1e4 } else { 0.0 };
+                let micro_bid_p = (-micro_bps / h.max(1.0)).clamp(0.0, 1.0) * lean;
+                let micro_ask_p = (micro_bps / h.max(1.0)).clamp(0.0, 1.0) * lean;
+                let bid_pressure = (-f).max(0.0) + (-w).max(0.0) + (-btc_w).max(0.0) + conflict + btc_conflict + micro_bid_p;
+                let ask_pressure = f.max(0.0) + w.max(0.0) + btc_w.max(0.0) + conflict + btc_conflict + micro_ask_p;
                 bd += h * widen * bid_pressure;
                 ad += h * widen * ask_pressure;
 
@@ -1050,18 +1052,30 @@ impl Bot {
         let (requote, refresh) = (self.p.requote_bps, self.p.refresh_ms);
         let passive_unwind = ctx.risk_state == RiskState::UnwindPassive;
         let whale_at = matches!(self.p.model, Model::Flow { .. }).then_some(self.whale).flatten().map(|w| w.at);
-        let off = |have: &Option<Quote>, want: &Option<Quote>| match (have, want) {
+        let floor = self.p.half_floor_bps;
+        let mid_now = book.mid();
+        let off = |have: &Option<Quote>, want: &Option<Quote>, is_bid: bool| match (have, want) {
             (Some(h), Some(w)) => {
                 if passive_unwind {
                     return (h.price - w.price).abs() >= tick(self.p.symbol) * 0.5
                         || (h.qty - w.qty).abs() > h.qty.max(1e-9) * 0.25;
                 }
                 let bps = (h.price - w.price).abs() / w.price * 1e4;
+                // Asymmetric adverse-drift guard: if mid moved TOWARD our resting quote so remaining
+                // margin dropped below 65% of `half_floor_bps` (or our quote needs to retreat >= 35% of base_half),
+                // cancel/replace IMMEDIATELY instead of waiting `refresh_ms` and eating negative-edge fills!
+                let margin_bps = if is_bid {
+                    (mid_now - h.price) / mid_now * 1e4
+                } else {
+                    (h.price - mid_now) / mid_now * 1e4
+                };
+                let retreating = if is_bid { w.price < h.price } else { w.price > h.price };
+                let adverse_danger = retreating && (margin_bps < floor * 0.65 || bps > base_half * 0.45);
                 let qty_shrink = w.qty < h.qty * 0.85;
                 let qty_changed = (h.qty - w.qty).abs() > h.qty.max(1e-9) * 0.15;
                 let placed = h.live_at - LATENCY_MS;
                 let fresh_whale = whale_at.is_some_and(|t| t > placed);
-                qty_shrink || ((bps > requote || qty_changed) && (now >= placed + refresh || fresh_whale)) || bps > base_half
+                adverse_danger || qty_shrink || ((bps > requote || qty_changed) && (now >= placed + refresh || fresh_whale)) || bps > base_half
             }
             (None, None) => false,
             _ => true,
@@ -1072,11 +1086,11 @@ impl Bot {
             }
             *have = want.map(|q| Quote { live_at: now + LATENCY_MS, ..q });
         };
-        if off(&self.bid, &want_bid) {
+        if off(&self.bid, &want_bid, true) {
             replace(&mut self.bid, &mut self.old_bid, want_bid);
             self.requotes += 1;
         }
-        if off(&self.ask, &want_ask) {
+        if off(&self.ask, &want_ask, false) {
             replace(&mut self.ask, &mut self.old_ask, want_ask);
             self.requotes += 1;
         }
@@ -1704,6 +1718,46 @@ pub struct MarketMaker {
 }
 
 impl MarketMaker {
+    pub fn epoch_ms(&self) -> i64 {
+        self.epoch_ms
+    }
+
+    /// Lightweight in-memory status snapshot for `/api/admin/status`.
+    pub fn health_summary(&self) -> Value {
+        let strategies: Vec<Value> = self
+            .engine
+            .lock()
+            .map(|eng| {
+                STRATEGIES
+                    .iter()
+                    .map(|&s| {
+                        let r = eng.risk.get(s).cloned().unwrap_or_default();
+                        let bots: Vec<&Bot> = eng.bots.iter().filter(|b| b.p.strategy == s).collect();
+                        let pnl: f64 = bots.iter().map(|b| b.equity()).sum();
+                        let zf: f64 = bots.iter().map(|b| b.equity() + b.fees).sum();
+                        let fills: u64 = bots.iter().map(|b| b.fills).sum();
+                        let (beta_delta, gross) = eng.portfolio_exposure(s);
+                        json!({
+                            "strategy": s,
+                            "riskState": r.state.as_str(),
+                            "pnl": pnl,
+                            "zeroFeePnl": zf,
+                            "fills": fills,
+                            "betaDeltaUsd": beta_delta,
+                            "grossUsd": gross,
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        json!({
+            "on": self.on,
+            "epochMs": self.epoch_ms,
+            "refreshMs": self.refresh_ms,
+            "strategies": strategies,
+        })
+    }
+
     pub fn new(mode: &str, daily_loss_limit_usd: f64) -> Arc<Self> {
         let on = matches!(mode.trim().to_ascii_lowercase().as_str(), "paper" | "on" | "true" | "1");
         let equity_usd = env_f64("TRADOOR_MM_EQUITY_USD", DEFAULT_EQUITY_USD);
@@ -1890,6 +1944,8 @@ impl MarketMaker {
         let (mut heard_t, mut heard_b) = (Instant::now(), Instant::now());
         let mut risk_tick = tokio::time::interval(Duration::from_secs(1));
         risk_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut ping_tick = tokio::time::interval(Duration::from_secs(25));
+        ping_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tokio::select! {
                 frame = tws.next() => {
@@ -1897,6 +1953,10 @@ impl MarketMaker {
                     heard_t = Instant::now();
                     let text = match frame? {
                         Message::Text(t) => t.to_string(),
+                        Message::Ping(p) => {
+                            tws.send(Message::Pong(p)).await?;
+                            continue;
+                        }
                         Message::Close(_) => return Ok(()),
                         _ => continue,
                     };
@@ -1907,10 +1967,18 @@ impl MarketMaker {
                     heard_b = Instant::now();
                     let text = match frame? {
                         Message::Text(t) => t.to_string(),
+                        Message::Ping(p) => {
+                            bws.send(Message::Pong(p)).await?;
+                            continue;
+                        }
                         Message::Close(_) => return Ok(()),
                         _ => continue,
                     };
                     self.on_frame(&text, tx)?;
+                }
+                _ = ping_tick.tick() => {
+                    let _ = tws.send(Message::Ping(Vec::new().into())).await;
+                    let _ = bws.send(Message::Ping(Vec::new().into())).await;
                 }
                 _ = risk_tick.tick() => {
                     self.on_tick(tx)?;
@@ -2114,7 +2182,12 @@ fn window_json_from_row(r: &deadpool_postgres::tokio_postgres::Row, off: usize) 
 
 /// `GET /api/market-maker?hours=24`: each strategy and bot now, with dual VIP-0/Zero-Fee PnL,
 /// risk/unwind state, beta-delta exposure, fills, markouts and inventory history over the window.
-pub async fn get_market_maker(State(state): State<AppState>, Query(q): Query<MmQuery>) -> ApiResult<Json<Value>> {
+pub async fn get_market_maker(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    Query(q): Query<MmQuery>,
+) -> ApiResult<Json<Value>> {
+    crate::decisions::require_desk_read_auth(&state, &headers, "read market maker state").await?;
     let hours = q.hours.unwrap_or(24).clamp(1, 24 * 90);
     let now = now_ms();
     let since = now - hours * 3_600_000;
@@ -2328,7 +2401,7 @@ mod tests {
         let bots = default_bots();
         assert_eq!(bots.len(), 9);
         for b in &bots {
-            assert_eq!(b.refresh_ms, 1_500);
+            assert_eq!(b.refresh_ms, 500);
             let floor = match b.symbol {
                 "SOLUSDT" => 8.0,
                 _ => 6.0,
@@ -2868,17 +2941,18 @@ mod tests {
     }
 
     #[test]
-    fn quotes_rest_until_1500ms_refresh_and_cancelled_quote_can_fill_during_latency() {
+    fn quotes_rest_until_refresh_and_cancelled_quote_can_fill_during_latency() {
         let mut b = bot();
         b.on_book(bk(100_000.0, 100_000.1), 0);
         let first = b.bid.unwrap().price;
-        // 3 bp later, 500 ms on: rests (refresh is 1.5 s, and 3 bp is under 10 bp half spread).
-        b.on_book(bk(100_030.0, 100_030.1), 500);
+        // 3 bp later, 250 ms on: rests (refresh is 500 ms, 3 bp is under 0.45 * 10 bp adverse trigger,
+        // and remaining ask margin is 7 bp >= 0.65 * 6 bp floor).
+        b.on_book(bk(100_030.0, 100_030.1), 250);
         assert_eq!(b.bid.unwrap().price, first);
-        // After 1,500 ms it refreshes; the old one can still fill during 150 ms cancel latency.
-        b.on_book(bk(100_030.0, 100_030.1), 1_600);
+        // After 500 ms it refreshes; the old one can still fill during 150 ms cancel latency.
+        b.on_book(bk(100_030.0, 100_030.1), 600);
         assert!(b.bid.unwrap().price > first);
-        let f = b.on_trade(first - 1.0, 1.0, false, 1_650).unwrap();
+        let f = b.on_trade(first - 1.0, 1.0, false, 650).unwrap();
         assert_eq!(f.price, first);
     }
 
@@ -3029,5 +3103,40 @@ mod tests {
         assert_eq!(effective_since(epoch_ms - 86_400_000, epoch_ms), epoch_ms);
         assert_eq!(effective_since(epoch_ms, epoch_ms), epoch_ms);
         assert_eq!(effective_since(epoch_ms + 3_600_000, epoch_ms), epoch_ms + 3_600_000);
+    }
+
+    #[test]
+    fn adverse_drift_forces_immediate_requote_before_mid_reaches_resting_quote() {
+        assert_eq!(DEFAULT_REFRESH_MS, 500);
+        let mut b = bot_for("fixed", "BTCUSDT");
+        // Place quotes around mid = 100,000.0 (fixed BTC half_spread = 10 bp => bid at 99,900.0, floor = 6 bp).
+        b.on_book(bk(99_999.9, 100_000.1), 10_000);
+        let bid0 = b.bid.unwrap().price;
+        assert!((bid0 - 99_900.0).abs() < 1.0, "initial bid {bid0}");
+        let req0 = b.requotes;
+
+        // 100ms later (well inside refresh_ms=500ms!), mid drops 6.5 bp toward our bid -> remaining margin 3.5 bp < 0.65 * 6 bp (3.9 bp).
+        // Must cancel/requote IMMEDIATELY so sweepers cannot fill us at negative edge!
+        b.on_book(bk(99_934.9, 99_935.1), 10_100);
+        assert!(b.requotes > req0, "adverse drift within refresh window must immediately retreat bid");
+        assert!(b.bid.unwrap().price < bid0 - 50.0, "retreated bid must restore full 10 bp margin");
+    }
+
+    #[test]
+    fn flow_model_defends_endangered_side_without_tightening_into_micro_bursts() {
+        let mut f = bot_for("flow", "ETHUSDT");
+        let t = warm(&mut f, 40, 0.78, 1_000);
+        let book = bk(2_000.0, 2_000.02);
+        f.on_book(book, t + 5_000);
+        let base_bid = f.bid.unwrap().price;
+        let base_ask = f.ask.unwrap().price;
+
+        // Strong positive buying burst: ask MUST widen defensively, while bid MUST NOT tighten above base_bid.
+        for i in 0..30 {
+            f.add_flow(50_000.0, t + 6_000 + i * 50);
+        }
+        f.on_book(book, t + 8_000);
+        assert!(f.ask.unwrap().price > base_ask, "flow must widen endangered ask");
+        assert!(f.bid.unwrap().price <= base_bid + 0.01, "flow must NOT tighten bid into micro-top: {} vs {}", f.bid.unwrap().price, base_bid);
     }
 }

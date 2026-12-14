@@ -12,6 +12,7 @@ import { catalog } from '../lib/api';
 import { useDismiss } from '../lib/dismiss';
 import { ExchangeLogo, exchangeOfVenue } from '../lib/exchanges';
 import { formatPrice, formatTurnover } from '../lib/format';
+import { deskApi, type NewsEventRow } from '../lib/desk-api';
 import { tl } from '../lib/i18n';
 import { Icon } from '../lib/icons';
 import { tfMs } from '../lib/timeframes';
@@ -104,6 +105,7 @@ export default function WhaleChart(props: WhaleChartProps) {
   const [hlOpen, setHlOpen] = createSignal(false);
   const [activeSlicers, setActiveSlicers] = createSignal<ActiveSlicerSignal[]>([]);
   const [ctxSnap, setCtxSnap] = createSignal<WhaleContextSnapshot | null>(null);
+  const [newsEvents, setNewsEvents] = createSignal<NewsEventRow[]>([]);
   const [consumedVer, setConsumedVer] = createSignal(0);
   const [hoveredLevel, setHoveredLevel] = createSignal<{ level: PlacedChartLevel; x: number; y: number } | null>(null);
   let exLo = Infinity;
@@ -152,6 +154,45 @@ export default function WhaleChart(props: WhaleChartProps) {
   createEffect(() => {
     if (!props.marks || !settings().walls) return;
     onCleanup(holdWhaleBook(market(), coin()));
+  });
+
+  // Load recent News Radar t0 events for this coin to pin catalyst markers onto the chart timeline.
+  createEffect(() => {
+    const c = coin();
+    if (!props.marks || !c) {
+      setNewsEvents([]);
+      return;
+    }
+    let alive = true;
+    const pull = () => {
+      void deskApi
+        .newsEvents(72, c)
+        .then((res) => {
+          if (alive) setNewsEvents(res.events ?? []);
+        })
+        .catch(() => {});
+    };
+    pull();
+    const timer = setInterval(pull, 60_000);
+    onCleanup(() => {
+      alive = false;
+      clearInterval(timer);
+    });
+  });
+
+  const newsPins = createMemo(() => {
+    const r = props.range;
+    const pb = props.plot;
+    if (!props.marks || !r || !pb) return [];
+    const pw = Math.max(0, pb.right - pb.left);
+    if (pw < 40) return [];
+    const out: { ev: NewsEventRow; x: number }[] = [];
+    for (const ev of newsEvents()) {
+      if (ev.at < r.from || ev.at > r.to) continue;
+      const x = projectTimeX(ev.at, r.from, r.to, pw);
+      if (x >= 4 && x <= pw - 4) out.push({ ev, x });
+    }
+    return out.slice(0, 24);
   });
 
   // Best-effort poll of tracked Hyperliquid whale positions (every 45s while whale overlay is enabled).
@@ -597,6 +638,23 @@ export default function WhaleChart(props: WhaleChartProps) {
                       </Show>
                     </g>
                   )}
+                </For>
+                <For each={newsPins()}>
+                  {({ ev, x }) => {
+                    const col = ev.direction === 'bullish' ? 'var(--bull)' : ev.direction === 'bearish' ? 'var(--bear)' : 'var(--accent)';
+                    const ret = ev.ret1hPct != null ? ` · 1h ${ev.ret1hPct >= 0 ? '+' : ''}${ev.ret1hPct.toFixed(2)}%` : '';
+                    return (
+                      <g>
+                        <line x1={x} y1={14} x2={x} y2={ph()} stroke={col} stroke-opacity="0.28" stroke-width="1" stroke-dasharray="2 3" />
+                        <rect x={x - 7} y={2} width={14} height={12} rx={2} fill={col} fill-opacity={ev.tapeConfirmed ? '0.9' : '0.45'}>
+                          <title>{`[NEWS ${ev.category.toUpperCase()} · ${ev.tapeConfirmed ? 'CONFIRMED' : ev.state}] ${ev.headline} (mag ${ev.magnitude.toFixed(1)}/5${ret})`}</title>
+                        </rect>
+                        <text x={x} y={10.5} text-anchor="middle" font-size="8" font-weight="700" fill="#070907">
+                          {ev.direction === 'bullish' ? '▲' : ev.direction === 'bearish' ? '▼' : 'N'}
+                        </text>
+                      </g>
+                    );
+                  }}
                 </For>
               </svg>
               <For each={placedLevels()}>
