@@ -145,12 +145,18 @@ services:
   # Copies the web app out of the image into ./web, where nginx serves it, and
   # exits. Assets from the last week stay, so a tab opened before a deploy can
   # still load the files it names; a file at the top that the build no longer
-  # makes (ga.js) goes.
+  # makes (ga.js) goes. It runs as the image's tradoor user (uid 10001), which
+  # owns ./web on the host (chown -R 10001 web), with no network, no
+  # capabilities and a read-only system: it can write ./web and nothing else.
+  # Any failed step exits non-zero, so `docker compose logs web` shows it.
   web:
     image: ${TRADOOR_IMAGE:-tradoor:latest}
-    user: "0:0"
     restart: "no"
-    command: ["sh", "-c", "mkdir -p /out/assets && find /out/assets -type f -mtime +7 -delete && cp -r /app/web/. /out/ && for f in /out/*; do [ -f \"$$f\" ] && [ ! -e \"/app/web/$${f##*/}\" ] && rm -f \"$$f\"; done; true"]
+    network_mode: none
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    command: ["sh", "-eu", "-c", "mkdir -p /out/assets; find /out/assets -type f -mtime +7 -delete; cp -r /app/web/. /out/; for f in /out/*; do if [ -f \"$$f\" ] && [ ! -e \"/app/web/$${f##*/}\" ]; then rm -f \"$$f\"; fi; done"]
     volumes:
       - ./web:/out
 

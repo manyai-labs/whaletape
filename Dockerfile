@@ -7,23 +7,31 @@
 # code rebuilds in minutes when that layer is cached, as it is in CI. Written for
 # the classic builder too, so it needs no BuildKit features.
 
-FROM denoland/deno:bin-2.9.8 AS deno
+# Base images by digest, so a re-pushed tag cannot change the build; bump the tag
+# and its digest together.
+FROM denoland/deno:bin-2.9.8@sha256:b507583d3c68ba69f3ed2ce5969ae5b8b70f43421c781279c7aea06435263543 AS deno
 # Go builds the order system's Lighter signer (signers/lighter) to WebAssembly.
 FROM golang:1.27-trixie AS go
 
-FROM rust:1.95-slim-trixie AS toolchain
+FROM rust:1.95-slim-trixie@sha256:e14e87345b4d5964ddcc3491d27ee046a0f23820f340c3c1e24da6880141f7c0 AS toolchain
 ARG WASM_BINDGEN=0.2.128
 ARG BINARYEN=version_132
+# The tarballs are checked before extracting; a new version needs its new sums.
+ARG WASM_BINDGEN_SHA256=b51f0208fdff83515a787bd8ab9ac5865ed84dabb66d0c709957bb59793c645f
+ARG BINARYEN_SHA256=195ddc94f9bc89f45abdabb0b9eea86023d727ba90eac8b35b80f2544fc30572
 ARG CARGO_CHEF=0.1.78
 # cmake and a C++ compiler build aws-lc for rustls; curl fetches the WASM tools.
 RUN apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates curl cmake g++ make pkg-config \
  && rm -rf /var/lib/apt/lists/*
 RUN rustup target add wasm32-unknown-unknown \
- && curl -fsSL "https://github.com/wasm-bindgen/wasm-bindgen/releases/download/${WASM_BINDGEN}/wasm-bindgen-${WASM_BINDGEN}-x86_64-unknown-linux-musl.tar.gz" \
-    | tar -xz -C /usr/local/bin --strip-components=1 "wasm-bindgen-${WASM_BINDGEN}-x86_64-unknown-linux-musl/wasm-bindgen" \
- && curl -fsSL "https://github.com/WebAssembly/binaryen/releases/download/${BINARYEN}/binaryen-${BINARYEN}-x86_64-linux.tar.gz" \
-    | tar -xz -C /usr/local/bin --strip-components=2 "binaryen-${BINARYEN}/bin/wasm-opt"
+ && cd /tmp \
+ && curl -fsSL -o wb.tar.gz "https://github.com/wasm-bindgen/wasm-bindgen/releases/download/${WASM_BINDGEN}/wasm-bindgen-${WASM_BINDGEN}-x86_64-unknown-linux-musl.tar.gz" \
+ && curl -fsSL -o bn.tar.gz "https://github.com/WebAssembly/binaryen/releases/download/${BINARYEN}/binaryen-${BINARYEN}-x86_64-linux.tar.gz" \
+ && printf '%s  wb.tar.gz\n%s  bn.tar.gz\n' "${WASM_BINDGEN_SHA256}" "${BINARYEN_SHA256}" | sha256sum -c - \
+ && tar -xzf wb.tar.gz -C /usr/local/bin --strip-components=1 "wasm-bindgen-${WASM_BINDGEN}-x86_64-unknown-linux-musl/wasm-bindgen" \
+ && tar -xzf bn.tar.gz -C /usr/local/bin --strip-components=2 "binaryen-${BINARYEN}/bin/wasm-opt" \
+ && rm wb.tar.gz bn.tar.gz
 RUN cargo install cargo-chef --version "${CARGO_CHEF}" --locked
 COPY --from=deno /deno /usr/local/bin/deno
 COPY --from=go /usr/local/go /usr/local/go
@@ -56,7 +64,7 @@ RUN ./scripts/build-wasm.sh
 ARG SITE_URL=""
 RUN cd web && SITE_URL="${SITE_URL}" deno task build
 
-FROM debian:trixie-slim
+FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
 RUN apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates \
  && rm -rf /var/lib/apt/lists/* \
