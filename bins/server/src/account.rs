@@ -13,6 +13,7 @@
 
 use axum::extract::{Path, State};
 use axum::http::HeaderMap;
+use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde_json::{json, Value};
 use tradoor_store::now_ms;
@@ -231,7 +232,7 @@ pub async fn sign_in(State(state): State<AppState>, headers: HeaderMap, body: Op
 /// `GET /api/account/signin/{code}`: `waiting` until the reader says yes in
 /// the chat, then `done` with a session of the account for this browser —
 /// once — or `gone`.
-pub async fn collected(State(state): State<AppState>, headers: HeaderMap, Path(code): Path<String>) -> ApiResult<Json<Value>> {
+pub async fn collected(State(state): State<AppState>, headers: HeaderMap, Path(code): Path<String>) -> ApiResult<Response> {
     let owner = owner(&headers)?;
     Ok(Json(match collect(&state.pool, &code, &owner).await? {
         Collected::Waiting => json!({ "state": "waiting" }),
@@ -242,27 +243,36 @@ pub async fn collected(State(state): State<AppState>, headers: HeaderMap, Path(c
                 ApiError(axum::http::StatusCode::SERVICE_UNAVAILABLE, "signed in, but the session could not be kept — sign in again".into())
             })?;
             tracing::info!(owner = crate::api::short_owner(&account), "session opened");
-            json!({ "state": "done", "session": session, "name": name })
+            return Ok(crate::session::hand_over(&session, crate::session::is_secure_request(&headers), json!({ "state": "done", "name": name })));
         }
         Collected::Gone => json!({ "state": "gone" }),
         Collected::Linked(outcome) => outcome,
-    }))
+    })
+    .into_response())
 }
 
 /// `DELETE /api/account/session`: this browser signs out; the account and
 /// every other browser signed in to it stay as they are.
-pub async fn sign_out(State(state): State<AppState>, headers: HeaderMap) -> ApiResult<axum::http::StatusCode> {
+pub async fn sign_out(State(state): State<AppState>, headers: HeaderMap) -> ApiResult<Response> {
     let token = headers.get(crate::session::SESSION_HEADER).and_then(|v| v.to_str().ok()).ok_or_else(|| ApiError::bad_request("this browser is not signed in"))?;
     state.sessions.close(token).await.map_err(|e| {
         tracing::error!(error = %e, "closing a session");
         ApiError(axum::http::StatusCode::SERVICE_UNAVAILABLE, "could not sign out — try again".into())
     })?;
-    Ok(axum::http::StatusCode::NO_CONTENT)
+    Ok(crate::session::signed_out_here(crate::session::is_secure_request(&headers), axum::http::StatusCode::NO_CONTENT))
+}
+
+/// `POST /api/account/session`: a browser that kept its token in the page
+/// moves it into the httpOnly cookie, once; the page then keeps only the mark.
+pub async fn adopt(headers: HeaderMap) -> ApiResult<Response> {
+    let token = headers.get(crate::session::SESSION_HEADER).and_then(|v| v.to_str().ok()).ok_or_else(|| ApiError::bad_request("this browser is not signed in"))?;
+    // The middleware let it through only as a live session.
+    Ok(crate::session::hand_over(token, crate::session::is_secure_request(&headers), json!({})))
 }
 
 /// `DELETE /api/account/sessions`: every browser signed in to the account,
 /// this one too, is signed out — for a phone lost or a session seen.
-pub async fn sign_out_everywhere(State(state): State<AppState>, headers: HeaderMap) -> ApiResult<Json<Value>> {
+pub async fn sign_out_everywhere(State(state): State<AppState>, headers: HeaderMap) -> ApiResult<Response> {
     let owner = owner(&headers)?;
     if headers.get(crate::session::SESSION_HEADER).is_none() {
         return Err(ApiError::bad_request("this browser is not signed in"));
@@ -272,7 +282,7 @@ pub async fn sign_out_everywhere(State(state): State<AppState>, headers: HeaderM
         ApiError(axum::http::StatusCode::SERVICE_UNAVAILABLE, "could not sign out — try again".into())
     })?;
     tracing::info!(owner = crate::api::short_owner(&owner), sessions = n, "signed out everywhere");
-    Ok(Json(json!({ "signedOut": n })))
+    Ok(crate::session::signed_out_here(crate::session::is_secure_request(&headers), Json(json!({ "signedOut": n }))))
 }
 
 /// The hash of the session this request came with, if it came with one that is live.
@@ -321,7 +331,7 @@ pub async fn merge_offer(State(state): State<AppState>, headers: HeaderMap, Path
 /// messages and push devices; the things of the one not kept stay under its
 /// id, untouched and unreadable (`account_merged`). Every browser signed in to
 /// it is signed out. Keeping the other one signs this browser in to it.
-pub async fn merge(State(state): State<AppState>, headers: HeaderMap, Path(token): Path<String>, Json(body): Json<Value>) -> ApiResult<Json<Value>> {
+pub async fn merge(State(state): State<AppState>, headers: HeaderMap, Path(token): Path<String>, Json(body): Json<Value>) -> ApiResult<Response> {
     let mut client = state.pool.get().await?;
     let (this, other) = offered(&client, &headers, &token).await?;
     let (keep, drop) = match body["keep"].as_str() {
@@ -354,17 +364,16 @@ pub async fn merge(State(state): State<AppState>, headers: HeaderMap, Path(token
         notify.send_to_owner(&keep, |offset| format!("Two Tradoor Terminal accounts were joined into this one — {}.\nEvery way you sign in now opens it. Not you? Sign out everywhere in Settings → Account.", telegram::stamp(now, offset))).await;
     }
     // This browser was signed in to the one not kept: it gets a session of the kept one.
-    let session = if keep == other {
+    if keep == other {
         let agent = headers.get(axum::http::header::USER_AGENT).and_then(|v| v.to_str().ok());
         let via = body["via"].as_str().filter(|v| ["telegram", "discord"].contains(v)).unwrap_or("telegram");
-        Some(state.sessions.open(&keep, via, None, agent).await.map_err(|e| {
+        let session = state.sessions.open(&keep, via, None, agent).await.map_err(|e| {
             tracing::error!(error = %e, "opening a session after joining");
             ApiError(axum::http::StatusCode::SERVICE_UNAVAILABLE, "joined: sign in again to open it here".into())
-        })?)
-    } else {
-        None
-    };
-    Ok(Json(json!({ "joined": true, "session": session })))
+        })?;
+        return Ok(crate::session::hand_over(&session, crate::session::is_secure_request(&headers), json!({ "joined": true })));
+    }
+    Ok(Json(json!({ "joined": true, "session": null })).into_response())
 }
 
 /// `DELETE /api/account/key/{provider}?alerts=stop`: one way of signing in

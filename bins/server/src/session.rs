@@ -9,6 +9,15 @@
 //! keeps only a hash, and which signing out of that browser, or of all of them,
 //! ends. A request that names an account's id itself is refused.
 //!
+//! The token itself lives in an httpOnly cookie, out of the page's reach, so a
+//! script that got into the page could not carry it off. The page keeps only a
+//! mark that it is signed in (`mark`) and sends `x-tradoor-session: cookie`;
+//! `middleware` puts the cookie's token in its place, so every handler reads
+//! the session as before. A request without that header, as any made from
+//! another site is, never counts the cookie. A token sent in the header
+//! itself still counts: a tab opened before the cookie, and the one move of a
+//! browser's token into it (`adopt`).
+//!
 //! Every handler still reads the owner from `x-tradoor-owner` (`api::owner`):
 //! `middleware` writes the session's account there, over whatever was sent.
 
@@ -28,6 +37,70 @@ use crate::api::{AppState, OWNER_HEADER};
 
 /// The header a signed-in browser sends its session in.
 pub const SESSION_HEADER: &str = "x-tradoor-session";
+/// What the page sends in `SESSION_HEADER`: take the session from the cookie.
+pub const FROM_COOKIE: &str = "cookie";
+/// The httpOnly cookie the session's token is kept in.
+const COOKIE: &str = "tradoor_session";
+/// How long the browser keeps the cookie; renewed while the account is seen, so
+/// a session still ends only by signing out.
+const COOKIE_DAYS: u32 = 400;
+
+/// True when the request arrived over HTTPS (reverse proxy / Cloudflare), false
+/// on plain local HTTP so loopback development sessions work without TLS.
+pub fn is_secure_request(headers: &HeaderMap) -> bool {
+    headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.eq_ignore_ascii_case("https"))
+        || headers.contains_key("cf-connecting-ip")
+}
+
+/// The session's token from the request's cookies, if it holds one.
+fn cookie_token(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get_all(axum::http::header::COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(';'))
+        .filter_map(|pair| pair.trim().split_once('='))
+        .find(|(name, _)| *name == COOKIE)
+        .map(|(_, value)| value.to_string())
+        .filter(|t| t.len() == 64 && t.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+/// The cookie that holds `token`; `secure` off only for plain HTTP localhost.
+pub fn cookie(token: &str, secure: bool) -> HeaderValue {
+    let secure = if secure { "; Secure" } else { "" };
+    HeaderValue::from_str(&format!("{COOKIE}={token}; Path=/api; Max-Age={}; HttpOnly; SameSite=Strict{secure}", COOKIE_DAYS * 86_400)).expect("a token is hex")
+}
+
+/// The cookie's end: signed out.
+pub fn no_cookie(secure: bool) -> HeaderValue {
+    let secure = if secure { "; Secure" } else { "" };
+    HeaderValue::from_str(&format!("{COOKIE}=; Path=/api; Max-Age=0; HttpOnly; SameSite=Strict{secure}")).expect("plain text")
+}
+
+/// What the page keeps to know it is signed in: a sixteen-character piece of
+/// the token's hash, which opens nothing.
+pub fn mark(token: &str) -> String {
+    hash(token)[..16].to_string()
+}
+
+/// A new session handed to this browser: the token in the cookie, the mark in
+/// `body.session`.
+pub fn hand_over(token: &str, secure: bool, mut body: serde_json::Value) -> Response {
+    body["session"] = json!(mark(token));
+    let mut res = Json(body).into_response();
+    res.headers_mut().append(axum::http::header::SET_COOKIE, cookie(token, secure));
+    res
+}
+
+/// `body` with the cookie ended: this browser signed out.
+pub fn signed_out_here(secure: bool, res: impl IntoResponse) -> Response {
+    let mut res = res.into_response();
+    res.headers_mut().append(axum::http::header::SET_COOKIE, no_cookie(secure));
+    res
+}
 
 pub struct Sessions {
     pool: deadpool_postgres::Pool,
@@ -65,11 +138,12 @@ impl Sessions {
     }
 
     /// A request from the account: written down as seen, once an hour at most.
-    fn saw(&self, owner: &str) {
+    /// True when it was, which is when the cookie is renewed too.
+    fn saw(&self, owner: &str) -> bool {
         let now = now_ms();
-        let Ok(mut seen) = self.seen.lock() else { return };
+        let Ok(mut seen) = self.seen.lock() else { return false };
         if seen.get(owner).is_some_and(|at| now - at < SEEN_EVERY_MS) {
-            return;
+            return false;
         }
         seen.insert(owner.to_string(), now);
         let (pool, owner) = (self.pool.clone(), owner.to_string());
@@ -79,6 +153,7 @@ impl Sessions {
                 tracing::warn!(error = %e, "writing when an account was seen");
             }
         });
+        true
     }
 
     pub fn is_account(&self, owner: &str) -> bool {
@@ -200,22 +275,43 @@ fn who(sessions: &Sessions, headers: &HeaderMap) -> Who {
 
 /// Every API request passes here (see the module's note).
 pub async fn middleware(State(state): State<AppState>, mut req: Request, next: Next) -> Response {
+    let secure = is_secure_request(req.headers());
+    // The page's word to take the session from the cookie: handlers then find
+    // the token in the header, as when it was sent there.
+    let from_cookie = req.headers().get(SESSION_HEADER).is_some_and(|v| v.as_bytes() == FROM_COOKIE.as_bytes());
+    if from_cookie {
+        match cookie_token(req.headers()).and_then(|t| HeaderValue::from_str(&t).ok()) {
+            Some(token) => {
+                req.headers_mut().insert(SESSION_HEADER, token);
+            }
+            None => return signed_out_here(secure, signed_out("this browser was signed out: sign in again")),
+        }
+    }
     let who = match who(&state.sessions, req.headers()) {
         Who::SignedOut(_) if req.method() == axum::http::Method::GET && req.headers().get(SESSION_HEADER).is_none() && collecting(req.uri().path()) => Who::AsSent,
         who => who,
     };
+    let mut renew = None;
     match who {
         Who::Account(owner) => match HeaderValue::from_str(&owner) {
             Ok(v) => {
-                state.sessions.saw(&owner);
+                if state.sessions.saw(&owner) && from_cookie {
+                    renew = req.headers().get(SESSION_HEADER).and_then(|t| t.to_str().ok()).map(|t| cookie(t, secure));
+                }
                 req.headers_mut().insert(OWNER_HEADER, v);
             }
             Err(_) => return signed_out("this session's account cannot be read"),
         },
         Who::AsSent => {}
+        Who::SignedOut(why) if from_cookie => return signed_out_here(secure, signed_out(why)),
         Who::SignedOut(why) => return signed_out(why),
     }
-    next.run(req).await
+    let mut res = next.run(req).await;
+    // Renewed while the account is seen, unless the answer set the cookie itself.
+    if let Some(c) = renew.filter(|_| !res.headers().contains_key(axum::http::header::SET_COOKIE)) {
+        res.headers_mut().append(axum::http::header::SET_COOKIE, c);
+    }
+    res
 }
 
 /// `401` with a flag the page acts on: it drops what it held and starts as a new browser.
@@ -260,6 +356,42 @@ mod tests {
         assert!(matches!(who(&s, &headers(&[(SESSION_HEADER, "token-gone")])), Who::SignedOut(_)), "an ended session is refused");
         assert_eq!(who(&s, &headers(&[(OWNER_HEADER, "a-browser-of-its-own")])), Who::AsSent, "a browser that never signed in is its own id");
         assert_eq!(who(&s, &HeaderMap::new()), Who::AsSent);
+    }
+
+    #[test]
+    fn the_cookie_holds_the_token_out_of_the_pages_reach() {
+        let t = fresh_token();
+        let c = cookie(&t, true);
+        let c = c.to_str().unwrap();
+        assert!(c.starts_with(&format!("tradoor_session={t};")));
+        for part in ["HttpOnly", "SameSite=Strict", "Secure", "Path=/api"] {
+            assert!(c.contains(part), "{part} in {c}");
+        }
+        assert!(!cookie(&t, false).to_str().unwrap().contains("Secure"), "plain local http omits Secure");
+        assert!(no_cookie(true).to_str().unwrap().contains("Max-Age=0"));
+        assert!(!is_secure_request(&HeaderMap::new()));
+        assert!(is_secure_request(&headers(&[("x-forwarded-proto", "https")])));
+        assert!(is_secure_request(&headers(&[("cf-connecting-ip", "1.2.3.4")])));
+    }
+
+    #[test]
+    fn the_token_is_read_from_the_cookie_alone() {
+        let t = fresh_token();
+        assert_eq!(cookie_token(&headers(&[("cookie", &format!("a=1; tradoor_session={t}; b=2"))])), Some(t.clone()));
+        assert_eq!(cookie_token(&headers(&[("cookie", &format!("tradoor_session={t}"))])), Some(t.clone()));
+        assert_eq!(cookie_token(&headers(&[("cookie", &format!("x_tradoor_session={t}"))])), None, "another cookie's name");
+        assert_eq!(cookie_token(&headers(&[("cookie", "tradoor_session=not-a-token")])), None);
+        assert_eq!(cookie_token(&HeaderMap::new()), None);
+    }
+
+    #[test]
+    fn the_pages_mark_opens_nothing() {
+        let t = fresh_token();
+        let m = mark(&t);
+        assert_eq!(m.len(), 16);
+        assert!(!t.contains(&m), "no piece of the token itself");
+        let s = sessions(&["account-id-0000001"], &[(&t, "account-id-0000001")]);
+        assert!(matches!(who(&s, &headers(&[(SESSION_HEADER, &m)])), Who::SignedOut(_)));
     }
 
     #[test]

@@ -6,13 +6,19 @@
  * Settings carries them by hand. Signed in with Telegram: a session of the
  * account instead, a token of this browser's own that signing out ends. An
  * account's id alone opens nothing (bins/server session).
+ * The token is the server's to keep, in an httpOnly cookie no script reads:
+ * the page holds only a mark that it is signed in and asks for the cookie
+ * (`x-tradoor-session: cookie`). A browser that still holds the token itself,
+ * from before, moves it into the cookie once (`keepSessionInCookie`).
  */
 import { readPref, writePref } from './prefs';
 
 export const OWNER_KEY = 'owner';
 export const OWNER_PATTERN = /^[A-Za-z0-9-]{16,64}$/;
 const SESSION_KEY = 'session';
-const SESSION_PATTERN = /^[0-9a-f]{64}$/;
+/** The mark of a session kept in the cookie; a whole token is one from before. */
+const MARK_PATTERN = /^[0-9a-f]{16}$/;
+const TOKEN_PATTERN = /^[0-9a-f]{64}$/;
 /** A word for the next load, after a sign-out it did not ask for. */
 const NOTICE_KEY = 'signedOutNotice';
 
@@ -36,16 +42,21 @@ export function switchOwner(id: string): void {
   location.reload();
 }
 
-/** This browser's session of its account, once signed in. */
+/** Whether this browser is signed in: the session's mark (or a token from before). */
 export function session(): string | null {
   const s = readPref(SESSION_KEY);
-  return s && SESSION_PATTERN.test(s) ? s : null;
+  return s && (MARK_PATTERN.test(s) || TOKEN_PATTERN.test(s)) ? s : null;
+}
+
+/** What `x-tradoor-session` carries for what is held: the cookie's, or a token from before. */
+export function sessionHeader(held: string): string {
+  return TOKEN_PATTERN.test(held) ? held : 'cookie';
 }
 
 /** The header the server knows this browser by. */
 export function authHeaders(): Record<string, string> {
   const s = session();
-  return s ? { 'x-tradoor-session': s } : { 'x-tradoor-owner': ownerId() };
+  return s ? { 'x-tradoor-session': sessionHeader(s) } : { 'x-tradoor-owner': ownerId() };
 }
 
 /** Whose this browser's copy of its layout is: the session's account, or the browser's own. */
@@ -54,10 +65,26 @@ export function identity(): string {
   return s ? `session:${s.slice(0, 16)}` : ownerId();
 }
 
-/** Signed in: the session is this browser's from the next load on. */
-export function holdSession(token: string): void {
-  writePref(SESSION_KEY, token);
+/** Signed in: the server set the cookie, and `mark` says so from the next load on. */
+export function holdSession(mark: string): void {
+  writePref(SESSION_KEY, mark);
   location.reload();
+}
+
+/**
+ * A token kept in the page from before the cookie: handed to the server, which
+ * puts it in the cookie, and replaced by its first sixteen characters — the
+ * same `identity()`, so the layout and scripts kept here stay this browser's.
+ */
+export async function keepSessionInCookie(): Promise<void> {
+  const held = readPref(SESSION_KEY);
+  if (!held || !TOKEN_PATTERN.test(held)) return;
+  try {
+    const res = await fetch('/api/account/session', { method: 'POST', headers: { 'x-tradoor-session': held } });
+    if (res.ok && readPref(SESSION_KEY) === held) writePref(SESSION_KEY, held.slice(0, 16));
+  } catch {
+    // Kept as it is: the next load tries again, and the token still works meanwhile.
+  }
 }
 
 /** A Discord sign-in this browser started, kept until it is collected: `state:time`. */

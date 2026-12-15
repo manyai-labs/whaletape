@@ -199,7 +199,7 @@ pub fn router(state: AppState, data_dir: PathBuf, web_dir: Option<PathBuf>) -> R
         .route("/account", get(account::status))
         .route("/account/signin", axum::routing::post(account::sign_in))
         .route("/account/signin/{code}", get(account::collected))
-        .route("/account/session", delete(account::sign_out))
+        .route("/account/session", delete(account::sign_out).post(account::adopt))
         .route("/account/sessions", delete(account::sign_out_everywhere))
         .route("/account/username", axum::routing::put(crate::username::claim))
         .route("/account/favourites", get(favourites::list))

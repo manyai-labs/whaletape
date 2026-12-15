@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
-use axum::response::Html;
+use axum::response::{Html, IntoResponse, Response};
 use axum::Json;
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
@@ -469,14 +469,14 @@ pub async fn link(State(state): State<AppState>, headers: HeaderMap, body: Optio
 /// `GET /api/discord/collect/{state}`: how a sign-in or a link this browser
 /// started on Discord's page ended. A sign-in hands this browser a session of
 /// the account, once.
-pub async fn collect(State(state): State<AppState>, headers: HeaderMap, Path(link): Path<String>) -> ApiResult<Json<Value>> {
+pub async fn collect(State(state): State<AppState>, headers: HeaderMap, Path(link): Path<String>) -> ApiResult<Response> {
     let owner = owner(&headers)?;
     let client = state.pool.get().await?;
     let row = client
         .query_opt("SELECT finished, outcome FROM discord_link WHERE state = $1 AND owner = $2 AND created_at >= $3", &[&link, &owner, &(now_ms() - STATE_GOOD_FOR)])
         .await?;
-    let Some(row) = row else { return Ok(Json(json!({ "state": "gone" }))) };
-    let Some(outcome) = row.get::<_, Option<Value>>(1).filter(|_| row.get::<_, bool>(0)) else { return Ok(Json(json!({ "state": "waiting" }))) };
+    let Some(row) = row else { return Ok(Json(json!({ "state": "gone" })).into_response()) };
+    let Some(outcome) = row.get::<_, Option<Value>>(1).filter(|_| row.get::<_, bool>(0)) else { return Ok(Json(json!({ "state": "waiting" })).into_response()) };
     client.execute("DELETE FROM discord_link WHERE state = $1", &[&link]).await?;
     if outcome["state"] == "signedin" {
         let account = outcome["owner"].as_str().unwrap_or_default();
@@ -485,10 +485,10 @@ pub async fn collect(State(state): State<AppState>, headers: HeaderMap, Path(lin
             tracing::error!(error = %e, "opening a session");
             ApiError(StatusCode::SERVICE_UNAVAILABLE, "signed in, but the session could not be kept — sign in again".into())
         })?;
-        return Ok(Json(json!({ "state": "done", "session": session })));
+        return Ok(crate::session::hand_over(&session, crate::session::is_secure_request(&headers), json!({ "state": "done" })));
     }
     // Never the other account's id: only how it went, and an offer to act on.
-    Ok(Json(json!({ "state": outcome["state"], "offer": outcome["offer"] })))
+    Ok(Json(json!({ "state": outcome["state"], "offer": outcome["offer"] })).into_response())
 }
 
 /// `PATCH /api/discord`: the reader's zone changed.
