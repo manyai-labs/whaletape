@@ -74,6 +74,7 @@ mod whale_dex;
 mod whale_hyperliquid;
 mod whale_onchain;
 mod whale_signals;
+mod whale_wallet_watch;
 mod whales;
 mod workspaces;
 
@@ -457,6 +458,9 @@ async fn main() -> anyhow::Result<()> {
             whale_onchain::start(doh.clone(), catalog.clone(), whale_emit.clone());
             whale_dex::start(doh.clone(), whale_emit.clone());
             let hl_whales = whale_hyperliquid::HyperliquidWhales::start(work.clone(), doh.clone(), whale_emit);
+            let wallet_watches = whale_wallet_watch::WalletWatches::start(work.clone(), notify.clone());
+            wallet_watches.attach_hl(hl_whales.clone());
+            whales_svc.attach_wallet_watches(wallet_watches.clone());
             {
                 let hl = hl_whales.clone();
                 trade_hub.register(
@@ -551,6 +555,7 @@ async fn main() -> anyhow::Result<()> {
                 flow: Some(flow_svc.clone()),
                 whales: Some(whales_svc.clone()),
                 hl_whales: Some(hl_whales),
+                wallet_watches,
                 long_short,
                 funding,
                 llm,

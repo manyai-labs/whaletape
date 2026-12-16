@@ -13,7 +13,7 @@ use tower_http::services::{ServeDir, ServeFile};
 use tower_http::trace::TraceLayer;
 use tradoor_store::DataDir;
 
-use crate::{account, alerts, catalog::Catalog, decisions, discord, drawings, econ, favourites, flow, footprint, footprint_history, funding, heatmap, heatmap_vision, indices, journal, limits, liquidations, llm, long_short, notify, open_interest, paper_trades, push, relay, seconds, session, signals, telegram, training, whale_alerts, whale_brief, whale_hyperliquid, whales, workspaces};
+use crate::{account, alerts, catalog::Catalog, decisions, discord, drawings, econ, favourites, flow, footprint, footprint_history, funding, heatmap, heatmap_vision, indices, journal, limits, liquidations, llm, long_short, notify, open_interest, paper_trades, push, relay, seconds, session, signals, telegram, training, whale_alerts, whale_brief, whale_hyperliquid, whale_wallet_watch, whales, workspaces};
 
 #[derive(Clone)]
 pub struct AppState {
@@ -39,6 +39,8 @@ pub struct AppState {
     pub whales: Option<Arc<whales::Whales>>,
     /// Keyless Hyperliquid tracked whale positions & resting orders.
     pub hl_whales: Option<Arc<whale_hyperliquid::HyperliquidWhales>>,
+    /// Per-wallet whale alert subscriptions & Hyperliquid watched-wallet pinning.
+    pub wallet_watches: Arc<whale_wallet_watch::WalletWatches>,
     /// Multi-venue Top-Trader Long/Short Account Ratio aggregator.
     pub long_short: Arc<long_short::LongShort>,
     /// Multi-venue 8h-normalized perpetual funding rate & premium aggregator.
@@ -259,6 +261,8 @@ pub fn router(state: AppState, data_dir: PathBuf, web_dir: Option<PathBuf>) -> R
         .route("/mcp", get(whale_brief::mcp_info).post(whale_brief::mcp_rpc))
         .route("/whales/watch", get(whales::get_watches))
         .route("/whales/watch/{coin}", axum::routing::put(whales::set_watch))
+        .route("/whales/wallet-watch", get(whale_wallet_watch::get_wallet_watches))
+        .route("/whales/wallet-watch/{wallet}", axum::routing::put(whale_wallet_watch::put_wallet_watch).delete(whale_wallet_watch::delete_wallet_watch))
         .route("/long-short", get(long_short_ratio))
         .route("/funding", get(funding_rates))
         .route("/open-interest", get(open_interest::candles))

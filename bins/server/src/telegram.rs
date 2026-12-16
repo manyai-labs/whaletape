@@ -120,6 +120,8 @@ impl Telegram {
                 { "command": "scan", "description": "Rank all watched coins by confluence score" },
                 { "command": "levels", "description": "Whale VWAPs, walls, OI buildup & standing liq magnets" },
                 { "command": "watch", "description": "View or edit alert coins (e.g. /watch BTC 250k)" },
+                { "command": "follow", "description": "Follow whale wallets for instant alerts (e.g. /follow 0x... 50k)" },
+                { "command": "smart", "description": "Top Smart Money wallets on Hyperliquid (/smart 30d)" },
                 { "command": "eval", "description": "System-1 scorecard & bake-off (/eval, /eval test BTC, /eval mode)" },
                 { "command": "stats", "description": "Calibration scorecard (hit rate, Brier, MFE/MAE)" },
                 { "command": "paper", "description": "Shadow paper-trade R-multiple scorecard & open positions" },

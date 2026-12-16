@@ -1308,6 +1308,8 @@ fn telegram_help_text(state: &AppState, chat_provider: Option<LlmProvider>) -> S
          /scan [15m|1h|4h] — Rank all watched coins\n\
          /levels [COIN] — Whale VWAPs, walls, OI buildup & standing liq magnets\n\
          /watch [COIN] [250k|500k|1m|off] — View or edit alert coins\n\
+         /follow [WALLET] [label] [50k|off] — Follow a whale wallet for instant alerts\n\
+         /smart [24h|7d|30d|all] — Top Smart Money wallets on Hyperliquid\n\
          /eval [24h|72h|test COIN|mode shadow|gate] — System-1 scorecard & bake-off (alias: /stats)\n\
          /paper [7d|30d|COIN] — Shadow paper-trade R-multiple scorecard & open positions\n\
          /mm [1h|6h|24h|7d] — Paper market-making scorecard, markouts, inventory & risk state\n\
@@ -2279,6 +2281,9 @@ pub async fn handle_telegram_chat(state: &AppState, chat_id: i64, owner: &str, r
             }
             "/model" | "/provider" => handle_telegram_model(state, chat_id, args),
             "/watch" | "/watches" => handle_telegram_watch(state, owner, args).await,
+            "/follow" | "/following" => crate::whale_wallet_watch::handle_telegram_follow(state, owner, args).await,
+            "/unfollow" => crate::whale_wallet_watch::handle_telegram_unfollow(state, owner, args).await,
+            "/smart" | "/leaderboard" => crate::whale_wallet_watch::handle_telegram_smart(state, args),
             "/eval" | "/decisions" | "/stats" => handle_telegram_eval(state, chat_id, &snap.last_coin, args).await,
             "/paper" | "/pnl" => handle_telegram_paper(state, args).await,
             "/mm" | "/marketmaker" => handle_telegram_mm(state, args).await,
