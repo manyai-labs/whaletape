@@ -112,6 +112,30 @@ export const LAYOUTS: readonly LayoutPreset[] = [
       };
     },
   },
+  {
+    id: 'whale-intel',
+    name: 'Whale Intelligence',
+    note: 'Liquidity heatmap & whale marks chart over the dedicated Intelligence Dashboard (Smart Money, Positions, Walls, Wallet Tester & Telegram Alerts) beside Whale Radar',
+    build: () => {
+      const green = { market: DEFAULT_MARKET, timeframe: '15m' };
+      const at = { link: 'green' as const, ...green };
+      const chart: ChartPanelState = { ...bareChart(at), heat: true, whales: true, lsRatio: true, legendShut: false };
+      const intel = newPanel('intel', at);
+      const whales = newPanel('whales', at);
+      const watchlist = newPanel('watchlist', at);
+      const liquidations = newPanel('liquidations', at);
+      const alerts = newPanel('alerts', at);
+      return {
+        root: split('row', [0.72, 0.28], [
+          split('column', [0.56, 0.44], [tabsFor(chart), tabsFor(intel)]),
+          split('column', [0.62, 0.38], [tabsFor(whales, watchlist, alerts), tabsFor(liquidations)]),
+        ]),
+        panels: byId(chart, intel, whales, watchlist, liquidations, alerts),
+        links: links(green),
+        sync: { symbol: true, interval: false, crosshair: true, time: false },
+      };
+    },
+  },
 ];
 
 /** Lays the workspace out as `preset`, keeping its theme, favourite timeframes and watchlists. */

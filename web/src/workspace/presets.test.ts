@@ -71,3 +71,16 @@ Deno.test('dom & tape puts the book and every trade beside a one-minute chart, a
   assert([...of('chart'), ...of('dom'), ...of('tape')].every((p) => p.link === 'green'), 'one link: a new ticker moves all three');
   assertEquals(doc.links.green.timeframe, '1m');
 });
+
+Deno.test('whale intelligence pairs a heatmap + whale chart with the dedicated intel dashboard and whale radar', () => {
+  const doc = defaultWorkspace();
+  applyLayout(doc, preset('whale-intel'));
+  const shown = placed(doc.root).map((id) => doc.panels[id]!);
+  const chart = charts(doc)[0];
+  assert(chart?.heat, 'heatmap enabled on intelligence chart');
+  assert(chart?.whales, 'whale markers enabled on intelligence chart');
+  assert(chart?.lsRatio, 'L/S ratio enabled on intelligence chart');
+  assert(shown.some((p) => p.type === 'intel'), 'dedicated intel panel present');
+  assert(shown.some((p) => p.type === 'whales'), 'whale radar panel present');
+  assert(shown.some((p) => p.type === 'watchlist'), 'watchlist present');
+});

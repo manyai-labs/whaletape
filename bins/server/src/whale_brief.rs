@@ -1251,6 +1251,31 @@ pub fn mcp_tools_schema() -> Value {
                 "type": "object",
                 "properties": {}
             }
+        },
+        {
+            "name": "get_smart_money_leaderboard",
+            "description": "Get the Hyperliquid Smart Money Leaderboard ranked by composite Smart Score, PnL, ROI, volume, or account equity across 24h, 7d, 30d, or allTime windows, enriched with live open positions and exposure.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "window": { "type": "string", "enum": ["day", "week", "month", "allTime"], "description": "Performance window (default month)." },
+                    "sort": { "type": "string", "enum": ["score", "pnl", "roi", "volume", "accountValue"], "description": "Ranking metric (default score)." },
+                    "minEquity": { "type": "number", "description": "Minimum account equity in USD (default 0)." },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 100, "description": "Maximum wallets returned (default 25)." },
+                    "q": { "type": "string", "description": "Optional display name or wallet prefix search filter." }
+                }
+            }
+        },
+        {
+            "name": "get_wallet_profile",
+            "description": "Inspect one Hyperliquid 0x whale wallet: 4-window performance (24h/7d/30d/allTime), live open positions, resting open orders, recent whale events, and persisted exposure history.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["address"],
+                "properties": {
+                    "address": { "type": "string", "description": "42-character 0x EVM wallet address on Hyperliquid." }
+                }
+            }
         }
     ])
 }
@@ -1492,6 +1517,38 @@ async fn call_mcp_tool(state: &AppState, name: &str, args: &Value) -> Result<(St
             let res = json!({ "text": text, "now": now_ms() });
             Ok((text, res))
         }
+        "get_smart_money_leaderboard" => {
+            let Some(hl) = state.hl_whales.as_ref() else {
+                return Err("Hyperliquid smart money tracking is disabled on this server".into());
+            };
+            let window = args.get("window").and_then(Value::as_str).unwrap_or("month");
+            let sort = args.get("sort").and_then(Value::as_str).unwrap_or("score");
+            let min_eq = args
+                .get("minEquity")
+                .and_then(Value::as_f64)
+                .filter(|v| v.is_finite() && *v >= 0.0)
+                .unwrap_or(0.0);
+            let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(25).clamp(1, 100) as usize;
+            let q = args.get("q").and_then(Value::as_str);
+            let res = hl.leaderboard_snapshot(window, sort, min_eq, limit, q);
+            Ok((serde_json::to_string_pretty(&res).unwrap_or_default(), res))
+        }
+        "get_wallet_profile" => {
+            let Some(hl) = state.hl_whales.as_ref() else {
+                return Err("Hyperliquid whale tracking is disabled on this server".into());
+            };
+            let addr = args
+                .get("address")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "address is required (0x... EVM address)".to_string())?;
+            let res = hl
+                .wallet_profile(&state.pool, addr)
+                .await
+                .map_err(|(_, msg)| msg)?;
+            Ok((serde_json::to_string_pretty(&res).unwrap_or_default(), res))
+        }
         other => Err(format!("unknown MCP tool: {other}")),
     }
 }
@@ -1539,7 +1596,7 @@ pub async fn mcp_rpc(
                     "name": SERVER_NAME,
                     "version": env!("CARGO_PKG_VERSION"),
                 },
-                "instructions": "Read-only crypto orderflow, news, and quant desk intelligence from WhaleTape: Whale Watcher microstructure (get_market_brief, scan_confluence, list_active_slicers, get_whale_levels, get_oi_nlns, get_funding_and_liq_map, get_recent_whale_events), News Radar & Polymarket shocks (get_news_radar), directional paper trades (get_paper_trades), AI paper trader (get_ai_trader), paper market making (get_market_maker), and the full daily digest (get_daily_report)."
+                "instructions": "Read-only crypto orderflow, smart money, news, and quant desk intelligence from WhaleTape: Whale Watcher microstructure (get_market_brief, scan_confluence, list_active_slicers, get_whale_levels, get_oi_nlns, get_funding_and_liq_map, get_recent_whale_events), Hyperliquid Smart Money (get_smart_money_leaderboard, get_wallet_profile), News Radar & Polymarket shocks (get_news_radar), directional paper trades (get_paper_trades), AI paper trader (get_ai_trader), paper market making (get_market_maker), and the full daily digest (get_daily_report)."
             }),
         ),
         "ping" => rpc_ok(id, json!({})),
@@ -1694,11 +1751,13 @@ mod tests {
     fn brief_markdown_and_mcp_tool_schema_are_well_formed() {
         let tools = mcp_tools_schema();
         let arr = tools.as_array().expect("tools schema array");
-        assert_eq!(arr.len(), 12);
+        assert_eq!(arr.len(), 14);
         for name in [
             "get_market_brief",
             "scan_confluence",
             "get_funding_and_liq_map",
+            "get_smart_money_leaderboard",
+            "get_wallet_profile",
             "get_news_radar",
             "get_paper_trades",
             "get_ai_trader",

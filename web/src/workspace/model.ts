@@ -14,7 +14,7 @@ const isSectionItem = (v: unknown): v is string => typeof v === 'string' && isSe
 import { allTimeframes, FAVORITE_TIMEFRAMES, isTimeframe, TIMEFRAMES, tfLonger, tfMs } from '../lib/timeframes';
 
 /** What a new panel can be. `tpo` is a preset: a chart drawn as TPO profiles. */
-export type PanelType = 'chart' | 'watchlist' | 'tpo' | 'values' | 'liquidations' | 'flow' | 'flowcol' | 'whales' | 'signals' | 'alerts' | 'dom' | 'tape' | 'econ' | 'news' | 'trade' | 'positions';
+export type PanelType = 'chart' | 'watchlist' | 'tpo' | 'values' | 'liquidations' | 'flow' | 'flowcol' | 'whales' | 'intel' | 'signals' | 'alerts' | 'dom' | 'tape' | 'econ' | 'news' | 'trade' | 'positions';
 
 /** How a footprint level reads, named as every footprint chart names them. */
 export const FOOTPRINT_MODES: readonly { value: string; label: string }[] = [
@@ -64,8 +64,8 @@ export function tpoFits(period: string, timeframe: string): boolean {
 export type LinkColor = 'green' | 'blue' | 'red' | 'yellow';
 
 export const LINK_COLORS: readonly LinkColor[] = ['green', 'blue', 'red', 'yellow'];
-export const PANEL_TYPES: readonly PanelType[] = ['chart', 'watchlist', 'tpo', 'values', 'dom', 'tape', 'trade', 'positions', 'liquidations', 'flow', 'flowcol', 'whales', 'signals', 'alerts', 'econ', 'news'];
-export const PANEL_TITLE: Record<PanelType, string> = { chart: 'Chart', watchlist: 'Watchlist', tpo: 'TPO', values: 'Values', liquidations: 'Liquidations', flow: 'Flow', flowcol: 'Flow Column', whales: 'Whales', signals: 'Signal', alerts: 'Alerts', dom: 'DOM', tape: 'Tape', econ: 'US Economic Calendar', news: 'News & AI Trades', trade: 'Trade · Testnet', positions: 'Positions · Testnet' };
+export const PANEL_TYPES: readonly PanelType[] = ['chart', 'watchlist', 'tpo', 'values', 'dom', 'tape', 'trade', 'positions', 'liquidations', 'flow', 'flowcol', 'whales', 'intel', 'signals', 'alerts', 'econ', 'news'];
+export const PANEL_TITLE: Record<PanelType, string> = { chart: 'Chart', watchlist: 'Watchlist', tpo: 'TPO', values: 'Values', liquidations: 'Liquidations', flow: 'Flow', flowcol: 'Flow Column', whales: 'Whales', intel: 'Intelligence', signals: 'Signal', alerts: 'Alerts', dom: 'DOM', tape: 'Tape', econ: 'US Economic Calendar', news: 'News & AI Trades', trade: 'Trade · Testnet', positions: 'Positions · Testnet' };
 
 interface PanelBase {
   id: string;
@@ -220,6 +220,13 @@ export interface WhalesPanelState extends PanelBase {
   cfg?: string;
 }
 
+export type IntelTab = 'radar' | 'smart' | 'positions' | 'liquidity' | 'tester' | 'alerts';
+
+export interface IntelPanelState extends PanelBase {
+  type: 'intel';
+  tab?: IntelTab;
+}
+
 /** Patterns the server's screener found; see panels/SignalsPanel. */
 export interface SignalsPanelState extends PanelBase {
   type: 'signals';
@@ -264,7 +271,7 @@ export interface PositionsPanelState extends PanelBase {
   type: 'positions';
 }
 
-export type Panel = ChartPanelState | WatchlistPanelState | ValuesPanelState | LiquidationsPanelState | FlowPanelState | FlowColumnPanelState | WhalesPanelState | SignalsPanelState | AlertsPanelState | DomPanelState | TapePanelState | EconPanelState | NewsPanelState | TradePanelState | PositionsPanelState;
+export type Panel = ChartPanelState | WatchlistPanelState | ValuesPanelState | LiquidationsPanelState | FlowPanelState | FlowColumnPanelState | WhalesPanelState | IntelPanelState | SignalsPanelState | AlertsPanelState | DomPanelState | TapePanelState | EconPanelState | NewsPanelState | TradePanelState | PositionsPanelState;
 
 export interface SplitNode {
   kind: 'split';
@@ -385,6 +392,7 @@ export function newPanel(type: PanelType, from?: Partial<Pick<PanelBase, 'link' 
     case 'trade':
     case 'positions':
     case 'whales':
+    case 'intel':
       return { ...base, type };
   }
 }
@@ -554,6 +562,8 @@ function readPanel(id: string, raw: unknown): Panel | null {
     if (raw.side === 'both' || raw.side === 'spot' || raw.side === 'perp') p.side = raw.side;
   } else if (p.type === 'whales' && typeof raw.cfg === 'string' && raw.cfg.length <= 600) {
     p.cfg = raw.cfg;
+  } else if (p.type === 'intel' && typeof raw.tab === 'string' && /^(radar|smart|positions|liquidity|tester|alerts)$/.test(raw.tab)) {
+    p.tab = raw.tab as IntelTab;
   } else if (p.type === 'signals') {
     if (raw.side === 'bear' || raw.side === 'bull') p.side = raw.side;
     if (raw.view === 'record') p.view = 'record';
