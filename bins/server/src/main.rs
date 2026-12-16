@@ -74,6 +74,7 @@ mod whale_dex;
 mod whale_hyperliquid;
 mod whale_onchain;
 mod whale_signals;
+mod whale_wallet_backtest;
 mod whale_wallet_watch;
 mod whales;
 mod workspaces;
@@ -461,6 +462,7 @@ async fn main() -> anyhow::Result<()> {
             let wallet_watches = whale_wallet_watch::WalletWatches::start(work.clone(), notify.clone());
             wallet_watches.attach_hl(hl_whales.clone());
             whales_svc.attach_wallet_watches(wallet_watches.clone());
+            let wallet_backtest = whale_wallet_backtest::WalletBacktestService::new(&doh);
             {
                 let hl = hl_whales.clone();
                 trade_hub.register(
@@ -556,6 +558,7 @@ async fn main() -> anyhow::Result<()> {
                 whales: Some(whales_svc.clone()),
                 hl_whales: Some(hl_whales),
                 wallet_watches,
+                wallet_backtest,
                 long_short,
                 funding,
                 llm,

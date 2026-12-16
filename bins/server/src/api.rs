@@ -13,7 +13,7 @@ use tower_http::services::{ServeDir, ServeFile};
 use tower_http::trace::TraceLayer;
 use tradoor_store::DataDir;
 
-use crate::{account, alerts, catalog::Catalog, decisions, discord, drawings, econ, favourites, flow, footprint, footprint_history, funding, heatmap, heatmap_vision, indices, journal, limits, liquidations, llm, long_short, notify, open_interest, paper_trades, push, relay, seconds, session, signals, telegram, training, whale_alerts, whale_brief, whale_hyperliquid, whale_wallet_watch, whales, workspaces};
+use crate::{account, alerts, catalog::Catalog, decisions, discord, drawings, econ, favourites, flow, footprint, footprint_history, funding, heatmap, heatmap_vision, indices, journal, limits, liquidations, llm, long_short, notify, open_interest, paper_trades, push, relay, seconds, session, signals, telegram, training, whale_alerts, whale_brief, whale_hyperliquid, whale_wallet_backtest, whale_wallet_watch, whales, workspaces};
 
 #[derive(Clone)]
 pub struct AppState {
@@ -41,6 +41,8 @@ pub struct AppState {
     pub hl_whales: Option<Arc<whale_hyperliquid::HyperliquidWhales>>,
     /// Per-wallet whale alert subscriptions & Hyperliquid watched-wallet pinning.
     pub wallet_watches: Arc<whale_wallet_watch::WalletWatches>,
+    /// Cached Hyperliquid wallet fills/candles fetcher & copy-trade backtester.
+    pub wallet_backtest: Arc<whale_wallet_backtest::WalletBacktestService>,
     /// Multi-venue Top-Trader Long/Short Account Ratio aggregator.
     pub long_short: Arc<long_short::LongShort>,
     /// Multi-venue 8h-normalized perpetual funding rate & premium aggregator.
@@ -258,6 +260,8 @@ pub fn router(state: AppState, data_dir: PathBuf, web_dir: Option<PathBuf>) -> R
         .route("/whales/positions", get(whale_positions))
         .route("/whales/leaderboard", get(whale_leaderboard))
         .route("/whales/wallets/{address}", get(whale_wallet_profile))
+        .route("/whales/wallets/{address}/fills", get(whale_wallet_backtest::get_wallet_fills))
+        .route("/whales/backtest", axum::routing::post(whale_wallet_backtest::post_wallet_backtest))
         .route("/mcp", get(whale_brief::mcp_info).post(whale_brief::mcp_rpc))
         .route("/whales/watch", get(whales::get_watches))
         .route("/whales/watch/{coin}", axum::routing::put(whales::set_watch))
