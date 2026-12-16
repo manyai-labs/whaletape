@@ -14,7 +14,7 @@
 //! - Detects meaningful position deltas (>= $250K open, add, reduce, flip, or close) and emits
 //!   wallet-attributed `WhaleEventRow` entries via the server whale emitter.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -38,7 +38,9 @@ const HLP_VAULT_ADDRESS: &str = "0xdfc24b077bc1425ad1dea75bcb6f8158e10df303";
 const HLP_VAULT_LABEL: &str = "HLP Vault";
 
 const MAX_TRACKED_WALLETS: usize = 24;
+const MAX_WATCHED_WALLETS: usize = 24;
 const LEADERBOARD_SEED_COUNT: usize = 12;
+const LEADERBOARD_INDEX_LIMIT: usize = 500;
 const OPEN_ORDERS_TOP_WALLETS: usize = 6;
 const DYNAMIC_TRADE_MIN_USD: f64 = 100_000.0;
 const MIN_POSITION_USD: f64 = 50_000.0;
@@ -47,6 +49,10 @@ const EVENT_DELTA_MIN_USD: f64 = 250_000.0;
 const MAX_ORDERS_PER_WALLET: usize = 40;
 const SNAPSHOT_MAX_POSITIONS: usize = 200;
 const SNAPSHOT_MAX_ORDERS: usize = 100;
+const MAX_RECENT_CHANGES: usize = 40;
+const SNAPSHOT_DB_INTERVAL_MS: i64 = 15 * 60_000;
+const PROFILE_CACHE_TTL: Duration = Duration::from_secs(15);
+const PROFILE_CACHE_MAX: usize = 64;
 
 /// Strict pacing: at most 1 `/info` request every 3 seconds (~20 req/min).
 const POLL_INTERVAL: Duration = Duration::from_secs(3);
@@ -60,7 +66,7 @@ const LEADERBOARD_TIMEOUT: Duration = Duration::from_secs(35);
 type Emitter = Arc<dyn Fn(WhaleEventRow) + Send + Sync>;
 
 /// Validate and normalize a 20-byte EVM hex wallet address to lowercase `0x...`.
-fn normalize_wallet(raw: &str) -> Option<String> {
+pub(crate) fn normalize_wallet(raw: &str) -> Option<String> {
     let s = raw.trim();
     if s.len() != 42 {
         return None;
@@ -73,7 +79,7 @@ fn normalize_wallet(raw: &str) -> Option<String> {
 }
 
 /// Truncated address for compact labels: `0x1234…abcd`.
-fn short_wallet(addr: &str) -> String {
+pub(crate) fn short_wallet(addr: &str) -> String {
     if addr.len() <= 10 {
         return addr.to_string();
     }
@@ -84,13 +90,13 @@ fn short_wallet(addr: &str) -> String {
 }
 
 /// Map Hyperliquid native coin names (`BTC`, `kPEPE`, `xyz:SP500`) to canonical Tradoor coin ids.
-fn canonical_coin(raw: &str) -> String {
+pub(crate) fn canonical_coin(raw: &str) -> String {
     let trimmed = raw.trim();
     let base = trimmed.split_once(':').map_or(trimmed, |(_, b)| b);
     tradoor_venues::hyperliquid::base_of(base).to_ascii_uppercase()
 }
 
-fn sanitize_display_name(raw: Option<&str>) -> Option<String> {
+pub(crate) fn sanitize_display_name(raw: Option<&str>) -> Option<String> {
     let cleaned: String = raw?
         .chars()
         .filter(|c| !c.is_control())
@@ -161,6 +167,88 @@ where
 
 // ---------------------------------------------------------------- Parsed Upstream Shapes
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WindowPerf {
+    pub pnl: f64,
+    pub roi: f64,
+    pub vlm: f64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WindowPerformances {
+    pub day: WindowPerf,
+    pub week: WindowPerf,
+    pub month: WindowPerf,
+    pub all_time: WindowPerf,
+}
+
+impl WindowPerformances {
+    pub fn by_name(&self, window: &str) -> WindowPerf {
+        match window {
+            "day" | "24h" => self.day,
+            "week" | "7d" => self.week,
+            "allTime" | "all" => self.all_time,
+            _ => self.month,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SmartWalletEntry {
+    pub address: String,
+    pub account_value: f64,
+    pub display_name: Option<String>,
+    pub windows: WindowPerformances,
+    pub smart_score: f64,
+    pub consistency: f64,
+}
+
+/// Deterministic Smart Money score (0..=100) + multi-window consistency (0..=1).
+/// Rewards sustained positive ROI, scaled realized PnL, active volume, and multi-window
+/// green consistency while dampening micro-account ROI gaming and dormant treasuries.
+pub fn compute_smart_score(
+    account_value: f64,
+    day: &WindowPerf,
+    week: &WindowPerf,
+    month: &WindowPerf,
+    all_time: &WindowPerf,
+) -> (f64, f64) {
+    let signed_log = |v: f64, scale: f64| -> f64 {
+        if !v.is_finite() || v == 0.0 {
+            return 0.0;
+        }
+        v.signum() * (1.0 + (v.abs() / scale)).ln()
+    };
+
+    let green = [day.pnl, week.pnl, month.pnl, all_time.pnl]
+        .iter()
+        .filter(|&&p| p.is_finite() && p > 0.0)
+        .count();
+    let consistency = (green as f64) / 4.0;
+
+    let cap_factor = (account_value.max(0.0) / 100_000.0).clamp(0.0, 1.0).sqrt();
+    let eff_vlm = month.vlm.max(week.vlm * 4.0).max(day.vlm * 20.0).max(0.0);
+    let act_factor = (eff_vlm / 2_000_000.0).clamp(0.0, 1.0).sqrt();
+
+    let roi_m = month.roi.clamp(-1.0, 5.0);
+    let roi_a = all_time.roi.clamp(-1.0, 10.0);
+    let roi_w = week.roi.clamp(-1.0, 3.0);
+    let roi_pts = (roi_m / (roi_m.abs() + 0.35)) * 16.0
+        + (roi_a / (roi_a.abs() + 0.80)) * 12.0
+        + (roi_w / (roi_w.abs() + 0.15)) * 7.0;
+    let roi_norm = ((roi_pts + 35.0) * 0.5).clamp(0.0, 35.0);
+
+    let pnl_raw = signed_log(month.pnl, 25_000.0) * 5.0 + signed_log(all_time.pnl, 100_000.0) * 4.0;
+    let pnl_norm = (((pnl_raw / (pnl_raw.abs() + 18.0)) + 1.0) * 17.5).clamp(0.0, 35.0);
+
+    let raw = (roi_norm + pnl_norm + consistency * 20.0 + act_factor * 10.0).clamp(0.0, 100.0);
+    let credibility = 0.25 + 0.75 * cap_factor * (0.35 + 0.65 * act_factor);
+    let score = (raw * credibility).clamp(0.0, 100.0);
+    ((score * 10.0).round() / 10.0, consistency)
+}
+
 #[derive(Clone, Debug, PartialEq)]
 struct LeaderboardEntry {
     address: String,
@@ -190,15 +278,22 @@ struct RawLeaderboardRow {
 #[derive(Deserialize)]
 struct RawWindowPerf {
     #[serde(default, deserialize_with = "de_opt_f64")]
+    pnl: Option<f64>,
+    #[serde(default, deserialize_with = "de_opt_f64")]
+    roi: Option<f64>,
+    #[serde(default, deserialize_with = "de_opt_f64")]
     vlm: Option<f64>,
 }
 
-/// Extract up to `limit` top whale wallets by `accountValue` from Hyperliquid's leaderboard JSON.
-/// Prefers accounts with recent 24h trading volume (`day.vlm > 0`) so dormant bridge/treasury
-/// addresses do not crowd out active perp whales, then fills remaining slots from all accounts.
-fn parse_leaderboard(bytes: &[u8], limit: usize) -> anyhow::Result<Vec<LeaderboardEntry>> {
+fn clean_opt(v: Option<f64>) -> f64 {
+    v.filter(|x| x.is_finite()).unwrap_or(0.0)
+}
+
+/// Parse Hyperliquid's full 4-window leaderboard JSON into deduplicated, scored `SmartWalletEntry` rows
+/// (excluding the HLP vault), keeping up to `limit` top accounts across smart score, PnL, and equity.
+pub fn parse_leaderboard_full(bytes: &[u8], limit: usize) -> anyhow::Result<Vec<SmartWalletEntry>> {
     let raw: RawLeaderboard = serde_json::from_slice(bytes)?;
-    let mut dedup: HashMap<String, LeaderboardEntry> = HashMap::new();
+    let mut dedup: HashMap<String, SmartWalletEntry> = HashMap::new();
     for row in raw.leaderboard_rows {
         let Some(address) = normalize_wallet(&row.eth_address) else { continue };
         if address == HLP_VAULT_ADDRESS {
@@ -207,41 +302,149 @@ fn parse_leaderboard(bytes: &[u8], limit: usize) -> anyhow::Result<Vec<Leaderboa
         let Some(account_value) = row.account_value.filter(|v| v.is_finite() && *v > 0.0) else {
             continue;
         };
-        let day_volume = row
-            .window_performances
-            .iter()
-            .find(|(w, _)| w == "day")
-            .and_then(|(_, p)| p.vlm)
-            .filter(|v| v.is_finite() && *v > 0.0)
-            .unwrap_or(0.0);
+        let mut windows = WindowPerformances::default();
+        for (name, p) in &row.window_performances {
+            let perf = WindowPerf {
+                pnl: clean_opt(p.pnl),
+                roi: clean_opt(p.roi),
+                vlm: clean_opt(p.vlm).max(0.0),
+            };
+            match name.as_str() {
+                "day" => windows.day = perf,
+                "week" => windows.week = perf,
+                "month" => windows.month = perf,
+                "allTime" => windows.all_time = perf,
+                _ => {}
+            }
+        }
         let display_name = sanitize_display_name(row.display_name.as_deref());
+        let (smart_score, consistency) = compute_smart_score(
+            account_value,
+            &windows.day,
+            &windows.week,
+            &windows.month,
+            &windows.all_time,
+        );
         dedup
             .entry(address.clone())
             .and_modify(|e| {
                 if account_value > e.account_value {
                     e.account_value = account_value;
                 }
-                if day_volume > e.day_volume {
-                    e.day_volume = day_volume;
+                if windows.day.vlm > e.windows.day.vlm {
+                    e.windows.day = windows.day;
+                }
+                if windows.week.vlm > e.windows.week.vlm {
+                    e.windows.week = windows.week;
+                }
+                if windows.month.vlm > e.windows.month.vlm {
+                    e.windows.month = windows.month;
+                }
+                if windows.all_time.vlm > e.windows.all_time.vlm {
+                    e.windows.all_time = windows.all_time;
                 }
                 if e.display_name.is_none() {
                     e.display_name = display_name.clone();
                 }
+                let (sc, cons) = compute_smart_score(
+                    e.account_value,
+                    &e.windows.day,
+                    &e.windows.week,
+                    &e.windows.month,
+                    &e.windows.all_time,
+                );
+                e.smart_score = sc;
+                e.consistency = cons;
             })
-            .or_insert(LeaderboardEntry {
+            .or_insert(SmartWalletEntry {
                 address,
                 account_value,
                 display_name,
-                day_volume,
+                windows,
+                smart_score,
+                consistency,
             });
     }
+
+    let mut all: Vec<SmartWalletEntry> = dedup.into_values().collect();
+    if all.len() <= limit {
+        all.sort_by(|a, b| {
+            b.smart_score
+                .total_cmp(&a.smart_score)
+                .then_with(|| b.account_value.total_cmp(&a.account_value))
+                .then_with(|| a.address.cmp(&b.address))
+        });
+        return Ok(all);
+    }
+
+    // Retain union of top smart-score traders, top monthly PnL traders, and top active equity whales.
+    let mut keep: HashSet<String> = HashSet::with_capacity(limit);
+    let slice_n = (limit / 2).max(1);
+    let mut by_score: Vec<usize> = (0..all.len()).collect();
+    by_score.sort_by(|&i, &j| {
+        all[j]
+            .smart_score
+            .total_cmp(&all[i].smart_score)
+            .then_with(|| all[j].windows.month.pnl.total_cmp(&all[i].windows.month.pnl))
+    });
+    for &idx in by_score.iter().take(slice_n) {
+        keep.insert(all[idx].address.clone());
+    }
+    let mut by_pnl: Vec<usize> = (0..all.len()).collect();
+    by_pnl.sort_by(|&i, &j| all[j].windows.month.pnl.total_cmp(&all[i].windows.month.pnl));
+    for &idx in by_pnl.iter().take(limit / 4) {
+        if keep.len() >= limit {
+            break;
+        }
+        keep.insert(all[idx].address.clone());
+    }
+    let mut by_eq: Vec<usize> = (0..all.len()).collect();
+    by_eq.sort_by(|&i, &j| {
+        (all[j].windows.day.vlm > 0.0)
+            .cmp(&(all[i].windows.day.vlm > 0.0))
+            .then_with(|| all[j].account_value.total_cmp(&all[i].account_value))
+    });
+    for &idx in &by_eq {
+        if keep.len() >= limit {
+            break;
+        }
+        keep.insert(all[idx].address.clone());
+    }
+
+    let mut out: Vec<SmartWalletEntry> = all.into_iter().filter(|e| keep.contains(&e.address)).collect();
+    out.sort_by(|a, b| {
+        b.smart_score
+            .total_cmp(&a.smart_score)
+            .then_with(|| b.account_value.total_cmp(&a.account_value))
+            .then_with(|| a.address.cmp(&b.address))
+    });
+    out.truncate(limit);
+    Ok(out)
+}
+
+/// Extract up to `limit` top whale wallets by `accountValue` from Hyperliquid's leaderboard JSON.
+/// Prefers accounts with recent 24h trading volume (`day.vlm > 0`) so dormant bridge/treasury
+/// addresses do not crowd out active perp whales, then fills remaining slots from all accounts.
+#[cfg(test)]
+fn parse_leaderboard(bytes: &[u8], limit: usize) -> anyhow::Result<Vec<LeaderboardEntry>> {
+    let entries = parse_leaderboard_full(bytes, limit.max(LEADERBOARD_INDEX_LIMIT))?;
+    Ok(seed_entries_from_full(&entries, limit))
+}
+
+fn seed_entries_from_full(entries: &[SmartWalletEntry], limit: usize) -> Vec<LeaderboardEntry> {
     let mut active: Vec<LeaderboardEntry> = Vec::new();
     let mut passive: Vec<LeaderboardEntry> = Vec::new();
-    for entry in dedup.into_values() {
-        if entry.day_volume > 0.0 {
-            active.push(entry);
+    for e in entries {
+        let item = LeaderboardEntry {
+            address: e.address.clone(),
+            account_value: e.account_value,
+            display_name: e.display_name.clone(),
+            day_volume: e.windows.day.vlm,
+        };
+        if item.day_volume > 0.0 {
+            active.push(item);
         } else {
-            passive.push(entry);
+            passive.push(item);
         }
     }
     let cmp = |a: &LeaderboardEntry, b: &LeaderboardEntry| {
@@ -255,7 +458,7 @@ fn parse_leaderboard(bytes: &[u8], limit: usize) -> anyhow::Result<Vec<Leaderboa
     if out.len() < limit {
         out.extend(passive.into_iter().take(limit - out.len()));
     }
-    Ok(out)
+    out
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -469,11 +672,13 @@ struct TrackedWallet {
     custom_label: Option<String>,
     seeded: bool,
     pinned: bool,
+    watched: bool,
     account_value: f64,
     last_seen_ms: i64,
     last_seen_seq: u64,
     last_polled_ms: i64,
     last_orders_ms: i64,
+    last_db_snap_ms: i64,
     has_baseline: bool,
     positions: HashMap<String, WhalePosition>,
     orders: Vec<WhaleOrder>,
@@ -500,6 +705,9 @@ enum PollJob {
 struct TrackerState {
     wallets: HashMap<String, TrackedWallet>,
     hlp: Option<HlpSummary>,
+    leaderboard: Vec<SmartWalletEntry>,
+    leaderboard_updated_at: i64,
+    recent_changes: VecDeque<WhaleEventRow>,
     updated_at: i64,
     seq: u64,
 }
@@ -509,6 +717,9 @@ impl TrackerState {
         let mut state = Self {
             wallets: HashMap::new(),
             hlp: None,
+            leaderboard: Vec::new(),
+            leaderboard_updated_at: 0,
+            recent_changes: VecDeque::with_capacity(MAX_RECENT_CHANGES),
             updated_at: 0,
             seq: 0,
         };
@@ -520,17 +731,26 @@ impl TrackerState {
                 custom_label: Some(HLP_VAULT_LABEL.to_string()),
                 seeded: true,
                 pinned: true,
+                watched: false,
                 account_value: 0.0,
                 last_seen_ms: now,
                 last_seen_seq: state.seq,
                 last_polled_ms: 0,
                 last_orders_ms: 0,
+                last_db_snap_ms: 0,
                 has_baseline: false,
                 positions: HashMap::new(),
                 orders: Vec::new(),
             },
         );
         state
+    }
+
+    fn apply_leaderboard_full(&mut self, entries: Vec<SmartWalletEntry>, now: i64) {
+        let seeds = seed_entries_from_full(&entries, LEADERBOARD_SEED_COUNT);
+        self.leaderboard = entries;
+        self.leaderboard_updated_at = now;
+        self.apply_leaderboard(seeds, now);
     }
 
     fn apply_leaderboard(&mut self, entries: Vec<LeaderboardEntry>, now: i64) {
@@ -563,15 +783,74 @@ impl TrackerState {
                     custom_label: entry.display_name,
                     seeded: true,
                     pinned: false,
+                    watched: false,
                     account_value: entry.account_value,
                     last_seen_ms: now,
                     last_seen_seq: seq,
                     last_polled_ms: 0,
                     last_orders_ms: 0,
+                    last_db_snap_ms: 0,
                     has_baseline: false,
                     positions: HashMap::new(),
                     orders: Vec::new(),
                 });
+        }
+        self.enforce_cap();
+    }
+
+    /// Pin/unpin user-watched EVM wallets into active clearinghouse polling (capped at `MAX_WATCHED_WALLETS`).
+    fn set_watched_wallets(&mut self, raw_wallets: Vec<String>, now: i64) {
+        let mut next: Vec<String> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        for raw in raw_wallets {
+            if let Some(addr) = normalize_wallet(&raw) {
+                if seen.insert(addr.clone()) {
+                    next.push(addr);
+                    if next.len() >= MAX_WATCHED_WALLETS {
+                        break;
+                    }
+                }
+            }
+        }
+        for w in self.wallets.values_mut() {
+            w.watched = seen.contains(&w.address);
+        }
+        let lb_names: HashMap<&str, (&Option<String>, f64)> = self
+            .leaderboard
+            .iter()
+            .map(|e| (e.address.as_str(), (&e.display_name, e.account_value)))
+            .collect();
+        for addr in next {
+            if let Some(existing) = self.wallets.get_mut(&addr) {
+                existing.watched = true;
+                existing.last_seen_ms = existing.last_seen_ms.max(now);
+                continue;
+            }
+            self.seq += 1;
+            let seq = self.seq;
+            let (label, av) = lb_names
+                .get(addr.as_str())
+                .map(|(n, a)| ((*n).clone(), *a))
+                .unwrap_or((None, 0.0));
+            self.wallets.insert(
+                addr.clone(),
+                TrackedWallet {
+                    address: addr,
+                    custom_label: label,
+                    seeded: false,
+                    pinned: false,
+                    watched: true,
+                    account_value: av,
+                    last_seen_ms: now,
+                    last_seen_seq: seq,
+                    last_polled_ms: 0,
+                    last_orders_ms: 0,
+                    last_db_snap_ms: 0,
+                    has_baseline: false,
+                    positions: HashMap::new(),
+                    orders: Vec::new(),
+                },
+            );
         }
         self.enforce_cap();
     }
@@ -592,11 +871,13 @@ impl TrackerState {
                 custom_label: None,
                 seeded: false,
                 pinned: false,
+                watched: false,
                 account_value: 0.0,
                 last_seen_ms: at,
                 last_seen_seq: seq,
                 last_polled_ms: 0,
                 last_orders_ms: 0,
+                last_db_snap_ms: 0,
                 has_baseline: false,
                 positions: HashMap::new(),
                 orders: Vec::new(),
@@ -606,11 +887,12 @@ impl TrackerState {
     }
 
     fn enforce_cap(&mut self) {
-        while self.wallets.len() > MAX_TRACKED_WALLETS {
+        let cap = MAX_TRACKED_WALLETS + self.wallets.values().filter(|w| w.watched && !w.seeded && !w.pinned).count().min(MAX_WATCHED_WALLETS);
+        while self.wallets.len() > cap {
             let victim = self
                 .wallets
                 .values()
-                .filter(|w| !w.seeded && !w.pinned)
+                .filter(|w| !w.seeded && !w.pinned && !w.watched)
                 .min_by(|a, b| {
                     a.last_seen_ms
                         .cmp(&b.last_seen_ms)
@@ -811,7 +1093,28 @@ impl TrackerState {
                 (None, None) => {}
             }
         }
+        for ev in &events {
+            if self.recent_changes.len() >= MAX_RECENT_CHANGES {
+                self.recent_changes.pop_back();
+            }
+            self.recent_changes.push_front(ev.clone());
+        }
         events
+    }
+
+    fn take_db_snapshot_if_due(&mut self, addr: &str, force: bool, now: i64) -> Option<(f64, Vec<WhalePosition>)> {
+        let w = self.wallets.get_mut(addr)?;
+        if !force && now - w.last_db_snap_ms < SNAPSHOT_DB_INTERVAL_MS {
+            return None;
+        }
+        w.last_db_snap_ms = now;
+        let list: Vec<WhalePosition> = w
+            .positions
+            .values()
+            .filter(|p| p.notional_usd >= MIN_POSITION_USD)
+            .cloned()
+            .collect();
+        (!list.is_empty()).then_some((w.account_value, list))
     }
 
     fn apply_open_orders(&mut self, addr: &str, orders: Vec<WhaleOrder>, now: i64) {
@@ -921,6 +1224,55 @@ impl TrackerState {
             }
         }
 
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct CoinExposureRow {
+            coin: String,
+            long_usd: f64,
+            short_usd: f64,
+            net_usd: f64,
+            long_count: usize,
+            short_count: usize,
+            unrealized_pnl_usd: f64,
+        }
+
+        let mut coin_agg: HashMap<String, CoinExposureRow> = HashMap::new();
+        for p in &positions {
+            let entry = coin_agg.entry(p.coin.to_string()).or_insert(CoinExposureRow {
+                coin: p.coin.to_string(),
+                long_usd: 0.0,
+                short_usd: 0.0,
+                net_usd: 0.0,
+                long_count: 0,
+                short_count: 0,
+                unrealized_pnl_usd: 0.0,
+            });
+            if p.side == "long" {
+                entry.long_usd += p.notional_usd;
+                entry.net_usd += p.notional_usd;
+                entry.long_count += 1;
+            } else {
+                entry.short_usd += p.notional_usd;
+                entry.net_usd -= p.notional_usd;
+                entry.short_count += 1;
+            }
+            entry.unrealized_pnl_usd += p.unrealized_pnl;
+        }
+        let mut coin_exposure: Vec<CoinExposureRow> = coin_agg.into_values().collect();
+        coin_exposure.sort_by(|a, b| {
+            (b.long_usd + b.short_usd)
+                .total_cmp(&(a.long_usd + a.short_usd))
+                .then_with(|| a.coin.cmp(&b.coin))
+        });
+        coin_exposure.truncate(24);
+
+        let recent_changes: Vec<&WhaleEventRow> = self
+            .recent_changes
+            .iter()
+            .filter(|e| filter.as_deref().is_none_or(|c| e.coin == c))
+            .take(30)
+            .collect();
+
         positions.sort_by(|a, b| {
             b.notional_usd
                 .total_cmp(&a.notional_usd)
@@ -943,6 +1295,126 @@ impl TrackerState {
             "hlp": self.hlp,
             "positions": positions,
             "orders": orders,
+            "coinExposure": coin_exposure,
+            "recentChanges": recent_changes,
+        })
+    }
+
+    fn leaderboard_snapshot(
+        &self,
+        window: &str,
+        sort: &str,
+        min_account_value: f64,
+        limit: usize,
+        query: Option<&str>,
+    ) -> Value {
+        let win = match window {
+            "day" | "24h" => "day",
+            "week" | "7d" => "week",
+            "allTime" | "all" => "allTime",
+            _ => "month",
+        };
+        let sort_key = match sort {
+            "pnl" => "pnl",
+            "roi" => "roi",
+            "volume" | "vlm" => "volume",
+            "accountValue" | "equity" => "accountValue",
+            _ => "score",
+        };
+        let cap = limit.clamp(1, 100);
+        let q = query
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase);
+
+        let mut filtered: Vec<&SmartWalletEntry> = self
+            .leaderboard
+            .iter()
+            .filter(|e| e.account_value >= min_account_value)
+            .filter(|e| {
+                q.as_deref().is_none_or(|needle| {
+                    e.address.contains(needle)
+                        || e.display_name
+                            .as_deref()
+                            .is_some_and(|n| n.to_ascii_lowercase().contains(needle))
+                })
+            })
+            .collect();
+
+        filtered.sort_by(|a, b| {
+            let pa = a.windows.by_name(win);
+            let pb = b.windows.by_name(win);
+            let ord = match sort_key {
+                "pnl" => pb.pnl.total_cmp(&pa.pnl),
+                "roi" => pb.roi.total_cmp(&pa.roi),
+                "volume" => pb.vlm.total_cmp(&pa.vlm),
+                "accountValue" => b.account_value.total_cmp(&a.account_value),
+                _ => b
+                    .smart_score
+                    .total_cmp(&a.smart_score)
+                    .then_with(|| pb.pnl.total_cmp(&pa.pnl)),
+            };
+            ord.then_with(|| b.account_value.total_cmp(&a.account_value))
+                .then_with(|| a.address.cmp(&b.address))
+        });
+
+        let rows: Vec<Value> = filtered
+            .into_iter()
+            .take(cap)
+            .enumerate()
+            .map(|(i, e)| {
+                let perf = e.windows.by_name(win);
+                let live = self.wallets.get(&e.address);
+                let (active_positions, total_exposure_usd, net_exposure_usd, unrealized_pnl, top_coin) =
+                    if let Some(w) = live {
+                        let mut count = 0usize;
+                        let mut total = 0.0f64;
+                        let mut net = 0.0f64;
+                        let mut upnl = 0.0f64;
+                        let mut best_coin: Option<(&str, f64)> = None;
+                        for p in w.positions.values() {
+                            if p.notional_usd < MIN_POSITION_USD {
+                                continue;
+                            }
+                            count += 1;
+                            total += p.notional_usd;
+                            net += if p.szi > 0.0 { p.notional_usd } else { -p.notional_usd };
+                            upnl += p.unrealized_pnl;
+                            if best_coin.is_none_or(|(_, v)| p.notional_usd > v) {
+                                best_coin = Some((p.coin.as_str(), p.notional_usd));
+                            }
+                        }
+                        (count, total, net, upnl, best_coin.map(|(c, _)| c))
+                    } else {
+                        (0, 0.0, 0.0, 0.0, None)
+                    };
+                json!({
+                    "rank": i + 1,
+                    "wallet": e.address,
+                    "displayName": e.display_name,
+                    "accountValue": live.map(|w| w.account_value).filter(|v| *v > 0.0).unwrap_or(e.account_value),
+                    "smartScore": e.smart_score,
+                    "consistency": e.consistency,
+                    "windowPnl": perf.pnl,
+                    "windowRoi": perf.roi,
+                    "windowVolume": perf.vlm,
+                    "windows": e.windows,
+                    "isTracked": live.is_some(),
+                    "activePositions": active_positions,
+                    "totalExposureUsd": total_exposure_usd,
+                    "netExposureUsd": net_exposure_usd,
+                    "unrealizedPnl": unrealized_pnl,
+                    "topCoin": top_coin,
+                })
+            })
+            .collect();
+
+        json!({
+            "updatedAt": self.leaderboard_updated_at,
+            "totalIndexed": self.leaderboard.len(),
+            "window": win,
+            "sort": sort_key,
+            "rows": rows,
         })
     }
 }
@@ -1003,11 +1475,13 @@ fn build_position_event(
 pub struct HyperliquidWhales {
     http: reqwest::Client,
     emit: Emitter,
+    pool: Option<deadpool_postgres::Pool>,
     state: Mutex<TrackerState>,
+    profile_cache: Mutex<HashMap<String, (Instant, ClearinghouseSnapshot, Vec<WhaleOrder>)>>,
 }
 
 impl HyperliquidWhales {
-    pub fn start(doh: Arc<Doh>, emit: Emitter) -> Arc<Self> {
+    pub fn start(pool: deadpool_postgres::Pool, doh: Arc<Doh>, emit: Emitter) -> Arc<Self> {
         let http = reqwest::Client::builder()
             .dns_resolver(doh.resolver())
             .timeout(INFO_TIMEOUT)
@@ -1017,7 +1491,9 @@ impl HyperliquidWhales {
         let it = Arc::new(Self {
             http,
             emit,
+            pool: Some(pool),
             state: Mutex::new(TrackerState::new(now_ms())),
+            profile_cache: Mutex::new(HashMap::new()),
         });
         tokio::spawn(poll_loop(it.clone()));
         tracing::info!("hyperliquid whale wallet poller started");
@@ -1054,11 +1530,262 @@ impl HyperliquidWhales {
                 "hlp": Value::Null,
                 "positions": [],
                 "orders": [],
+                "coinExposure": [],
+                "recentChanges": [],
             }),
         }
     }
 
-    async fn fetch_leaderboard(&self) -> Result<Vec<LeaderboardEntry>, FetchErr> {
+    /// JSON snapshot for `GET /api/whales/leaderboard`.
+    pub fn leaderboard_snapshot(
+        &self,
+        window: &str,
+        sort: &str,
+        min_account_value: f64,
+        limit: usize,
+        query: Option<&str>,
+    ) -> Value {
+        match self.state.lock() {
+            Ok(state) => state.leaderboard_snapshot(window, sort, min_account_value, limit, query),
+            Err(_) => json!({
+                "updatedAt": 0,
+                "totalIndexed": 0,
+                "window": window,
+                "sort": sort,
+                "rows": [],
+            }),
+        }
+    }
+
+    /// Register/pin user-watched EVM wallets into active clearinghouse polling.
+    pub fn set_watched_wallets(&self, wallets: Vec<String>) {
+        if let Ok(mut state) = self.state.lock() {
+            state.set_watched_wallets(wallets, now_ms());
+        }
+    }
+
+    /// Resolve a display name from tracked wallets or the indexed leaderboard.
+    pub fn display_name_for(&self, raw_addr: &str) -> Option<String> {
+        let addr = normalize_wallet(raw_addr)?;
+        let state = self.state.lock().ok()?;
+        state
+            .wallets
+            .get(&addr)
+            .and_then(|w| w.custom_label.clone())
+            .or_else(|| {
+                state
+                    .leaderboard
+                    .iter()
+                    .find(|e| e.address == addr)
+                    .and_then(|e| e.display_name.clone())
+            })
+    }
+
+    /// Detailed wallet profile (`GET /api/whales/wallets/{address}`):
+    /// combines 4-window leaderboard stats, live Hyperliquid positions/orders (15s cached on demand),
+    /// recent `whale_event` rows, and persisted `whale_position_snapshot` exposure timeline.
+    pub async fn wallet_profile(
+        &self,
+        pool: &deadpool_postgres::Pool,
+        raw_addr: &str,
+    ) -> Result<Value, (StatusCode, String)> {
+        let Some(addr) = normalize_wallet(raw_addr) else {
+            return Err((StatusCode::BAD_REQUEST, "wallet must be a 42-char 0x hex EVM address".into()));
+        };
+
+        let (lb_entry, tracked_snap) = {
+            let state = self
+                .state
+                .lock()
+                .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "wallet state unavailable".into()))?;
+            let lb = state.leaderboard.iter().find(|e| e.address == addr).cloned();
+            let tracked = state.wallets.get(&addr).filter(|w| w.has_baseline).map(|w| {
+                (
+                    ClearinghouseSnapshot {
+                        account_value: w.account_value,
+                        total_ntl_pos: w.positions.values().map(|p| p.notional_usd).sum(),
+                        positions: w.positions.clone(),
+                    },
+                    w.orders.clone(),
+                    w.custom_label.clone(),
+                    w.last_polled_ms,
+                )
+            });
+            (lb, tracked)
+        };
+
+        let cached_snap = self.profile_cache.lock().ok().and_then(|c| {
+            c.get(&addr)
+                .filter(|(at, _, _)| at.elapsed() < PROFILE_CACHE_TTL)
+                .map(|(_, ch, ord)| (ch.clone(), ord.clone()))
+        });
+
+        let (ch, orders, tracked_label, updated_at) = if let Some((ch, ord, lbl, ts)) = tracked_snap {
+            (Some(ch), ord, lbl, ts)
+        } else if let Some((ch, ord)) = cached_snap {
+            (Some(ch), ord, None, now_ms())
+        } else {
+            let ch_req = json!({ "type": "clearinghouseState", "user": addr });
+            let ord_req = json!({ "type": "frontendOpenOrders", "user": addr });
+            let (ch_res, ord_res) = tokio::join!(self.post_info(&ch_req), self.post_info(&ord_req));
+            let ch = ch_res.ok().and_then(|v| parse_clearinghouse_state(&v));
+            let ord = ord_res
+                .ok()
+                .map(|v| parse_frontend_open_orders(&v, MIN_ORDER_USD))
+                .unwrap_or_default();
+            if let Some(ref snap) = ch {
+                if let Ok(mut cache) = self.profile_cache.lock() {
+                    if cache.len() >= PROFILE_CACHE_MAX {
+                        cache.retain(|_, (at, _, _)| at.elapsed() < PROFILE_CACHE_TTL);
+                    }
+                    cache.insert(addr.clone(), (Instant::now(), snap.clone(), ord.clone()));
+                }
+            }
+            (ch, ord, None, now_ms())
+        };
+
+        let display_name = tracked_label.or_else(|| lb_entry.as_ref().and_then(|e| e.display_name.clone()));
+        let label = display_name
+            .clone()
+            .unwrap_or_else(|| format!("HL Whale {}", short_wallet(&addr)));
+        let account_value = ch
+            .as_ref()
+            .map(|c| c.account_value)
+            .filter(|v| *v > 0.0)
+            .or_else(|| lb_entry.as_ref().map(|e| e.account_value))
+            .unwrap_or(0.0);
+        let total_ntl_pos = ch.as_ref().map(|c| c.total_ntl_pos).unwrap_or(0.0);
+
+        let mut positions: Vec<Value> = ch
+            .as_ref()
+            .map(|c| {
+                let mut list: Vec<&WhalePosition> = c.positions.values().collect();
+                list.sort_by(|a, b| b.notional_usd.total_cmp(&a.notional_usd));
+                list.into_iter()
+                    .map(|p| {
+                        json!({
+                            "wallet": addr,
+                            "label": label,
+                            "coin": p.coin,
+                            "side": if p.szi > 0.0 { "long" } else { "short" },
+                            "sizeCoins": p.szi.abs(),
+                            "notionalUsd": p.notional_usd,
+                            "entryPx": p.entry_px,
+                            "liquidationPx": p.liquidation_px,
+                            "leverage": p.leverage,
+                            "unrealizedPnl": p.unrealized_pnl,
+                            "accountValue": account_value,
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        positions.truncate(50);
+
+        let order_rows: Vec<Value> = orders
+            .iter()
+            .take(40)
+            .map(|o| {
+                json!({
+                    "wallet": addr,
+                    "label": label,
+                    "coin": o.coin,
+                    "side": o.side,
+                    "price": o.price,
+                    "usd": o.usd,
+                    "reduceOnly": o.reduce_only,
+                    "isTrigger": o.is_trigger,
+                    "orderType": o.order_type,
+                })
+            })
+            .collect();
+
+        // Query recent DB whale_event rows & historical position exposure snapshots for this wallet.
+        let mut recent_events: Vec<Value> = Vec::new();
+        let mut exposure_history: Vec<Value> = Vec::new();
+        if let Ok(client) = pool.get().await {
+            if let Ok(rows) = client
+                .query(
+                    "SELECT event_key, at, coin, market, venue, market_kind, kind, side, price, end_price, qty, usd, prints, label, wallet
+                     FROM whale_event
+                     WHERE wallet = $1
+                     ORDER BY at DESC
+                     LIMIT 50",
+                    &[&addr],
+                )
+                .await
+            {
+                for r in rows {
+                    let prints: i32 = r.get(12);
+                    recent_events.push(json!({
+                        "id": r.get::<_, String>(0),
+                        "at": r.get::<_, i64>(1),
+                        "coin": r.get::<_, String>(2),
+                        "market": r.get::<_, String>(3),
+                        "venue": r.get::<_, String>(4),
+                        "marketKind": r.get::<_, String>(5),
+                        "kind": r.get::<_, String>(6),
+                        "side": r.get::<_, String>(7),
+                        "price": r.get::<_, f64>(8),
+                        "endPrice": r.get::<_, Option<f64>>(9),
+                        "qty": r.get::<_, f64>(10),
+                        "usd": r.get::<_, f64>(11),
+                        "prints": (prints > 1).then_some(prints),
+                        "label": r.get::<_, Option<String>>(13),
+                        "wallet": r.get::<_, Option<String>>(14),
+                    }));
+                }
+            }
+            if let Ok(rows) = client
+                .query(
+                    "SELECT
+                         (at / 300000) * 300000 AS bucket_at,
+                         SUM(CASE WHEN szi > 0 THEN notional_usd ELSE 0 END) AS long_usd,
+                         SUM(CASE WHEN szi < 0 THEN notional_usd ELSE 0 END) AS short_usd,
+                         SUM(unrealized_pnl) AS unrealized_pnl,
+                         MAX(account_value) AS account_value
+                     FROM whale_position_snapshot
+                     WHERE wallet = $1
+                     GROUP BY 1
+                     ORDER BY 1 DESC
+                     LIMIT 96",
+                    &[&addr],
+                )
+                .await
+            {
+                for r in rows.into_iter().rev() {
+                    let long_usd: f64 = r.get(1);
+                    let short_usd: f64 = r.get(2);
+                    exposure_history.push(json!({
+                        "at": r.get::<_, i64>(0),
+                        "longUsd": long_usd,
+                        "shortUsd": short_usd,
+                        "totalExposureUsd": long_usd + short_usd,
+                        "netExposureUsd": long_usd - short_usd,
+                        "unrealizedPnl": r.get::<_, f64>(3),
+                        "accountValue": r.get::<_, f64>(4),
+                    }));
+                }
+            }
+        }
+
+        Ok(json!({
+            "wallet": addr,
+            "displayName": display_name,
+            "accountValue": account_value,
+            "totalNtlPos": total_ntl_pos,
+            "smartScore": lb_entry.as_ref().map(|e| e.smart_score),
+            "consistency": lb_entry.as_ref().map(|e| e.consistency),
+            "windows": lb_entry.as_ref().map(|e| e.windows),
+            "positions": positions,
+            "orders": order_rows,
+            "recentEvents": recent_events,
+            "exposureHistory": exposure_history,
+            "updatedAt": updated_at,
+        }))
+    }
+
+    async fn fetch_leaderboard_full(&self) -> Result<Vec<SmartWalletEntry>, FetchErr> {
         let res = self
             .http
             .get(LEADERBOARD_URL)
@@ -1074,7 +1801,7 @@ impl HyperliquidWhales {
             return Err(FetchErr::Other(format!("leaderboard HTTP {status}")));
         }
         let bytes = res.bytes().await.map_err(|e| FetchErr::Other(e.to_string()))?;
-        parse_leaderboard(&bytes, LEADERBOARD_SEED_COUNT).map_err(|e| FetchErr::Other(e.to_string()))
+        parse_leaderboard_full(&bytes, LEADERBOARD_INDEX_LIMIT).map_err(|e| FetchErr::Other(e.to_string()))
     }
 
     async fn post_info(&self, body: &Value) -> Result<Value, FetchErr> {
@@ -1098,6 +1825,45 @@ impl HyperliquidWhales {
     }
 }
 
+async fn persist_position_snapshots(
+    pool: &deadpool_postgres::Pool,
+    wallet: &str,
+    account_value: f64,
+    positions: &[WhalePosition],
+    at: i64,
+) {
+    if positions.is_empty() {
+        return;
+    }
+    let Ok(client) = pool.get().await else { return };
+    let wallets: Vec<&str> = vec![wallet; positions.len()];
+    let coins: Vec<&str> = positions.iter().map(|p| p.coin.as_str()).collect();
+    let ats: Vec<i64> = vec![at; positions.len()];
+    let szis: Vec<f64> = positions.iter().map(|p| p.szi).collect();
+    let notionals: Vec<f64> = positions.iter().map(|p| p.notional_usd).collect();
+    let entries: Vec<f64> = positions.iter().map(|p| p.entry_px).collect();
+    let marks: Vec<f64> = positions.iter().map(|p| p.mark_px).collect();
+    let liqs: Vec<Option<f64>> = positions.iter().map(|p| p.liquidation_px).collect();
+    let levs: Vec<Option<f64>> = positions.iter().map(|p| p.leverage).collect();
+    let upnls: Vec<f64> = positions.iter().map(|p| p.unrealized_pnl).collect();
+    let avs: Vec<f64> = vec![account_value; positions.len()];
+    if let Err(e) = client
+        .execute(
+            "INSERT INTO whale_position_snapshot
+                (wallet, coin, at, szi, notional_usd, entry_px, mark_px, liquidation_px, leverage, unrealized_pnl, account_value)
+             SELECT * FROM UNNEST(
+                $1::text[], $2::text[], $3::bigint[], $4::double precision[], $5::double precision[],
+                $6::double precision[], $7::double precision[], $8::double precision[],
+                $9::double precision[], $10::double precision[], $11::double precision[]
+             )",
+            &[&wallets, &coins, &ats, &szis, &notionals, &entries, &marks, &liqs, &levs, &upnls, &avs],
+        )
+        .await
+    {
+        tracing::debug!(error = %e, wallet = %short_wallet(wallet), "could not save whale position snapshot");
+    }
+}
+
 enum FetchErr {
     Backoff(StatusCode),
     Other(String),
@@ -1111,13 +1877,13 @@ async fn poll_loop(it: Arc<HyperliquidWhales>) {
     loop {
         if last_leaderboard.elapsed() >= LEADERBOARD_REFRESH {
             last_leaderboard = Instant::now();
-            match it.fetch_leaderboard().await {
+            match it.fetch_leaderboard_full().await {
                 Ok(entries) => {
                     let count = entries.len();
                     if let Ok(mut state) = it.state.lock() {
-                        state.apply_leaderboard(entries, now_ms());
+                        state.apply_leaderboard_full(entries, now_ms());
                     }
-                    tracing::debug!(seeded = count, "hyperliquid leaderboard seeded");
+                    tracing::debug!(indexed = count, "hyperliquid smart-money leaderboard refreshed");
                 }
                 Err(FetchErr::Backoff(code)) => {
                     tracing::warn!(status = %code, "hyperliquid leaderboard rate-limited/geoblocked; backing off");
@@ -1160,11 +1926,24 @@ async fn poll_loop(it: Arc<HyperliquidWhales>) {
                 let req = json!({ "type": "clearinghouseState", "user": addr });
                 match it.post_info(&req).await {
                     Ok(v) => {
-                        let applied = it
+                        let now = now_ms();
+                        let (applied, db_snap) = it
                             .state
                             .lock()
                             .ok()
-                            .and_then(|mut s| s.apply_clearinghouse_payload(&addr, &v, now_ms()));
+                            .map(|mut s| {
+                                let res = s.apply_clearinghouse_payload(&addr, &v, now);
+                                let force = res.as_ref().is_some_and(|(_, _, _, evs)| !evs.is_empty());
+                                let snap = res.as_ref().and_then(|_| s.take_db_snapshot_if_due(&addr, force, now));
+                                (res, snap)
+                            })
+                            .unwrap_or((None, None));
+                        if let (Some(pool), Some((av, pos_list))) = (it.pool.clone(), db_snap) {
+                            let w_addr = addr.clone();
+                            tokio::spawn(async move {
+                                persist_position_snapshots(&pool, &w_addr, av, &pos_list, now).await;
+                            });
+                        }
                         match applied {
                             Some((account_value, total_ntl_pos, positions, emitted)) => {
                                 tracing::debug!(
@@ -1777,7 +2556,9 @@ mod tests {
         let svc = HyperliquidWhales {
             http: reqwest::Client::new(),
             emit: Arc::new(|_| {}),
+            pool: None,
             state: Mutex::new(TrackerState::new(1_000)),
+            profile_cache: Mutex::new(HashMap::new()),
         };
         let taker = wallet_addr(501);
         let maker = wallet_addr(502);
@@ -1963,5 +2744,188 @@ mod tests {
         assert_eq!(short_wallet(addr), "0xabcd…ef01");
         assert_eq!(canonical_coin("xyz:SP500"), "SP500");
         assert_eq!(canonical_coin("kPEPE"), "1000PEPE");
+    }
+
+    #[test]
+    fn parses_full_four_window_leaderboard_and_scores_smart_money() {
+        let a_pro = wallet_addr(11);
+        let a_micro = wallet_addr(12);
+        let a_dormant = wallet_addr(13);
+        let a_loser = wallet_addr(14);
+        let payload = format!(
+            r#"{{
+                "leaderboardRows": [
+                    {{"ethAddress":"{HLP_VAULT_ADDRESS}","accountValue":"150000000","displayName":"HLP","windowPerformances":[["day",{{"pnl":"100000","roi":"0.01","vlm":"50000000"}}],["month",{{"pnl":"5000000","roi":"0.05","vlm":"900000000"}}],["allTime",{{"pnl":"50000000","roi":"0.40","vlm":"5000000000"}}]]}},
+                    {{"ethAddress":"{a_pro}","accountValue":"2500000","displayName":"AlphaDesk","windowPerformances":[["day",{{"pnl":"45000","roi":"0.018","vlm":"12000000"}}],["week",{{"pnl":"210000","roi":"0.09","vlm":"65000000"}}],["month",{{"pnl":"850000","roi":"0.34","vlm":"210000000"}}],["allTime",{{"pnl":"4200000","roi":"1.85","vlm":"1800000000"}}]]}},
+                    {{"ethAddress":"{a_micro}","accountValue":"150","displayName":"MicroGamer","windowPerformances":[["day",{{"pnl":"500","roi":"3.33","vlm":"1200"}}],["week",{{"pnl":"600","roi":"4.0","vlm":"2000"}}],["month",{{"pnl":"700","roi":"4.6","vlm":"2500"}}],["allTime",{{"pnl":"750","roi":"5.0","vlm":"3000"}}]]}},
+                    {{"ethAddress":"{a_dormant}","accountValue":"90000000","displayName":"Dormant","windowPerformances":[["day",{{"pnl":"0","roi":"0","vlm":"0"}}],["week",{{"pnl":"0","roi":"0","vlm":"0"}}],["month",{{"pnl":"0","roi":"0","vlm":"0"}}],["allTime",{{"pnl":"1000000","roi":"0.01","vlm":"1000"}}]]}},
+                    {{"ethAddress":"{a_loser}","accountValue":"3000000","displayName":"RektWhale","windowPerformances":[["day",{{"pnl":"-120000","roi":"-0.04","vlm":"25000000"}}],["week",{{"pnl":"-400000","roi":"-0.12","vlm":"80000000"}}],["month",{{"pnl":"-900000","roi":"-0.25","vlm":"240000000"}}],["allTime",{{"pnl":"-1500000","roi":"-0.33","vlm":"900000000"}}]]}}
+                ]
+            }}"#
+        );
+
+        let full = parse_leaderboard_full(payload.as_bytes(), 50).unwrap();
+        assert!(full.iter().all(|r| r.address != HLP_VAULT_ADDRESS), "HLP excluded from trader ranks");
+        let pro = full.iter().find(|r| r.address == a_pro).unwrap();
+        let micro = full.iter().find(|r| r.address == a_micro).unwrap();
+        let dormant = full.iter().find(|r| r.address == a_dormant).unwrap();
+        let loser = full.iter().find(|r| r.address == a_loser).unwrap();
+
+        assert!((pro.windows.month.pnl - 850_000.0).abs() < 1e-6);
+        assert!((pro.windows.all_time.roi - 1.85).abs() < 1e-6);
+        assert!(pro.smart_score > micro.smart_score + 15.0, "micro ROI gamer must not outrank real pro: pro={} micro={}", pro.smart_score, micro.smart_score);
+        assert!(pro.smart_score > dormant.smart_score + 20.0, "dormant treasury must not outrank active pro");
+        assert!(pro.smart_score > loser.smart_score + 30.0, "consistent winner must far outrank losing whale");
+        assert!(pro.consistency >= 0.99, "all 4 windows positive => consistency 1.0");
+        assert!(loser.consistency <= 0.01, "all 4 windows negative => consistency 0.0");
+    }
+
+    #[test]
+    fn leaderboard_query_filters_sorts_and_enriches_live_exposure() {
+        let a1 = wallet_addr(21);
+        let a2 = wallet_addr(22);
+        let payload = format!(
+            r#"{{
+                "leaderboardRows": [
+                    {{"ethAddress":"{a1}","accountValue":"2000000","displayName":"AlphaOne","windowPerformances":[["day",{{"pnl":"10000","roi":"0.005","vlm":"5000000"}}],["week",{{"pnl":"120000","roi":"0.06","vlm":"30000000"}}],["month",{{"pnl":"600000","roi":"0.30","vlm":"120000000"}}],["allTime",{{"pnl":"2000000","roi":"1.0","vlm":"500000000"}}]]}},
+                    {{"ethAddress":"{a2}","accountValue":"40000","displayName":"SmallStar","windowPerformances":[["day",{{"pnl":"5000","roi":"0.12","vlm":"900000"}}],["week",{{"pnl":"20000","roi":"0.50","vlm":"4000000"}}],["month",{{"pnl":"40000","roi":"1.0","vlm":"12000000"}}],["allTime",{{"pnl":"60000","roi":"1.5","vlm":"25000000"}}]]}}
+                ]
+            }}"#
+        );
+        let full = parse_leaderboard_full(payload.as_bytes(), 50).unwrap();
+        let mut state = TrackerState::new(1_000);
+        state.apply_leaderboard_full(full, 2_000);
+        state.apply_clearinghouse_state(
+            &a1,
+            ClearinghouseSnapshot {
+                account_value: 2_100_000.0,
+                total_ntl_pos: 3_500_000.0,
+                positions: HashMap::from([(
+                    "BTC".to_string(),
+                    WhalePosition {
+                        coin: "BTC".into(),
+                        szi: 35.0,
+                        notional_usd: 3_500_000.0,
+                        entry_px: 98_000.0,
+                        mark_px: 100_000.0,
+                        liquidation_px: Some(75_000.0),
+                        leverage: Some(10.0),
+                        unrealized_pnl: 70_000.0,
+                    },
+                )]),
+            },
+            3_000,
+        );
+
+        // minAccountValue=50_000 excludes a2 ($40K).
+        let q1 = state.leaderboard_snapshot("month", "score", 50_000.0, 20, None);
+        let rows1 = q1["rows"].as_array().unwrap();
+        assert_eq!(rows1.len(), 1);
+        assert_eq!(rows1[0]["wallet"], a1);
+        assert_eq!(rows1[0]["isTracked"], true);
+        assert_eq!(rows1[0]["topCoin"], "BTC");
+        assert!((rows1[0]["totalExposureUsd"].as_f64().unwrap() - 3_500_000.0).abs() < 1.0);
+
+        // minAccountValue=0 + sort=roi puts a2 (100% month ROI) above a1 (30%).
+        let q2 = state.leaderboard_snapshot("month", "roi", 0.0, 20, None);
+        let rows2 = q2["rows"].as_array().unwrap();
+        assert_eq!(rows2.len(), 2);
+        assert_eq!(rows2[0]["wallet"], a2);
+
+        // Search filter matches displayName case-insensitively.
+        let q3 = state.leaderboard_snapshot("month", "score", 0.0, 20, Some("alpha"));
+        assert_eq!(q3["rows"].as_array().unwrap().len(), 1);
+        assert_eq!(q3["rows"][0]["wallet"], a1);
+    }
+
+    #[test]
+    fn positions_snapshot_includes_coin_exposure_and_recent_changes() {
+        let a1 = wallet_addr(31);
+        let a2 = wallet_addr(32);
+        let mut state = TrackerState::new(1_000);
+        state.observe_wallet(&a1, 1_000);
+        state.observe_wallet(&a2, 1_000);
+
+        state.apply_clearinghouse_state(
+            &a1,
+            ClearinghouseSnapshot {
+                account_value: 5_000_000.0,
+                total_ntl_pos: 2_000_000.0,
+                positions: HashMap::from([(
+                    "BTC".into(),
+                    WhalePosition { coin: "BTC".into(), szi: 20.0, notional_usd: 2_000_000.0, entry_px: 99_000.0, mark_px: 100_000.0, liquidation_px: None, leverage: Some(5.0), unrealized_pnl: 20_000.0 },
+                )]),
+            },
+            2_000,
+        );
+        // Second poll adds +$1M BTC long -> triggers delta recorded in recentChanges.
+        let evs = state.apply_clearinghouse_state(
+            &a1,
+            ClearinghouseSnapshot {
+                account_value: 5_000_000.0,
+                total_ntl_pos: 3_000_000.0,
+                positions: HashMap::from([(
+                    "BTC".into(),
+                    WhalePosition { coin: "BTC".into(), szi: 30.0, notional_usd: 3_000_000.0, entry_px: 99_300.0, mark_px: 100_000.0, liquidation_px: None, leverage: Some(5.0), unrealized_pnl: 21_000.0 },
+                )]),
+            },
+            5_000,
+        );
+        assert_eq!(evs.len(), 1);
+        state.apply_clearinghouse_state(
+            &a2,
+            ClearinghouseSnapshot {
+                account_value: 3_000_000.0,
+                total_ntl_pos: 1_000_000.0,
+                positions: HashMap::from([(
+                    "BTC".into(),
+                    WhalePosition { coin: "BTC".into(), szi: -10.0, notional_usd: 1_000_000.0, entry_px: 101_000.0, mark_px: 100_000.0, liquidation_px: None, leverage: Some(5.0), unrealized_pnl: 10_000.0 },
+                )]),
+            },
+            6_000,
+        );
+
+        let snap = state.snapshot(None);
+        let exp = snap["coinExposure"].as_array().unwrap();
+        assert_eq!(exp.len(), 1);
+        assert_eq!(exp[0]["coin"], "BTC");
+        assert!((exp[0]["longUsd"].as_f64().unwrap() - 3_000_000.0).abs() < 1.0);
+        assert!((exp[0]["shortUsd"].as_f64().unwrap() - 1_000_000.0).abs() < 1.0);
+        assert!((exp[0]["netUsd"].as_f64().unwrap() - 2_000_000.0).abs() < 1.0);
+        assert_eq!(exp[0]["longCount"], 1);
+        assert_eq!(exp[0]["shortCount"], 1);
+        let changes = snap["recentChanges"].as_array().unwrap();
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0]["coin"], "BTC");
+        assert_eq!(changes[0]["wallet"], a1);
+    }
+
+    #[test]
+    fn watched_wallets_are_pinned_separately_and_evicted_cleanly() {
+        let mut state = TrackerState::new(1_000);
+        let w_user = wallet_addr(777);
+        state.set_watched_wallets(vec![w_user.to_ascii_uppercase()], 2_000);
+        assert!(state.wallets.get(&w_user).is_some_and(|w| w.watched));
+
+        // Flood 30 dynamic wallets — watched wallet MUST survive eviction.
+        for i in 100..130 {
+            state.observe_wallet(&wallet_addr(i), 3_000 + i64::from(i));
+        }
+        assert!(state.wallets.contains_key(&w_user), "watched wallet must survive dynamic LRU eviction");
+
+        // Unwatching removes the watched flag so enforce_cap reclaims the extra slot immediately.
+        state.set_watched_wallets(Vec::new(), 50_000);
+        assert!(
+            !state.wallets.contains_key(&w_user),
+            "unwatched oldest wallet should be evicted once watched cap drops"
+        );
+        assert!(state.wallets.len() <= MAX_TRACKED_WALLETS);
+
+        // Under cap, unwatching keeps the entry with watched=false.
+        let mut under_cap = TrackerState::new(1_000);
+        under_cap.set_watched_wallets(vec![w_user.clone()], 2_000);
+        assert!(under_cap.wallets.get(&w_user).is_some_and(|w| w.watched));
+        under_cap.set_watched_wallets(Vec::new(), 3_000);
+        assert!(under_cap.wallets.get(&w_user).is_some_and(|w| !w.watched));
     }
 }

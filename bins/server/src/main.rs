@@ -456,7 +456,7 @@ async fn main() -> anyhow::Result<()> {
             let whale_emit = whales_svc.emitter();
             whale_onchain::start(doh.clone(), catalog.clone(), whale_emit.clone());
             whale_dex::start(doh.clone(), whale_emit.clone());
-            let hl_whales = whale_hyperliquid::HyperliquidWhales::start(doh.clone(), whale_emit);
+            let hl_whales = whale_hyperliquid::HyperliquidWhales::start(work.clone(), doh.clone(), whale_emit);
             {
                 let hl = hl_whales.clone();
                 trade_hub.register(

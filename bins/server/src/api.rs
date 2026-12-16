@@ -254,6 +254,8 @@ pub fn router(state: AppState, data_dir: PathBuf, web_dir: Option<PathBuf>) -> R
         .route("/whales/visual/heatmap.png", get(heatmap_vision::get_heatmap_png))
         .route("/whales/visual/verify", axum::routing::post(decisions::post_visual_verify))
         .route("/whales/positions", get(whale_positions))
+        .route("/whales/leaderboard", get(whale_leaderboard))
+        .route("/whales/wallets/{address}", get(whale_wallet_profile))
         .route("/mcp", get(whale_brief::mcp_info).post(whale_brief::mcp_rpc))
         .route("/whales/watch", get(whales::get_watches))
         .route("/whales/watch/{coin}", axum::routing::put(whales::set_watch))
@@ -384,9 +386,56 @@ async fn whale_positions(State(state): State<AppState>, Query(q): Query<Position
         }
     }
     let Some(hl) = state.hl_whales.as_ref() else {
-        return Ok(Json(json!({ "trackedWallets": 0, "updatedAt": 0, "hlp": null, "positions": [], "orders": [] })));
+        return Ok(Json(json!({ "trackedWallets": 0, "updatedAt": 0, "hlp": null, "positions": [], "orders": [], "coinExposure": [], "recentChanges": [] })));
     };
     Ok(Json(hl.snapshot(coin.as_deref())))
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LeaderboardQuery {
+    window: Option<String>,
+    sort: Option<String>,
+    min_account_value: Option<f64>,
+    limit: Option<usize>,
+    q: Option<String>,
+}
+
+async fn whale_leaderboard(
+    State(state): State<AppState>,
+    Query(q): Query<LeaderboardQuery>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let window = q.window.as_deref().unwrap_or("month");
+    let sort = q.sort.as_deref().unwrap_or("score");
+    let min_av = q
+        .min_account_value
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .unwrap_or(50_000.0)
+        .clamp(0.0, 1e12);
+    let limit = q.limit.unwrap_or(50).clamp(1, 100);
+    let Some(hl) = state.hl_whales.as_ref() else {
+        return Ok(Json(json!({ "updatedAt": 0, "totalIndexed": 0, "window": window, "sort": sort, "rows": [] })));
+    };
+    Ok(Json(hl.leaderboard_snapshot(window, sort, min_av, limit, q.q.as_deref())))
+}
+
+async fn whale_wallet_profile(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    axum::extract::Path(address): axum::extract::Path<String>,
+) -> ApiResult<Json<serde_json::Value>> {
+    if let Some(ip) = limits::client(&headers) {
+        if !state.limits.take(limits::LONG_SHORT, &ip) {
+            return Err(ApiError(StatusCode::TOO_MANY_REQUESTS, "too many wallet profile lookups; wait a moment".into()));
+        }
+    }
+    let Some(hl) = state.hl_whales.as_ref() else {
+        return Err(ApiError::not_found("hyperliquid whale tracker unavailable"));
+    };
+    hl.wallet_profile(&state.pool, &address)
+        .await
+        .map(Json)
+        .map_err(|(code, msg)| ApiError(code, msg))
 }
 
 #[derive(serde::Deserialize)]
