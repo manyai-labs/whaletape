@@ -61,7 +61,7 @@ const LEADERBOARD_REFRESH: Duration = Duration::from_secs(30 * 60);
 const HLP_REFRESH: Duration = Duration::from_secs(10 * 60);
 const OPEN_ORDERS_REFRESH_MS: i64 = 90_000;
 const INFO_TIMEOUT: Duration = Duration::from_secs(15);
-const LEADERBOARD_TIMEOUT: Duration = Duration::from_secs(35);
+const LEADERBOARD_TIMEOUT: Duration = Duration::from_secs(60);
 
 type Emitter = Arc<dyn Fn(WhaleEventRow) + Send + Sync>;
 
@@ -274,22 +274,11 @@ struct LeaderboardEntry {
     day_volume: f64,
 }
 
-#[derive(Deserialize)]
-struct RawLeaderboard {
-    #[serde(rename = "leaderboardRows", default)]
-    leaderboard_rows: Vec<RawLeaderboardRow>,
-}
-
-#[derive(Deserialize)]
-struct RawLeaderboardRow {
-    #[serde(rename = "ethAddress", default)]
-    eth_address: String,
-    #[serde(rename = "accountValue", default, deserialize_with = "de_opt_f64")]
+struct RawLeaderboardRow<'a> {
+    eth_address: std::borrow::Cow<'a, str>,
     account_value: Option<f64>,
-    #[serde(rename = "displayName", default)]
-    display_name: Option<String>,
-    #[serde(rename = "windowPerformances", default)]
-    window_performances: Vec<(String, RawWindowPerf)>,
+    display_name: Option<std::borrow::Cow<'a, str>>,
+    windows: WindowPerformances,
 }
 
 #[derive(Deserialize)]
@@ -306,82 +295,171 @@ fn clean_opt(v: Option<f64>) -> f64 {
     v.filter(|x| x.is_finite()).unwrap_or(0.0)
 }
 
+fn de_window_performances<'de, D: Deserializer<'de>>(d: D) -> Result<WindowPerformances, D::Error> {
+    struct SeqVisitor;
+    impl<'de> Visitor<'de> for SeqVisitor {
+        type Value = WindowPerformances;
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("array of [window, perf] tuples")
+        }
+        fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            let mut out = WindowPerformances::default();
+            while let Some((name, p)) = seq.next_element::<(std::borrow::Cow<'de, str>, RawWindowPerf)>()? {
+                let perf = WindowPerf {
+                    pnl: clean_opt(p.pnl),
+                    roi: clean_opt(p.roi),
+                    vlm: clean_opt(p.vlm).max(0.0),
+                };
+                match name.as_ref() {
+                    "day" => out.day = perf,
+                    "week" => out.week = perf,
+                    "month" => out.month = perf,
+                    "allTime" => out.all_time = perf,
+                    _ => {}
+                }
+            }
+            Ok(out)
+        }
+    }
+    d.deserialize_seq(SeqVisitor)
+}
+
+impl<'de> Deserialize<'de> for RawLeaderboardRow<'de> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Wire<'a> {
+            #[serde(rename = "ethAddress", default, borrow)]
+            eth_address: std::borrow::Cow<'a, str>,
+            #[serde(rename = "accountValue", default, deserialize_with = "de_opt_f64")]
+            account_value: Option<f64>,
+            #[serde(rename = "displayName", default, borrow)]
+            display_name: Option<std::borrow::Cow<'a, str>>,
+            #[serde(rename = "windowPerformances", default, deserialize_with = "de_window_performances")]
+            windows: WindowPerformances,
+        }
+        let w = Wire::deserialize(deserializer)?;
+        Ok(RawLeaderboardRow {
+            eth_address: w.eth_address,
+            account_value: w.account_value,
+            display_name: w.display_name,
+            windows: w.windows,
+        })
+    }
+}
+
+fn ingest_leaderboard_row(dedup: &mut HashMap<String, SmartWalletEntry>, row: RawLeaderboardRow<'_>) {
+    let Some(address) = normalize_wallet(&row.eth_address) else { return };
+    if address == HLP_VAULT_ADDRESS {
+        return;
+    }
+    let Some(account_value) = row.account_value.filter(|v| v.is_finite() && *v > 0.0) else {
+        return;
+    };
+    let windows = row.windows;
+    let display_name = sanitize_display_name(row.display_name.as_deref());
+    let (smart_score, consistency) = compute_smart_score(
+        account_value,
+        &windows.day,
+        &windows.week,
+        &windows.month,
+        &windows.all_time,
+    );
+    dedup
+        .entry(address.clone())
+        .and_modify(|e| {
+            if account_value > e.account_value {
+                e.account_value = account_value;
+            }
+            if windows.day.vlm > e.windows.day.vlm {
+                e.windows.day = windows.day;
+            }
+            if windows.week.vlm > e.windows.week.vlm {
+                e.windows.week = windows.week;
+            }
+            if windows.month.vlm > e.windows.month.vlm {
+                e.windows.month = windows.month;
+            }
+            if windows.all_time.vlm > e.windows.all_time.vlm {
+                e.windows.all_time = windows.all_time;
+            }
+            if e.display_name.is_none() {
+                e.display_name = display_name.clone();
+            }
+            let (sc, cons) = compute_smart_score(
+                e.account_value,
+                &e.windows.day,
+                &e.windows.week,
+                &e.windows.month,
+                &e.windows.all_time,
+            );
+            e.smart_score = sc;
+            e.consistency = cons;
+        })
+        .or_insert(SmartWalletEntry {
+            address,
+            account_value,
+            display_name,
+            windows,
+            smart_score,
+            consistency,
+        });
+}
+
+/// Streaming deserializer for `{ "leaderboardRows": [...] }` that folds rows directly into
+/// `dedup` without allocating an intermediate `Vec<RawLeaderboardRow>` over the ~40MB JSON payload.
+struct StreamingLeaderboard {
+    dedup: HashMap<String, SmartWalletEntry>,
+}
+
+impl<'de> Deserialize<'de> for StreamingLeaderboard {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct RowsSeed<'a>(&'a mut HashMap<String, SmartWalletEntry>);
+        impl<'de> de::DeserializeSeed<'de> for RowsSeed<'_> {
+            type Value = ();
+            fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+                struct SeqVis<'a>(&'a mut HashMap<String, SmartWalletEntry>);
+                impl<'de> Visitor<'de> for SeqVis<'_> {
+                    type Value = ();
+                    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                        f.write_str("leaderboardRows array")
+                    }
+                    fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+                        while let Some(row) = seq.next_element::<RawLeaderboardRow<'de>>()? {
+                            ingest_leaderboard_row(self.0, row);
+                        }
+                        Ok(())
+                    }
+                }
+                deserializer.deserialize_seq(SeqVis(self.0))
+            }
+        }
+
+        struct TopVis;
+        impl<'de> Visitor<'de> for TopVis {
+            type Value = StreamingLeaderboard;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("leaderboard object")
+            }
+            fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut dedup = HashMap::new();
+                while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+                    if key == "leaderboardRows" {
+                        map.next_value_seed(RowsSeed(&mut dedup))?;
+                    } else {
+                        let _ = map.next_value::<de::IgnoredAny>()?;
+                    }
+                }
+                Ok(StreamingLeaderboard { dedup })
+            }
+        }
+        deserializer.deserialize_map(TopVis)
+    }
+}
+
 /// Parse Hyperliquid's full 4-window leaderboard JSON into deduplicated, scored `SmartWalletEntry` rows
 /// (excluding the HLP vault), keeping up to `limit` top accounts across smart score, PnL, and equity.
 pub fn parse_leaderboard_full(bytes: &[u8], limit: usize) -> anyhow::Result<Vec<SmartWalletEntry>> {
-    let raw: RawLeaderboard = serde_json::from_slice(bytes)?;
-    let mut dedup: HashMap<String, SmartWalletEntry> = HashMap::new();
-    for row in raw.leaderboard_rows {
-        let Some(address) = normalize_wallet(&row.eth_address) else { continue };
-        if address == HLP_VAULT_ADDRESS {
-            continue;
-        }
-        let Some(account_value) = row.account_value.filter(|v| v.is_finite() && *v > 0.0) else {
-            continue;
-        };
-        let mut windows = WindowPerformances::default();
-        for (name, p) in &row.window_performances {
-            let perf = WindowPerf {
-                pnl: clean_opt(p.pnl),
-                roi: clean_opt(p.roi),
-                vlm: clean_opt(p.vlm).max(0.0),
-            };
-            match name.as_str() {
-                "day" => windows.day = perf,
-                "week" => windows.week = perf,
-                "month" => windows.month = perf,
-                "allTime" => windows.all_time = perf,
-                _ => {}
-            }
-        }
-        let display_name = sanitize_display_name(row.display_name.as_deref());
-        let (smart_score, consistency) = compute_smart_score(
-            account_value,
-            &windows.day,
-            &windows.week,
-            &windows.month,
-            &windows.all_time,
-        );
-        dedup
-            .entry(address.clone())
-            .and_modify(|e| {
-                if account_value > e.account_value {
-                    e.account_value = account_value;
-                }
-                if windows.day.vlm > e.windows.day.vlm {
-                    e.windows.day = windows.day;
-                }
-                if windows.week.vlm > e.windows.week.vlm {
-                    e.windows.week = windows.week;
-                }
-                if windows.month.vlm > e.windows.month.vlm {
-                    e.windows.month = windows.month;
-                }
-                if windows.all_time.vlm > e.windows.all_time.vlm {
-                    e.windows.all_time = windows.all_time;
-                }
-                if e.display_name.is_none() {
-                    e.display_name = display_name.clone();
-                }
-                let (sc, cons) = compute_smart_score(
-                    e.account_value,
-                    &e.windows.day,
-                    &e.windows.week,
-                    &e.windows.month,
-                    &e.windows.all_time,
-                );
-                e.smart_score = sc;
-                e.consistency = cons;
-            })
-            .or_insert(SmartWalletEntry {
-                address,
-                account_value,
-                display_name,
-                windows,
-                smart_score,
-                consistency,
-            });
-    }
+    let StreamingLeaderboard { dedup } = serde_json::from_slice(bytes)?;
 
     let mut all: Vec<SmartWalletEntry> = dedup.into_values().collect();
     if all.len() <= limit {
@@ -2090,7 +2168,13 @@ impl HyperliquidWhales {
             return Err(FetchErr::Other(format!("leaderboard HTTP {status}")));
         }
         let bytes = res.bytes().await.map_err(|e| FetchErr::Other(e.to_string()))?;
-        parse_leaderboard_full(&bytes, LEADERBOARD_INDEX_LIMIT).map_err(|e| FetchErr::Other(e.to_string()))
+        let byte_len = bytes.len();
+        let parsed = tokio::task::spawn_blocking(move || parse_leaderboard_full(&bytes, LEADERBOARD_INDEX_LIMIT))
+            .await
+            .map_err(|e| FetchErr::Other(format!("leaderboard parse join: {e}")))?
+            .map_err(|e| FetchErr::Other(e.to_string()))?;
+        tracing::info!(bytes = byte_len, indexed = parsed.len(), "hyperliquid smart-money leaderboard parsed");
+        Ok(parsed)
     }
 
     async fn post_info(&self, body: &Value) -> Result<Value, FetchErr> {
