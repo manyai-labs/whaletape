@@ -249,6 +249,23 @@ pub fn compute_smart_score(
     ((score * 10.0).round() / 10.0, consistency)
 }
 
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SmartMoneyCoinSummary {
+    pub coin: String,
+    pub smart_long_usd: f64,
+    pub smart_short_usd: f64,
+    pub net_usd: f64,
+    pub long_wallets: usize,
+    pub short_wallets: usize,
+    pub avg_smart_score: f64,
+    pub skew: f64,
+    pub recent_buy_changes_usd: f64,
+    pub recent_sell_changes_usd: f64,
+    pub recent_flips_long: usize,
+    pub recent_flips_short: usize,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 struct LeaderboardEntry {
     address: String,
@@ -1417,6 +1434,104 @@ impl TrackerState {
             "rows": rows,
         })
     }
+
+    /// Aggregate directional positioning & recent flips of top Smart Money wallets on `coin`
+    /// (excluding HLP vault market-making inventory) for Pillar 10 of `whale_brief::score_confluence`.
+    fn smart_money_summary(&self, raw_coin: &str, window_min: i64, now: i64) -> Option<SmartMoneyCoinSummary> {
+        let coin = canonical_coin(raw_coin);
+        let score_by_addr: HashMap<&str, f64> = self
+            .leaderboard
+            .iter()
+            .map(|e| (e.address.as_str(), e.smart_score))
+            .collect();
+        let has_lb = !score_by_addr.is_empty();
+
+        let mut smart_long_usd = 0.0f64;
+        let mut smart_short_usd = 0.0f64;
+        let mut long_wallets = 0usize;
+        let mut short_wallets = 0usize;
+        let mut score_sum = 0.0f64;
+        let mut scored_n = 0usize;
+
+        for w in self.wallets.values() {
+            if w.address == HLP_VAULT_ADDRESS {
+                continue;
+            }
+            let score_opt = score_by_addr.get(w.address.as_str()).copied();
+            if has_lb && !w.watched && score_opt.is_none_or(|s| s < 55.0) {
+                continue;
+            }
+            let Some(p) = w.positions.get(&coin) else { continue };
+            if p.notional_usd < MIN_POSITION_USD {
+                continue;
+            }
+            if p.szi > 0.0 {
+                smart_long_usd += p.notional_usd;
+                long_wallets += 1;
+            } else if p.szi < 0.0 {
+                smart_short_usd += p.notional_usd;
+                short_wallets += 1;
+            }
+            if let Some(sc) = score_opt {
+                score_sum += sc;
+                scored_n += 1;
+            }
+        }
+
+        let cutoff = now.saturating_sub(window_min.clamp(1, 1_440) * 60_000);
+        let mut recent_buy_changes_usd = 0.0f64;
+        let mut recent_sell_changes_usd = 0.0f64;
+        let mut recent_flips_long = 0usize;
+        let mut recent_flips_short = 0usize;
+
+        for ev in &self.recent_changes {
+            if ev.at < cutoff || ev.coin != coin {
+                continue;
+            }
+            let Some(addr) = ev.wallet.as_deref() else { continue };
+            if addr == HLP_VAULT_ADDRESS {
+                continue;
+            }
+            let is_watched = self.wallets.get(addr).is_some_and(|w| w.watched);
+            if has_lb && !is_watched && score_by_addr.get(addr).copied().is_none_or(|s| s < 55.0) {
+                continue;
+            }
+            if ev.side == "buy" {
+                recent_buy_changes_usd += ev.usd;
+            } else {
+                recent_sell_changes_usd += ev.usd;
+            }
+            if let Some(lbl) = ev.label.as_deref() {
+                if lbl.contains("Flipped Long") {
+                    recent_flips_long += 1;
+                } else if lbl.contains("Flipped Short") {
+                    recent_flips_short += 1;
+                }
+            }
+        }
+
+        let total = smart_long_usd + smart_short_usd;
+        if total <= 0.0 && recent_buy_changes_usd <= 0.0 && recent_sell_changes_usd <= 0.0 {
+            return None;
+        }
+        let net_usd = smart_long_usd - smart_short_usd;
+        let skew = if total > 0.0 { (net_usd / total).clamp(-1.0, 1.0) } else { 0.0 };
+        let avg_smart_score = if scored_n > 0 { score_sum / (scored_n as f64) } else { 0.0 };
+        Some(SmartMoneyCoinSummary {
+            coin,
+            smart_long_usd,
+            smart_short_usd,
+            net_usd,
+            long_wallets,
+            short_wallets,
+            avg_smart_score,
+            skew,
+            recent_buy_changes_usd,
+            recent_sell_changes_usd,
+            recent_flips_long,
+            recent_flips_short,
+        })
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1564,6 +1679,12 @@ impl HyperliquidWhales {
         if let Ok(mut state) = self.state.lock() {
             state.set_watched_wallets(wallets, now_ms());
         }
+    }
+
+    /// Smart Money directional consensus & recent flips on `coin` (Pillar 10 of confluence scorer).
+    pub fn smart_money_summary(&self, coin: &str, window_min: i64) -> Option<SmartMoneyCoinSummary> {
+        let state = self.state.lock().ok()?;
+        state.smart_money_summary(coin, window_min, now_ms())
     }
 
     /// Resolve a display name from tracked wallets or the indexed leaderboard.
@@ -2951,5 +3072,110 @@ mod tests {
         assert!(under_cap.wallets.get(&w_user).is_some_and(|w| w.watched));
         under_cap.set_watched_wallets(Vec::new(), 3_000);
         assert!(under_cap.wallets.get(&w_user).is_some_and(|w| !w.watched));
+    }
+
+    #[test]
+    fn smart_money_summary_excludes_hlp_and_captures_skew_and_flips() {
+        let mut state = TrackerState::new(1_000);
+        let s1 = wallet_addr(11);
+        let s2 = wallet_addr(12);
+        let low = wallet_addr(13);
+        let lb = vec![
+            SmartWalletEntry {
+                address: s1.clone(),
+                display_name: Some("Top1".into()),
+                account_value: 5_000_000.0,
+                windows: WindowPerformances::default(),
+                smart_score: 82.0,
+                consistency: 1.0,
+            },
+            SmartWalletEntry {
+                address: s2.clone(),
+                display_name: Some("Top2".into()),
+                account_value: 3_000_000.0,
+                windows: WindowPerformances::default(),
+                smart_score: 74.0,
+                consistency: 0.75,
+            },
+            SmartWalletEntry {
+                address: low.clone(),
+                display_name: Some("Noise".into()),
+                account_value: 1_000_000.0,
+                windows: WindowPerformances::default(),
+                smart_score: 25.0,
+                consistency: 0.25,
+            },
+        ];
+        state.apply_leaderboard_full(lb, 2_000);
+        state.observe_wallet(&low, 2_100);
+
+        state.apply_clearinghouse_state(
+            HLP_VAULT_ADDRESS,
+            ClearinghouseSnapshot {
+                account_value: 200_000_000.0,
+                total_ntl_pos: 50_000_000.0,
+                positions: HashMap::from([(
+                    "BTC".into(),
+                    WhalePosition { coin: "BTC".into(), szi: -500.0, notional_usd: 50_000_000.0, entry_px: 100_000.0, mark_px: 100_000.0, liquidation_px: None, leverage: Some(2.0), unrealized_pnl: 0.0 },
+                )]),
+            },
+            3_000,
+        );
+        state.apply_clearinghouse_state(
+            &low,
+            ClearinghouseSnapshot {
+                account_value: 1_000_000.0,
+                total_ntl_pos: 10_000_000.0,
+                positions: HashMap::from([(
+                    "BTC".into(),
+                    WhalePosition { coin: "BTC".into(), szi: -100.0, notional_usd: 10_000_000.0, entry_px: 100_000.0, mark_px: 100_000.0, liquidation_px: None, leverage: Some(10.0), unrealized_pnl: 0.0 },
+                )]),
+            },
+            3_100,
+        );
+        state.apply_clearinghouse_state(
+            &s1,
+            ClearinghouseSnapshot {
+                account_value: 5_000_000.0,
+                total_ntl_pos: 2_000_000.0,
+                positions: HashMap::from([(
+                    "BTC".into(),
+                    WhalePosition { coin: "BTC".into(), szi: -20.0, notional_usd: 2_000_000.0, entry_px: 100_000.0, mark_px: 100_000.0, liquidation_px: None, leverage: Some(4.0), unrealized_pnl: 0.0 },
+                )]),
+            },
+            3_200,
+        );
+        state.apply_clearinghouse_state(
+            &s1,
+            ClearinghouseSnapshot {
+                account_value: 5_000_000.0,
+                total_ntl_pos: 4_000_000.0,
+                positions: HashMap::from([(
+                    "BTC".into(),
+                    WhalePosition { coin: "BTC".into(), szi: 40.0, notional_usd: 4_000_000.0, entry_px: 100_000.0, mark_px: 100_000.0, liquidation_px: None, leverage: Some(5.0), unrealized_pnl: 0.0 },
+                )]),
+            },
+            4_000,
+        );
+        state.apply_clearinghouse_state(
+            &s2,
+            ClearinghouseSnapshot {
+                account_value: 3_000_000.0,
+                total_ntl_pos: 2_000_000.0,
+                positions: HashMap::from([(
+                    "BTC".into(),
+                    WhalePosition { coin: "BTC".into(), szi: 20.0, notional_usd: 2_000_000.0, entry_px: 100_000.0, mark_px: 100_000.0, liquidation_px: None, leverage: Some(3.0), unrealized_pnl: 0.0 },
+                )]),
+            },
+            4_500,
+        );
+
+        let sm = state.smart_money_summary("BTC", 15, 10_000).expect("smart money summary");
+        assert_eq!(sm.long_wallets, 2);
+        assert_eq!(sm.short_wallets, 0);
+        assert!((sm.smart_long_usd - 6_000_000.0).abs() < 1.0);
+        assert!((sm.skew - 1.0).abs() < 1e-6);
+        assert_eq!(sm.recent_flips_long, 1);
+        assert!((sm.avg_smart_score - 78.0).abs() < 0.1);
     }
 }

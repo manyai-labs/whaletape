@@ -32,6 +32,7 @@ use crate::api::{ApiError, ApiResult, AppState};
 use crate::funding::FundingSummary;
 use crate::liquidations::Answer;
 use crate::whale_context::{query_oi_and_liq_summary, LiqMapSummary, OiProfileSummary, StandingLiqInput};
+use crate::whale_hyperliquid::SmartMoneyCoinSummary;
 use crate::whale_signals::coin_scale;
 use crate::whales::{valid_coin, CAPTURE_MIN_USD};
 
@@ -97,6 +98,7 @@ pub struct MicrostructureExtras {
     pub funding: Option<FundingSummary>,
     pub oi_profile: Option<OiProfileSummary>,
     pub liq_map: Option<LiqMapSummary>,
+    pub smart_money: Option<SmartMoneyCoinSummary>,
 }
 
 /// Deterministic, side-effect-free multi-pillar confluence scorer over Step 1 + Step 2 + Phase 4 state.
@@ -512,6 +514,51 @@ pub fn score_confluence(
         }
     }
 
+    // 10. Hyperliquid Smart Money Positioning & Recent Flips (score >= 55 wallets, HLP excluded)
+    if let Some(ref sm) = extras.smart_money {
+        let scale = coin_scale(coin);
+        let min_ntl = 2_000_000.0 * scale;
+        let min_delta = 500_000.0 * scale;
+        let total = sm.smart_long_usd + sm.smart_short_usd;
+        let bull_skew = total >= min_ntl && sm.skew >= 0.45 && sm.long_wallets >= 2;
+        let bull_flip = sm.recent_flips_long >= 1 && sm.recent_buy_changes_usd >= min_delta;
+        let bear_skew = total >= min_ntl && sm.skew <= -0.45 && sm.short_wallets >= 2;
+        let bear_flip = sm.recent_flips_short >= 1 && sm.recent_sell_changes_usd >= min_delta;
+        if bull_skew || bull_flip {
+            let pts = if bull_skew && bull_flip { 2 } else { 1 };
+            bull_pts += pts;
+            let flip_note = if sm.recent_flips_long > 0 {
+                format!(" · {} fresh long flip(s)", sm.recent_flips_long)
+            } else {
+                String::new()
+            };
+            bull_factors.push(format!(
+                "Smart Money Long skew ({:+.0}%, {}L vs {}S, +${} net, avg score {:.0}{flip_note})",
+                sm.skew * 100.0,
+                sm.long_wallets,
+                sm.short_wallets,
+                format_turnover(sm.net_usd.max(0.0)),
+                sm.avg_smart_score,
+            ));
+        } else if bear_skew || bear_flip {
+            let pts = if bear_skew && bear_flip { 2 } else { 1 };
+            bear_pts += pts;
+            let flip_note = if sm.recent_flips_short > 0 {
+                format!(" · {} fresh short flip(s)", sm.recent_flips_short)
+            } else {
+                String::new()
+            };
+            bear_factors.push(format!(
+                "Smart Money Short skew ({:+.0}%, {}S vs {}L, -${} net, avg score {:.0}{flip_note})",
+                sm.skew * 100.0,
+                sm.short_wallets,
+                sm.long_wallets,
+                format_turnover(sm.net_usd.abs()),
+                sm.avg_smart_score,
+            ));
+        }
+    }
+
     // Add top 24h OI-by-Price buildup zones into structural key_levels.
     if let Some(ref op) = extras.oi_profile {
         for z in op.top_buildup_zones.iter().take(2) {
@@ -796,6 +843,20 @@ pub fn render_brief_markdown(brief: &Value) -> String {
         }
     }
 
+    if let Some(sm) = brief["smartMoney"].as_object() {
+        let lw = sm.get("longWallets").and_then(Value::as_u64).unwrap_or(0);
+        let sw = sm.get("shortWallets").and_then(Value::as_u64).unwrap_or(0);
+        let lu = sm.get("smartLongUsd").and_then(Value::as_f64).unwrap_or(0.0);
+        let su = sm.get("smartShortUsd").and_then(Value::as_f64).unwrap_or(0.0);
+        let skew = sm.get("skew").and_then(Value::as_f64).unwrap_or(0.0) * 100.0;
+        let avg_sc = sm.get("avgSmartScore").and_then(Value::as_f64).unwrap_or(0.0);
+        md.push_str(&format!(
+            "\n## Smart Money Positioning (Hyperliquid Score ≥55)\n- **Exposure:** Long `${}` ({lw} wallets) vs Short `${}` ({sw} wallets) · Skew `{skew:+.0}%` · Avg Score `{avg_sc:.0}`\n",
+            format_turnover(lu),
+            format_turnover(su),
+        ));
+    }
+
     if let Some(ls) = brief["longShort"].as_object() {
         if let Some(ratio) = ls.get("ratio").and_then(Value::as_f64) {
             md.push_str(&format!(
@@ -941,8 +1002,12 @@ pub(crate) async fn build_coin_brief(state: &AppState, coin: &str, window_min: i
         query_oi_and_liq_summary(&state.pool, coin, price_hint, 25.0, &hl_liq_inputs, now),
     );
 
+    let smart_money = state
+        .hl_whales
+        .as_ref()
+        .and_then(|h| h.smart_money_summary(coin, w_min));
     let price = price_hint.or_else(|| liq_map.as_ref().map(|m| m.mark).filter(|p| p.is_finite() && *p > 0.0));
-    let extras = MicrostructureExtras { funding, oi_profile, liq_map };
+    let extras = MicrostructureExtras { funding, oi_profile, liq_map, smart_money: smart_money.clone() };
 
     let confluence = score_confluence(coin, price, &signals, &context, &hl, &onchain, &liqs, &extras);
     // Keep HL section compact (top 5 positions & top 5 orders) so total JSON stays compact.
@@ -955,6 +1020,7 @@ pub(crate) async fn build_coin_brief(state: &AppState, coin: &str, window_min: i
         "windowMin": w_min,
         "price": price,
         "confluence": confluence,
+        "smartMoney": smart_money,
         "slicers": signals["slicers"],
         "flow": context["flow"],
         "nlns": context["nlns"],
@@ -1720,12 +1786,27 @@ mod tests {
                     distance_pct: -2.84,
                 }],
             }),
+            smart_money: Some(SmartMoneyCoinSummary {
+                coin: "BTC".into(),
+                smart_long_usd: 12_000_000.0,
+                smart_short_usd: 2_000_000.0,
+                net_usd: 10_000_000.0,
+                long_wallets: 3,
+                short_wallets: 1,
+                avg_smart_score: 79.0,
+                skew: 10.0 / 14.0,
+                recent_buy_changes_usd: 2_000_000.0,
+                recent_sell_changes_usd: 0.0,
+                recent_flips_long: 1,
+                recent_flips_short: 0,
+            }),
         };
         let squeeze = score_confluence("BTC", Some(95_100.0), &json!({}), &json!({}), &json!({}), &OnchainSummary1h::default(), &liqs, &extras);
         assert_eq!(squeeze.bias, "bullish");
-        assert_eq!(squeeze.score, 2);
+        assert_eq!(squeeze.score, 4);
         assert!(squeeze.bullish_factors.iter().any(|f| f.contains("Funding crowded short")));
         assert!(squeeze.bullish_factors.iter().any(|f| f.contains("Standing Liq Magnet above")));
+        assert!(squeeze.bullish_factors.iter().any(|f| f.contains("Smart Money Long skew")));
         assert!(squeeze.key_levels.iter().any(|l| l.kind == "liq_cluster_short"));
         assert!(squeeze.key_levels.iter().any(|l| l.kind == "oi_buildup_zone"));
 

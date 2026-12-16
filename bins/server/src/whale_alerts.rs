@@ -1428,6 +1428,22 @@ pub fn format_telegram_brief(brief: &Value) -> String {
         }
     }
 
+    // Smart Money Positioning (Pillar 10)
+    if let Some(sm) = brief["smartMoney"].as_object() {
+        let lw = sm.get("longWallets").and_then(Value::as_u64).unwrap_or(0);
+        let sw = sm.get("shortWallets").and_then(Value::as_u64).unwrap_or(0);
+        let lu = sm.get("smartLongUsd").and_then(Value::as_f64).unwrap_or(0.0);
+        let su = sm.get("smartShortUsd").and_then(Value::as_f64).unwrap_or(0.0);
+        let skew = sm.get("skew").and_then(Value::as_f64).unwrap_or(0.0) * 100.0;
+        if lu > 0.0 || su > 0.0 {
+            lines.push(format!(
+                "Smart Money: Long ${} ({lw}) vs Short ${} ({sw}) · skew {skew:+.0}%",
+                format_turnover(lu),
+                format_turnover(su),
+            ));
+        }
+    }
+
     // Active slicers count
     if let Some(slicers) = brief["slicers"].as_array().filter(|s| !s.is_empty()) {
         lines.push(format!("Active TWAP Slicers: {}", slicers.len()));
