@@ -1,6 +1,6 @@
 /** Smart Money Leaderboard & Live Wallet Inspector (lazy-loaded). */
 
-import { createEffect, createMemo, createSignal, For, onMount, Show } from 'solid-js';
+import { createEffect, createMemo, createSignal, For, onCleanup, onMount, Show } from 'solid-js';
 import { formatPrice, formatTurnover, priceDecimals } from '../lib/format';
 import { Icon } from '../lib/icons';
 import { toast } from '../lib/toasts';
@@ -53,6 +53,7 @@ const EQUITY_FILTERS = [
 
 const fmtSigned = (v: number): string => `${v >= 0 ? '+' : '-'}$${formatTurnover(Math.abs(v))}`;
 const fmtPct = (v: number): string => `${v >= 0 ? '+' : ''}${(v * 100).toFixed(1)}%`;
+const RESERVED_FOLLOW_WORDS = new Set(['off', 'stop', 'remove', 'delete', 'mute', 'unfollow']);
 
 export default function SmartMoneyView(props: SmartMoneyViewProps) {
   const [win, setWin] = createSignal<LeaderboardWindow>('month');
@@ -64,13 +65,21 @@ export default function SmartMoneyView(props: SmartMoneyViewProps) {
   const [error, setError] = createSignal<string | null>(null);
 
   const [followed, setFollowed] = createSignal<Set<string>>(new Set());
-  const [toggling, setToggling] = createSignal<string | null>(null);
+  const [toggling, setToggling] = createSignal<Set<string>>(new Set());
 
   const [expanded, setExpanded] = createSignal<string | null>(null);
   const [profile, setProfile] = createSignal<WalletProfileSnapshot | null>(null);
   const [profileLoading, setProfileLoading] = createSignal(false);
 
+  let disposed = false;
+  let lbSeq = 0;
+  let profileSeq = 0;
+  onCleanup(() => {
+    disposed = true;
+  });
+
   const loadLeaderboard = async () => {
+    const seq = ++lbSeq;
     setLoading(true);
     setError(null);
     try {
@@ -81,17 +90,20 @@ export default function SmartMoneyView(props: SmartMoneyViewProps) {
         limit: 50,
         q: query(),
       });
+      if (disposed || seq !== lbSeq) return;
       setSnap(data);
     } catch (e) {
+      if (disposed || seq !== lbSeq) return;
       setError(e instanceof Error ? e.message : 'Could not load Smart Money Leaderboard');
     } finally {
-      setLoading(false);
+      if (!disposed && seq === lbSeq) setLoading(false);
     }
   };
 
   const loadWatches = async () => {
     try {
       const res = await fetchWalletWatches();
+      if (disposed) return;
       setFollowed(new Set(res.watches.filter((w) => w.notify).map((w) => w.wallet.toLowerCase())));
     } catch {
       // Optional when offline or server disabled
@@ -103,41 +115,45 @@ export default function SmartMoneyView(props: SmartMoneyViewProps) {
   });
 
   createEffect(() => {
-    // Track filter signals cleanly
     win();
     sort();
     minEq();
     const q = query();
     const handle = setTimeout(() => void loadLeaderboard(), q ? 200 : 0);
-    return () => clearTimeout(handle);
+    onCleanup(() => clearTimeout(handle));
   });
 
   const openInspector = async (wallet: string) => {
     if (expanded() === wallet) {
+      profileSeq++;
       setExpanded(null);
       return;
     }
+    const seq = ++profileSeq;
     setExpanded(wallet);
     setProfile(null);
     setProfileLoading(true);
     try {
-      const data = await fetchWalletProfile(wallet, 168);
-      if (expanded() === wallet) setProfile(data);
+      const data = await fetchWalletProfile(wallet);
+      if (!disposed && seq === profileSeq && expanded() === wallet) setProfile(data);
     } catch (e) {
-      toast({ tone: 'warn', title: 'Wallet profile unavailable', body: e instanceof Error ? e.message : String(e) });
+      if (!disposed && seq === profileSeq && expanded() === wallet) {
+        toast({ tone: 'warn', title: 'Wallet profile unavailable', body: e instanceof Error ? e.message : String(e) });
+      }
     } finally {
-      if (expanded() === wallet) setProfileLoading(false);
+      if (!disposed && seq === profileSeq) setProfileLoading(false);
     }
   };
 
   const toggleFollow = async (row: SmartWalletRow, ev: MouseEvent) => {
     ev.stopPropagation();
     const key = row.wallet.toLowerCase();
-    if (toggling() === key) return;
-    setToggling(key);
+    if (toggling().has(key)) return;
+    setToggling((prev) => new Set([...prev, key]));
     try {
       if (followed().has(key)) {
         await deleteWalletWatch(row.wallet);
+        if (disposed) return;
         setFollowed((prev) => {
           const next = new Set(prev);
           next.delete(key);
@@ -146,6 +162,7 @@ export default function SmartMoneyView(props: SmartMoneyViewProps) {
         toast({ tone: 'info', title: 'Unfollowed wallet', body: `${row.displayName ?? shortWallet(row.wallet)} removed from alerts.` });
       } else {
         await saveWalletWatch(row.wallet, { label: row.displayName ?? undefined, minUsd: 50_000, notify: true });
+        if (disposed) return;
         setFollowed((prev) => {
           const next = new Set(prev);
           next.add(key);
@@ -158,19 +175,27 @@ export default function SmartMoneyView(props: SmartMoneyViewProps) {
         });
       }
     } catch (e) {
-      toast({ tone: 'warn', title: 'Alert update failed', body: e instanceof Error ? e.message : String(e) });
+      if (!disposed) {
+        toast({ tone: 'warn', title: 'Alert update failed', body: e instanceof Error ? e.message : String(e) });
+      }
     } finally {
-      setToggling(null);
+      if (!disposed) {
+        setToggling((prev) => {
+          const next = new Set(prev);
+          next.delete(key);
+          return next;
+        });
+      }
     }
   };
 
-  const copyAddr = async (addr: string, ev: MouseEvent) => {
+  const copyText = async (text: string, title: string, ev: MouseEvent) => {
     ev.stopPropagation();
     try {
-      await navigator.clipboard.writeText(addr);
-      toast({ tone: 'info', title: 'Wallet copied', body: addr });
+      await navigator.clipboard.writeText(text);
+      toast({ tone: 'info', title, body: text });
     } catch {
-      toast({ tone: 'warn', title: 'Copy failed', body: addr });
+      toast({ tone: 'warn', title: 'Copy failed', body: text });
     }
   };
 
@@ -284,7 +309,7 @@ export default function SmartMoneyView(props: SmartMoneyViewProps) {
                         class="wi-btn xs"
                         classList={{ on: isFollowed() }}
                         data-tip={isFollowed() ? 'Following via Telegram alerts — click to unfollow' : 'Follow wallet for Telegram alerts & live HL tracking'}
-                        disabled={toggling() === key}
+                        disabled={toggling().has(key)}
                         onClick={(e) => void toggleFollow(row, e)}
                       >
                         <Icon name="alarm" size={11} />
@@ -313,14 +338,16 @@ export default function SmartMoneyView(props: SmartMoneyViewProps) {
                           {row.wallet}
                         </span>
                         <div class="sm-acts">
-                          <button class="wi-btn xs" onClick={(e) => void copyAddr(row.wallet, e)}>
+                          <button class="wi-btn xs" onClick={(e) => void copyText(row.wallet, 'Wallet copied', e)}>
                             <Icon name="copy" size={10} /> Copy
                           </button>
                           <button
                             class="wi-btn xs"
                             onClick={(e) => {
-                              e.stopPropagation();
-                              void copyAddr(`/follow ${row.wallet} ${row.displayName ? row.displayName.replace(/\s+/g, '') : ''} 50k`.trim(), e);
+                              const rawLbl = (row.displayName ?? '').replace(/\s+/g, '');
+                              const safeLbl = rawLbl && !RESERVED_FOLLOW_WORDS.has(rawLbl.toLowerCase()) ? rawLbl : '';
+                              const cmd = safeLbl ? `/follow ${row.wallet} ${safeLbl} 50k` : `/follow ${row.wallet} 50k`;
+                              void copyText(cmd, 'Command copied', e);
                             }}
                           >
                             /follow
@@ -422,14 +449,14 @@ export default function SmartMoneyView(props: SmartMoneyViewProps) {
                                   Recent Exposure Snapshots ({p().exposureHistory.length})
                                 </div>
                                 <div class="wi-bar num" style={{ 'font-size': '.62rem' }}>
-                                  <For each={p().exposureHistory.slice(0, 8)}>
+                                  <For each={p().exposureHistory.slice(-8).reverse()}>
                                     {(pt) => (
-                                      <span class="wi-pill">
+                                      <span class="wi-pill" title={`Long $${formatTurnover(pt.longUsd)} · Short $${formatTurnover(pt.shortUsd)} · uPnL ${fmtSigned(pt.unrealizedPnl)}`}>
                                         <span class="dim">{formatClock(pt.at)}</span>
-                                        <span>{pt.coin}</span>
-                                        <span classList={{ bull: pt.szi > 0, bear: pt.szi < 0 }}>
-                                          {pt.szi > 0 ? 'L' : 'S'} ${formatTurnover(pt.notionalUsd)}
+                                        <span classList={{ bull: pt.netExposureUsd > 0, bear: pt.netExposureUsd < 0 }}>
+                                          Net {fmtSigned(pt.netExposureUsd)}
                                         </span>
+                                        <span class="dim">(${formatTurnover(pt.totalExposureUsd)} gross)</span>
                                       </span>
                                     )}
                                   </For>

@@ -20,7 +20,7 @@ import { isMarket, parseMarket, symbolOf, venueLabel } from '../lib/markets';
 import { tfMs } from '../lib/timeframes';
 import { formatClock } from '../lib/timezone';
 import { toast } from '../lib/toasts';
-import { deleteWalletWatch, fetchWalletWatches, saveWalletWatch } from '../lib/whale-intel-api';
+import { deleteWalletWatch, fetchWalletWatches, resolveCoinMarket, saveWalletWatch } from '../lib/whale-intel-api';
 import { hlOrderTag } from '../lib/whale-detector';
 import {
   askWhaleAi,
@@ -162,6 +162,7 @@ export default function WhalesPanel(props: { panel: WhalesPanelState }) {
   const [drawerView, setDrawerView] = createSignal<'feed' | 'hl' | 'ctx' | 'ai' | 'sm' | 'bt'>('feed');
   const [btWallets, setBtWallets] = createSignal<Array<{ wallet: string; label?: string }>>([]);
   const [followedWallets, setFollowedWallets] = createSignal<Set<string>>(new Set());
+  const [followBusy, setFollowBusy] = createSignal<Set<string>>(new Set());
   const [barMode, setBarMode] = createSignal<'vol' | 'avg'>('vol');
   const [ctxWin, setCtxWin] = createSignal<15 | 60 | 240>(15);
   const [ctxSnap, setCtxSnap] = createSignal<WhaleBriefSnapshot | null>(null);
@@ -217,6 +218,8 @@ export default function WhalesPanel(props: { panel: WhalesPanelState }) {
   const toggleFollowHlWallet = async (wallet: string, label: string, ev: MouseEvent) => {
     ev.stopPropagation();
     const key = wallet.toLowerCase();
+    if (followBusy().has(key)) return;
+    setFollowBusy((prev) => new Set([...prev, key]));
     try {
       if (followedWallets().has(key)) {
         await deleteWalletWatch(wallet);
@@ -237,6 +240,12 @@ export default function WhalesPanel(props: { panel: WhalesPanelState }) {
       }
     } catch (e) {
       toast({ tone: 'warn', title: 'Watch update failed', body: e instanceof Error ? e.message : String(e) });
+    } finally {
+      setFollowBusy((prev) => {
+        const next = new Set(prev);
+        next.delete(key);
+        return next;
+      });
     }
   };
 
@@ -248,16 +257,16 @@ export default function WhalesPanel(props: { panel: WhalesPanelState }) {
   const jumpToCoin = (targetCoin: string, fromMs?: number, toMs?: number) => {
     const chart = linkedChart();
     if (!chart) return;
-    const hlMkt = `hyperliquid-perp:${targetCoin}USD`;
-    const binMkt = `binance-perp:${targetCoin}USDT`;
-    const nextMkt = isMarket(binMkt) ? binMkt : isMarket(hlMkt) ? hlMkt : null;
-    if (nextMkt && whaleCoinOf(marketOf(chart)) !== targetCoin) {
-      setPanelMarket(chart.id, nextMkt);
-    }
-    if (fromMs !== undefined && toMs !== undefined) {
-      const pad = Math.max((toMs - fromMs) * 0.25, 30 * 60_000);
-      chartControllers.get(chart.id)?.showSpan(fromMs - pad, toMs + pad);
-    }
+    void resolveCoinMarket(targetCoin).then((nextMkt) => {
+      const switched = Boolean(nextMkt && whaleCoinOf(marketOf(chart)) !== targetCoin);
+      if (switched && nextMkt) setPanelMarket(chart.id, nextMkt);
+      if (fromMs !== undefined && toMs !== undefined) {
+        const pad = Math.max((toMs - fromMs) * 0.25, 30 * 60_000);
+        const go = () => chartControllers.get(chart.id)?.showSpan(fromMs - pad, toMs + pad);
+        if (switched) setTimeout(go, 450);
+        else go();
+      }
+    });
   };
   const [tgState, setTgState] = createSignal<{
     configured: boolean;

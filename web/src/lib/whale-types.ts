@@ -571,7 +571,7 @@ export interface HlWhaleSnapshot {
     netUsd: number;
     longCount: number;
     shortCount: number;
-    totalUnrealizedPnl: number;
+    unrealizedPnlUsd: number;
   }>;
   recentChanges?: WhaleEvent[];
 }

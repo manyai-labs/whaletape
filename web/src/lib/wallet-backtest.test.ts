@@ -1,6 +1,6 @@
 /// <reference lib="deno.ns" />
 import { assert, assertEquals } from 'jsr:@std/assert@1';
-import { DEFAULT_WALLET_BT_CONFIG, simulateWalletCopy, tradesToCsv } from './wallet-backtest.ts';
+import { canonicalCoin, DEFAULT_WALLET_BT_CONFIG, simulateWalletCopy, tradesToCsv } from './wallet-backtest.ts';
 import type { CandleTuple, WalletFill, WalletFillSeries } from './whale-intel-types.ts';
 
 function fill(time: number, coin: string, side: 'buy' | 'sell', dir: string, px: number, sz: number, startPosition: number): WalletFill {
@@ -183,4 +183,61 @@ Deno.test('wallet backtest handles multi-wallet consensus, proportional sizing, 
   const csv = tradesToCsv(res.trades);
   assert(csv.startsWith('id,coin,side,entryTime,exitTime,entryPx,exitPx,notionalUsd,grossPnlUsd,feesUsd,slippageUsd,netPnlUsd,returnPct,exitReason,sourceWallet\n'));
   assert(csv.includes('SOL,long,'));
+});
+
+Deno.test('canonicalCoin preserves lowercase coins like kaito/kas while normalizing kPEPE and HIP-3 dex prefixes', () => {
+  assertEquals(canonicalCoin('kPEPE'), '1000PEPE');
+  assertEquals(canonicalCoin('xyz:kBONK'), '1000BONK');
+  assertEquals(canonicalCoin('kaito'), 'KAITO');
+  assertEquals(canonicalCoin('kas'), 'KAS');
+  assertEquals(canonicalCoin('kava'), 'KAVA');
+  assertEquals(canonicalCoin('flx:BTC'), 'BTC');
+});
+
+Deno.test('wallet backtest reserves concurrent margin, handles low equity fixed_usd, and neutralizes CSV formulas', () => {
+  const series: WalletFillSeries[] = [
+    {
+      wallet: '0x1111111111111111111111111111111111111111',
+      accountValue: 100_000,
+      fills: [
+        fill(1_000, 'BTC', 'buy', 'Open Long', 100, 1, 0),
+        fill(1_500, 'ETH', 'buy', 'Open Long', 100, 1, 0),
+        fill(2_000, 'BTC', 'sell', 'Close Long', 110, 1, 1),
+        fill(2_500, 'ETH', 'sell', 'Close Long', 110, 1, 1),
+      ],
+    },
+  ];
+  const conc = simulateWalletCopy(series, {}, {
+    ...DEFAULT_WALLET_BT_CONFIG,
+    initialCapital: 10_000,
+    sizing: 'fixed_pct',
+    sizeValue: 100,
+    leverage: 1,
+    slippageBps: 0,
+    feeBps: 0,
+  });
+  assertEquals(conc.trades.length, 1);
+
+  const csv = tradesToCsv([
+    {
+      id: 1,
+      coin: '=CMD|calc',
+      side: 'long',
+      entryTime: Number.NaN,
+      exitTime: 1_700_000_000_000,
+      entryPx: 100,
+      exitPx: 90,
+      notionalUsd: 1_000,
+      grossPnlUsd: -100,
+      feesUsd: 1,
+      slippageUsd: 1,
+      netPnlUsd: -102,
+      returnPct: -10.2,
+      exitReason: '+signal_close',
+      sourceWallet: '0x1111',
+    },
+  ]);
+  assert(csv.includes("'=CMD|calc"));
+  assert(csv.includes("'+signal_close"));
+  assert(csv.includes(',-102.00,'), 'numeric negatives stay numeric');
 });

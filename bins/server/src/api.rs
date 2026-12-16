@@ -432,10 +432,12 @@ async fn whale_wallet_profile(
     headers: HeaderMap,
     axum::extract::Path(address): axum::extract::Path<String>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    if let Some(ip) = limits::client(&headers) {
-        if !state.limits.take(limits::LONG_SHORT, &ip) {
-            return Err(ApiError(StatusCode::TOO_MANY_REQUESTS, "too many wallet profile lookups; wait a moment".into()));
-        }
+    let client_key = limits::client(&headers).unwrap_or_else(|| "local".to_string());
+    if !state.limits.take(limits::LONG_SHORT, &client_key) {
+        return Err(ApiError(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many wallet profile lookups; wait a moment".into(),
+        ));
     }
     let Some(hl) = state.hl_whales.as_ref() else {
         return Err(ApiError::not_found("hyperliquid whale tracker unavailable"));

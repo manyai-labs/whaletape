@@ -49,7 +49,6 @@ export interface WalletProfilePosition {
   sizeCoins: number;
   notionalUsd: number;
   entryPx: number;
-  markPx: number;
   liquidationPx: number | null;
   leverage: number | null;
   unrealizedPnl: number;
@@ -67,13 +66,10 @@ export interface WalletProfileOrder {
 
 export interface WalletExposurePoint {
   at: number;
-  coin: string;
-  szi: number;
-  notionalUsd: number;
-  entryPx: number;
-  markPx: number;
-  liquidationPx: number | null;
-  leverage: number | null;
+  longUsd: number;
+  shortUsd: number;
+  totalExposureUsd: number;
+  netExposureUsd: number;
   unrealizedPnl: number;
   accountValue: number;
 }
@@ -96,7 +92,7 @@ export interface WalletProfileSnapshot {
   displayName: string | null;
   updatedAt: number;
   accountValue: number;
-  totalNotionalUsd: number;
+  totalNtlPos: number;
   smartScore: number | null;
   consistency: number | null;
   windows: WindowPerformances | null;
@@ -113,7 +109,7 @@ export interface CoinExposureSummary {
   netUsd: number;
   longCount: number;
   shortCount: number;
-  totalUnrealizedPnl: number;
+  unrealizedPnlUsd: number;
 }
 
 export interface WalletWatchItem {

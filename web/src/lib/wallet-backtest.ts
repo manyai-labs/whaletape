@@ -22,7 +22,7 @@ export const DEFAULT_WALLET_BT_CONFIG: WalletBacktestConfig = {
   sizing: 'fixed_pct',
   sizeValue: 20,
   leverage: 2,
-  lagMs: 60_000,
+  lagMs: 0,
   slippageBps: 5,
   feeBps: 4.5,
   stopLossPct: null,
@@ -50,13 +50,30 @@ interface OpenPos {
 const finite = (v: number): number => (Number.isFinite(v) ? v : 0);
 const clamp = (v: number, lo: number, hi: number): number => Math.min(hi, Math.max(lo, v));
 
-function canonicalCoin(raw: string): string {
-  const s = raw.trim();
-  if (!s) return '';
-  if (s.startsWith('k') && s.length > 1 && /^[a-zA-Z]+$/.test(s.slice(1))) {
-    return `1000${s.slice(1).toUpperCase()}`;
+const cmpAscii = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0);
+
+/** Canonicalize Hyperliquid coin ticker matching Rust `canonical_coin`:
+ *  strips HIP-3 `dex:` prefix and expands lowercase `k` prefix ONLY when followed by uppercase letters (e.g. `kPEPE` -> `1000PEPE`, leaving `kaito`/`KAS` intact). */
+export function canonicalCoin(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  const colon = trimmed.indexOf(':');
+  const base = colon >= 0 ? trimmed.slice(colon + 1) : trimmed;
+  if (/^k[A-Z]+$/.test(base)) {
+    return `1000${base.slice(1)}`;
   }
-  return s.toUpperCase();
+  return base.toUpperCase();
+}
+
+function inferBarMs(series: readonly CandleTuple[]): number {
+  if (series.length < 2) return 900_000;
+  let best = Number.POSITIVE_INFINITY;
+  const lim = Math.min(series.length - 1, 16);
+  for (let i = 0; i < lim; i++) {
+    const d = series[i + 1]![0] - series[i]![0];
+    if (d > 0 && d < best) best = d;
+  }
+  return Number.isFinite(best) ? clamp(best, 60_000, 3_600_000) : 900_000;
 }
 
 function lowerBoundTime(series: readonly CandleTuple[], target: number): number {
@@ -93,7 +110,7 @@ function resolvePrice(
   if (!series || series.length === 0) return fallbackPx;
   const idx = lowerBoundTime(series, atMs);
   if (idx < series.length && series[idx]![0] === atMs) return series[idx]![1];
-  if (idx > 0) return series[idx - 1]![4];
+  if (idx > 0) return series[idx - 1]![1];
   return series[0]![1];
 }
 
@@ -136,7 +153,7 @@ export function simulateWalletCopy(
   const feeRate = Number.isFinite(cfg.feeBps) ? clamp(cfg.feeBps, 0, 100) / 10_000 : 0;
   const slPct = cfg.stopLossPct !== null && Number.isFinite(cfg.stopLossPct) && cfg.stopLossPct > 0 && cfg.stopLossPct < 95 ? cfg.stopLossPct : null;
   const tpPct = cfg.takeProfitPct !== null && Number.isFinite(cfg.takeProfitPct) && cfg.takeProfitPct > 0 && cfg.takeProfitPct < 10_000 ? cfg.takeProfitPct : null;
-  const inverse = cfg.mode === 'inverse';
+  const inverse = cfg.mode.toLowerCase() === 'inverse';
   const reqConsensus = clamp(Math.round(cfg.minConsensus || 1), 1, Math.max(1, wallets.length));
   const maxPositions = clamp(Math.round(cfg.maxOpenPositions || 6), 1, 20);
   const coinFilter = new Set(cfg.coins.map(canonicalCoin).filter(Boolean));
@@ -157,12 +174,11 @@ export function simulateWalletCopy(
   if (candles.BTC && candles.BTC.length >= 2) {
     benchmarkCoin = 'BTC';
   } else {
-    for (const [k, s] of Object.entries(candles)) {
-      if (s.length >= 2) {
-        benchmarkCoin = k;
-        break;
-      }
-    }
+    const keys = Object.entries(candles)
+      .filter(([, s]) => s.length >= 2)
+      .map(([k]) => k)
+      .sort(cmpAscii);
+    benchmarkCoin = keys[0] ?? null;
   }
   const benchSeries = benchmarkCoin ? candles[benchmarkCoin] : undefined;
   const startT = events[0]?.time ?? benchSeries?.[0]?.[0] ?? 0;
@@ -194,7 +210,7 @@ export function simulateWalletCopy(
     const totalSlip = pos.entrySlipUsd + exitSlipUsd;
     const eqBefore = equity;
     const rawNet = grossPnl - totalSlip - totalFees;
-    const netPnl = exitReason === 'liquidation' ? Math.max(rawNet, -Math.min(pos.marginUsd, eqBefore)) : Math.max(rawNet, -eqBefore);
+    const netPnl = Math.max(rawNet, -Math.min(pos.marginUsd, eqBefore));
     equity = Math.max(0, equity + netPnl);
     if (equity > peakEquity) peakEquity = equity;
     const ddUsd = Math.max(0, peakEquity - equity);
@@ -229,8 +245,10 @@ export function simulateWalletCopy(
     for (const [coin, pos] of openPositions) {
       const series = candles[coin];
       if (!series || series.length === 0) continue;
+      const barMs = inferBarMs(series);
       const startIdx = upperBoundTime(series, pos.lastCheckedMs);
-      const endIdx = upperBoundTime(series, upToMs);
+      let endIdx = startIdx;
+      while (endIdx < series.length && series[endIdx]![0] + barMs <= upToMs) endIdx++;
       const liqPx = pos.dir > 0 ? pos.execEntryPx * (1 - 0.9 / leverage) : pos.execEntryPx * (1 + 0.9 / leverage);
       const slPx = slPct !== null ? (pos.dir > 0 ? pos.execEntryPx * (1 - slPct / 100) : pos.execEntryPx * (1 + slPct / 100)) : null;
       const tpPx = tpPct !== null ? (pos.dir > 0 ? pos.execEntryPx * (1 + tpPct / 100) : pos.execEntryPx * (1 - tpPct / 100)) : null;
@@ -251,7 +269,7 @@ export function simulateWalletCopy(
         }
       }
     }
-    triggers.sort((a, b) => a.t - b.t || a.coin.localeCompare(b.coin));
+    triggers.sort((a, b) => a.t - b.t || cmpAscii(a.coin, b.coin));
     for (const trig of triggers) {
       const pos = openPositions.get(trig.coin);
       if (!pos) continue;
@@ -287,27 +305,34 @@ export function simulateWalletCopy(
       recordClose(existing, execT, execRawPx, true, targetDir === 0 ? 'signal_close' : 'signal_flip');
     }
 
+    let lockedMargin = 0;
+    for (const p of openPositions.values()) lockedMargin += p.marginUsd;
+    const freeEquity = Math.max(0, equity - lockedMargin);
+
     if (
       targetDir !== 0 &&
       !openPositions.has(fill.coin) &&
       stoppedDir.get(fill.coin) !== targetDir &&
       openPositions.size < maxPositions &&
-      equity > 1
+      freeEquity > 1
     ) {
       const sizeVal = Number.isFinite(cfg.sizeValue) ? cfg.sizeValue : 20;
-      let marginUsd: number;
-      let notionalUsd: number;
+      let marginUsd = 0;
+      let notionalUsd = 0;
       if (cfg.sizing === 'fixed_usd') {
-        notionalUsd = clamp(sizeVal, 10, equity * leverage);
-        marginUsd = notionalUsd / leverage;
+        const maxNtl = freeEquity * leverage;
+        if (maxNtl >= 10) {
+          notionalUsd = clamp(sizeVal, 10, maxNtl);
+          marginUsd = notionalUsd / leverage;
+        }
       } else if (cfg.sizing === 'proportional') {
         const whaleAv = Math.max(wallets[wi]!.accountValue || 0, fill.usd * 2, 10_000);
         const whalePct = clamp(fill.usd / whaleAv, 0.01, 1);
         const mult = clamp(sizeVal, 0.05, 10);
-        marginUsd = clamp(equity * whalePct * mult, 1, equity);
+        marginUsd = clamp(freeEquity * whalePct * mult, 1, freeEquity);
         notionalUsd = marginUsd * leverage;
       } else {
-        marginUsd = equity * (clamp(sizeVal, 1, 100) / 100);
+        marginUsd = freeEquity * (clamp(sizeVal, 1, 100) / 100);
         notionalUsd = marginUsd * leverage;
       }
       if (notionalUsd > 0 && execRawPx > 0) {
@@ -338,7 +363,7 @@ export function simulateWalletCopy(
   }
   advancePositions(endT);
 
-  const remaining = [...openPositions.values()].sort((a, b) => a.entryTime - b.entryTime || a.coin.localeCompare(b.coin));
+  const remaining = [...openPositions.values()].sort((a, b) => a.entryTime - b.entryTime || cmpAscii(a.coin, b.coin));
   for (const pos of remaining) {
     const cSeries = candles[pos.coin];
     const markPx = cSeries?.[cSeries.length - 1]?.[4] ?? lastKnownPx.get(pos.coin) ?? pos.rawEntryPx;
@@ -415,7 +440,7 @@ export function simulateWalletCopy(
       netPnlUsd: finite(s.pnl),
       grossVolumeUsd: finite(s.vol),
     }))
-    .sort((a, b) => Math.abs(b.netPnlUsd) - Math.abs(a.netPnlUsd) || a.coin.localeCompare(b.coin));
+    .sort((a, b) => Math.abs(b.netPnlUsd) - Math.abs(a.netPnlUsd) || cmpAscii(a.coin, b.coin));
 
   return {
     summary: {
@@ -449,33 +474,41 @@ export function simulateWalletCopy(
   };
 }
 
-function csvCell(v: string | number): string {
-  const s = String(v);
-  return /[",\n]/.test(s) ? `"${s.replaceAll('"', '""')}"` : s;
+function csvCell(v: string | number, isStringCol = false): string {
+  let s = String(v);
+  // Neutralize spreadsheet formula injection (CWE-1236) on text columns.
+  if (isStringCol && /^[=+\-@\t\r]/.test(s)) {
+    s = `'${s}`;
+  }
+  return /[",\r\n]/.test(s) ? `"${s.replaceAll('"', '""')}"` : s;
+}
+
+function safeIso(ms: number): string {
+  if (!Number.isFinite(ms)) return '';
+  const d = new Date(ms);
+  return Number.isNaN(d.getTime()) ? '' : d.toISOString();
 }
 
 export function tradesToCsv(trades: readonly WalletCopyTrade[]): string {
   const header = 'id,coin,side,entryTime,exitTime,entryPx,exitPx,notionalUsd,grossPnlUsd,feesUsd,slippageUsd,netPnlUsd,returnPct,exitReason,sourceWallet';
   const rows = trades.map((t) =>
     [
-      t.id,
-      t.coin,
-      t.side,
-      new Date(t.entryTime).toISOString(),
-      new Date(t.exitTime).toISOString(),
-      t.entryPx.toFixed(6),
-      t.exitPx.toFixed(6),
-      t.notionalUsd.toFixed(2),
-      t.grossPnlUsd.toFixed(2),
-      t.feesUsd.toFixed(2),
-      t.slippageUsd.toFixed(2),
-      t.netPnlUsd.toFixed(2),
-      t.returnPct.toFixed(2),
-      t.exitReason,
-      t.sourceWallet,
-    ]
-      .map(csvCell)
-      .join(','),
+      csvCell(t.id),
+      csvCell(t.coin, true),
+      csvCell(t.side, true),
+      csvCell(safeIso(t.entryTime), true),
+      csvCell(safeIso(t.exitTime), true),
+      csvCell(finite(t.entryPx).toFixed(6)),
+      csvCell(finite(t.exitPx).toFixed(6)),
+      csvCell(finite(t.notionalUsd).toFixed(2)),
+      csvCell(finite(t.grossPnlUsd).toFixed(2)),
+      csvCell(finite(t.feesUsd).toFixed(2)),
+      csvCell(finite(t.slippageUsd).toFixed(2)),
+      csvCell(finite(t.netPnlUsd).toFixed(2)),
+      csvCell(finite(t.returnPct).toFixed(2)),
+      csvCell(t.exitReason, true),
+      csvCell(t.sourceWallet, true),
+    ].join(','),
   );
   return `${header}\n${rows.join('\n')}${rows.length ? '\n' : ''}`;
 }

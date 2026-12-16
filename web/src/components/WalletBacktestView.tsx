@@ -3,7 +3,7 @@
  *  `simulateWalletCopy` locally in <2ms on any parameter tweak (lag, SL/TP, leverage, sizing,
  *  mirror/inverse, coin filter, multi-wallet consensus). */
 
-import { createEffect, createMemo, createSignal, For, onMount, Show } from 'solid-js';
+import { createEffect, createMemo, createSignal, For, onCleanup, onMount, Show, untrack } from 'solid-js';
 import { formatPrice, formatTurnover, priceDecimals } from '../lib/format';
 import { Icon } from '../lib/icons';
 import { toast } from '../lib/toasts';
@@ -41,6 +41,7 @@ const EVM_RE = /^0x[a-fA-F0-9]{40}$/;
 
 const fmtMoney = (v: number): string => `${v >= 0 ? '+' : '-'}$${formatTurnover(Math.abs(v))}`;
 const fmtPct = (v: number): string => `${v >= 0 ? '+' : ''}${v.toFixed(2)}%`;
+const fmtWhen = (ms: number): string => (Number.isFinite(ms) ? formatAlertTime(ms) : '—');
 
 function fmtHold(ms: number): string {
   if (!Number.isFinite(ms) || ms <= 0) return '—';
@@ -71,9 +72,9 @@ function EquityCurveSvg(props: { curve: readonly EquityPoint[]; initialCapital: 
     }
     const spanY = Math.max(1, maxY - minY);
     const t0 = pts[0]!.t;
-    const t1 = Math.max(t0 + 1, pts[pts.length - 1]!.t);
+    const rawT1 = pts[pts.length - 1]!.t;
     const xOf = (t: number, idx: number) =>
-      t1 > t0 ? padX + ((t - t0) / (t1 - t0)) * (W - padX * 2) : padX + (idx / (pts.length - 1)) * (W - padX * 2);
+      rawT1 > t0 ? padX + ((t - t0) / (rawT1 - t0)) * (W - padX * 2) : padX + (idx / (pts.length - 1)) * (W - padX * 2);
     const yOf = (v: number) => H - padY - ((v - minY) / spanY) * (H - padY * 2);
 
     const eqLine = pts.map((p, i) => `${i === 0 ? 'M' : 'L'}${xOf(p.t, i).toFixed(1)},${yOf(p.equity).toFixed(1)}`).join(' ');
@@ -144,6 +145,17 @@ export default function WalletBacktestView(props: WalletBacktestViewProps) {
   const [rawCandles, setRawCandles] = createSignal<Record<string, CandleTuple[]>>({});
   const [serverReport, setServerReport] = createSignal<WalletBacktestReport | null>(null);
   const [totalFills, setTotalFills] = createSignal(0);
+  const [fetchedSig, setFetchedSig] = createSignal('');
+  const [fetchedDays, setFetchedDays] = createSignal(30);
+
+  let disposed = false;
+  let fetchSeq = 0;
+  onCleanup(() => {
+    disposed = true;
+  });
+
+  const currentSig = createMemo(() => `${days()}|${basket().map((w) => w.wallet).join(',')}`);
+  const isStale = createMemo(() => Boolean(fetchedSig()) && fetchedSig() !== currentSig());
 
   const patchCfg = (patch: Partial<WalletBacktestConfig>) => setCfg((prev) => ({ ...prev, ...patch }));
 
@@ -164,42 +176,54 @@ export default function WalletBacktestView(props: WalletBacktestViewProps) {
   };
 
   const removeWallet = (wallet: string) => {
-    setBasket((prev) => prev.filter((w) => w.wallet !== wallet));
+    setBasket((prev) => {
+      const next = prev.filter((w) => w.wallet !== wallet);
+      const maxC = Math.max(1, next.length);
+      if (cfg().minConsensus > maxC) patchCfg({ minConsensus: maxC });
+      return next;
+    });
   };
 
-  const runFetch = async (walletsOverride?: string[]) => {
+  const runFetch = async (walletsOverride?: string[], daysOverride?: number) => {
     const targets = walletsOverride ?? basket().map((w) => w.wallet);
+    const useDays = daysOverride ?? days();
     if (targets.length === 0) {
       setError('Add at least one Hyperliquid 0x wallet from Smart Money or paste an address above.');
       return;
     }
+    const seq = ++fetchSeq;
     setLoading(true);
     setError(null);
     try {
       const resp = await runWalletBacktest({
         wallets: targets,
-        days: days(),
-        config: cfg(),
+        days: useDays,
+        config: untrack(cfg),
         includeRaw: true,
       });
+      if (disposed || seq !== fetchSeq) return;
       setTotalFills(resp.totalFills);
       setRawSeries(resp.series ?? null);
       setRawCandles(resp.candles ?? {});
       setServerReport(resp.result);
+      setFetchedDays(resp.days);
+      setFetchedSig(`${useDays}|${targets.join(',')}`);
     } catch (e) {
+      if (disposed || seq !== fetchSeq) return;
       setError(e instanceof Error ? e.message : 'Backtest request failed');
     } finally {
-      setLoading(false);
+      if (!disposed && seq === fetchSeq) setLoading(false);
     }
   };
 
   onMount(async () => {
     try {
       const lb = await fetchSmartLeaderboard({ window: 'month', sort: 'score', limit: 15 });
+      if (disposed) return;
       setSuggestions(lb.rows);
       if (basket().length === 0 && (!props.initialWallets || props.initialWallets.length === 0) && lb.rows[0]) {
         const top = lb.rows[0];
-        setBasket([{ wallet: top.wallet, label: top.displayName ?? undefined }]);
+        setBasket([{ wallet: top.wallet.toLowerCase(), label: top.displayName ?? undefined }]);
       }
     } catch {
       // Offline or warming up
@@ -220,7 +244,7 @@ export default function WalletBacktestView(props: WalletBacktestViewProps) {
       .slice(0, 5);
     if (normalized.length > 0) {
       setBasket(normalized);
-      void runFetch(normalized.map((w) => w.wallet));
+      void untrack(() => runFetch(normalized.map((w) => w.wallet), days()));
     }
   });
 
@@ -240,9 +264,9 @@ export default function WalletBacktestView(props: WalletBacktestViewProps) {
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `whaletape-wallet-backtest-${days()}d.csv`;
+    a.download = `whaletape-wallet-backtest-${fetchedDays()}d.csv`;
     a.click();
-    URL.revokeObjectURL(url);
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
 
   return (
@@ -345,12 +369,23 @@ export default function WalletBacktestView(props: WalletBacktestViewProps) {
               min="100"
               step="1000"
               value={cfg().initialCapital}
-              onInput={(e) => patchCfg({ initialCapital: Number(e.currentTarget.value) || 10_000 })}
+              onInput={(e) => {
+                const v = e.currentTarget.valueAsNumber;
+                if (Number.isFinite(v) && v >= 100) patchCfg({ initialCapital: v });
+              }}
             />
           </div>
           <div class="wbt-field">
             <label>Position Sizing</label>
-            <select class="wi-select" value={cfg().sizing} onChange={(e) => patchCfg({ sizing: e.currentTarget.value as CopySizing })}>
+            <select
+              class="wi-select"
+              value={cfg().sizing}
+              onChange={(e) => {
+                const sizing = e.currentTarget.value as CopySizing;
+                const defVal = sizing === 'fixed_usd' ? 2_500 : sizing === 'proportional' ? 1 : 20;
+                patchCfg({ sizing, sizeValue: defVal });
+              }}
+            >
               <option value="fixed_pct">Fixed % Equity</option>
               <option value="fixed_usd">Fixed $ Notional</option>
               <option value="proportional">Proportional</option>
@@ -361,10 +396,13 @@ export default function WalletBacktestView(props: WalletBacktestViewProps) {
             <input
               class="wi-input num"
               type="number"
-              min="0.1"
+              min="0.05"
               step={cfg().sizing === 'fixed_usd' ? '500' : cfg().sizing === 'proportional' ? '0.25' : '5'}
               value={cfg().sizeValue}
-              onInput={(e) => patchCfg({ sizeValue: Number(e.currentTarget.value) || 20 })}
+              onInput={(e) => {
+                const v = e.currentTarget.valueAsNumber;
+                if (Number.isFinite(v) && v > 0) patchCfg({ sizeValue: v });
+              }}
             />
           </div>
           <div class="wbt-field">
@@ -376,7 +414,10 @@ export default function WalletBacktestView(props: WalletBacktestViewProps) {
               max="20"
               step="1"
               value={cfg().leverage}
-              onInput={(e) => patchCfg({ leverage: Number(e.currentTarget.value) || 1 })}
+              onInput={(e) => {
+                const v = e.currentTarget.valueAsNumber;
+                if (Number.isFinite(v) && v >= 1) patchCfg({ leverage: v });
+              }}
             />
           </div>
           <div class="wbt-field">
@@ -397,7 +438,10 @@ export default function WalletBacktestView(props: WalletBacktestViewProps) {
                 step="1"
                 title="Slippage (bps)"
                 value={cfg().slippageBps}
-                onInput={(e) => patchCfg({ slippageBps: Number(e.currentTarget.value) || 0 })}
+                onInput={(e) => {
+                  const v = e.currentTarget.valueAsNumber;
+                  if (Number.isFinite(v) && v >= 0) patchCfg({ slippageBps: v });
+                }}
               />
               <input
                 class="wi-input num"
@@ -408,7 +452,10 @@ export default function WalletBacktestView(props: WalletBacktestViewProps) {
                 step="0.5"
                 title="Taker fee (bps)"
                 value={cfg().feeBps}
-                onInput={(e) => patchCfg({ feeBps: Number(e.currentTarget.value) || 0 })}
+                onInput={(e) => {
+                  const v = e.currentTarget.valueAsNumber;
+                  if (Number.isFinite(v) && v >= 0) patchCfg({ feeBps: v });
+                }}
               />
             </div>
           </div>
@@ -425,8 +472,9 @@ export default function WalletBacktestView(props: WalletBacktestViewProps) {
                 placeholder="SL%"
                 value={cfg().stopLossPct ?? ''}
                 onInput={(e) => {
-                  const v = e.currentTarget.value.trim();
-                  patchCfg({ stopLossPct: v ? Number(v) : null });
+                  const raw = e.currentTarget.value.trim();
+                  if (!raw) patchCfg({ stopLossPct: null });
+                  else if (Number.isFinite(e.currentTarget.valueAsNumber)) patchCfg({ stopLossPct: e.currentTarget.valueAsNumber });
                 }}
               />
               <input
@@ -439,8 +487,9 @@ export default function WalletBacktestView(props: WalletBacktestViewProps) {
                 placeholder="TP%"
                 value={cfg().takeProfitPct ?? ''}
                 onInput={(e) => {
-                  const v = e.currentTarget.value.trim();
-                  patchCfg({ takeProfitPct: v ? Number(v) : null });
+                  const raw = e.currentTarget.value.trim();
+                  if (!raw) patchCfg({ takeProfitPct: null });
+                  else if (Number.isFinite(e.currentTarget.valueAsNumber)) patchCfg({ takeProfitPct: e.currentTarget.valueAsNumber });
                 }}
               />
             </div>
@@ -449,7 +498,7 @@ export default function WalletBacktestView(props: WalletBacktestViewProps) {
             <label>Coins (optional)</label>
             <input
               class="wi-input"
-              placeholder="BTC, ETH, SOL"
+              placeholder="BTC, ETH, kPEPE"
               value={coinText()}
               onInput={(e) => {
                 const raw = e.currentTarget.value;
@@ -457,7 +506,7 @@ export default function WalletBacktestView(props: WalletBacktestViewProps) {
                 patchCfg({
                   coins: raw
                     .split(/[,\s]+/)
-                    .map((s) => s.trim().toUpperCase())
+                    .map((s) => s.trim())
                     .filter(Boolean),
                 });
               }}
@@ -468,13 +517,26 @@ export default function WalletBacktestView(props: WalletBacktestViewProps) {
               <label>Min Consensus</label>
               <select class="wi-select" value={cfg().minConsensus} onChange={(e) => patchCfg({ minConsensus: Number(e.currentTarget.value) })}>
                 <For each={Array.from({ length: basket().length }, (_, i) => i + 1)}>
-                  {(n) => <option value={n}>{n} of {basket().length} wallets</option>}
+                  {(n) => (
+                    <option value={n} selected={n === cfg().minConsensus}>
+                      {n} of {basket().length} wallets
+                    </option>
+                  )}
                 </For>
               </select>
             </div>
           </Show>
         </div>
       </div>
+
+      <Show when={isStale()}>
+        <div class="wi-bar dim" style={{ 'font-size': '.65rem' }}>
+          <span>Wallet basket or lookback changed since the last fetch.</span>
+          <button class="wi-btn xs primary" onClick={() => void runFetch()} disabled={loading()}>
+            Refresh Backtest
+          </button>
+        </div>
+      </Show>
 
       <Show when={error()}>{(err) => <div class="wi-err">{err()}</div>}</Show>
 
@@ -616,7 +678,7 @@ export default function WalletBacktestView(props: WalletBacktestViewProps) {
                                 <td style={{ 'font-weight': '600' }}>{t.coin}</td>
                                 <td classList={{ bull: t.side === 'long', bear: t.side === 'short' }}>{t.side.toUpperCase()}</td>
                                 <td class="dim">
-                                  {formatAlertTime(t.entryTime)} → {formatAlertTime(t.exitTime)}
+                                  {fmtWhen(t.entryTime)} → {fmtWhen(t.exitTime)}
                                 </td>
                                 <td class="r">{formatPrice(t.entryPx, dec)}</td>
                                 <td class="r">{formatPrice(t.exitPx, dec)}</td>

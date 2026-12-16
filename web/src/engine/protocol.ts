@@ -242,6 +242,8 @@ export interface ChartBars {
   volume: Float64Array;
   /** What market buyers took; -1 where the exchange does not say, and none at all for a market that never does. */
   buy?: Float64Array;
+  /** Executed whale USD triples `[barOrMinTime, buyUsd, sellUsd, ...]` sorted ascending by time. */
+  whaleFlow?: Float64Array;
 }
 
 /** Numbers a trade is written as in `BacktestResult.trades`: see TRADE_FIELDS in lib/backtest. */

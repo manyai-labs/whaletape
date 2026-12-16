@@ -1309,6 +1309,7 @@ fn telegram_help_text(state: &AppState, chat_provider: Option<LlmProvider>) -> S
          /levels [COIN] — Whale VWAPs, walls, OI buildup & standing liq magnets\n\
          /watch [COIN] [250k|500k|1m|off] — View or edit alert coins\n\
          /follow [WALLET] [label] [50k|off] — Follow a whale wallet for instant alerts\n\
+         /unfollow <WALLET> — Stop following a whale wallet\n\
          /smart [24h|7d|30d|all] — Top Smart Money wallets on Hyperliquid\n\
          /eval [24h|72h|test COIN|mode shadow|gate] — System-1 scorecard & bake-off (alias: /stats)\n\
          /paper [7d|30d|COIN] — Shadow paper-trade R-multiple scorecard & open positions\n\

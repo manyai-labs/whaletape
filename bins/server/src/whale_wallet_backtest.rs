@@ -46,6 +46,8 @@ pub struct WalletFill {
     pub end_position: f64,
     pub closed_pnl: f64,
     pub fee: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tid: Option<u64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -271,6 +273,11 @@ pub fn parse_hl_user_fills(v: &Value, from_ms: i64, to_ms: i64) -> Vec<WalletFil
             .to_string();
         let closed_pnl = item.get("closedPnl").and_then(val_f64).unwrap_or(0.0);
         let fee = item.get("fee").and_then(val_f64).unwrap_or(0.0);
+        let tid = item.get("tid").and_then(|v| match v {
+            Value::Number(n) => n.as_u64(),
+            Value::String(s) => s.trim().parse::<u64>().ok(),
+            _ => None,
+        });
         out.push(WalletFill {
             time,
             coin: canonical_coin(raw_coin),
@@ -283,23 +290,44 @@ pub fn parse_hl_user_fills(v: &Value, from_ms: i64, to_ms: i64) -> Vec<WalletFil
             end_position,
             closed_pnl,
             fee,
+            tid,
         });
     }
+    sort_and_dedup_fills(&mut out);
+    out
+}
+
+/// Sort fills chronologically while preserving true multi-fill sweep order within the same ms:
+/// uses Hyperliquid's monotonic `tid` when present, otherwise walks bids descending for sells
+/// and asks ascending for buys (matching actual orderbook sweep execution), and deduplicates
+/// including `tid` & `start_position` so distinct same-ms fills are never dropped.
+fn sort_and_dedup_fills(out: &mut Vec<WalletFill>) {
     out.sort_by(|a, b| {
         a.time
             .cmp(&b.time)
+            .then_with(|| a.tid.unwrap_or(u64::MAX).cmp(&b.tid.unwrap_or(u64::MAX)))
             .then_with(|| a.coin.cmp(&b.coin))
             .then_with(|| a.side.cmp(&b.side))
-            .then_with(|| a.px.total_cmp(&b.px))
+            .then_with(|| {
+                if a.side == "sell" {
+                    b.px.total_cmp(&a.px)
+                } else {
+                    a.px.total_cmp(&b.px)
+                }
+            })
+            .then_with(|| a.start_position.abs().total_cmp(&b.start_position.abs()).reverse())
     });
     out.dedup_by(|a, b| {
+        if let (Some(ta), Some(tb)) = (a.tid, b.tid) {
+            return ta == tb && a.coin == b.coin;
+        }
         a.time == b.time
             && a.coin == b.coin
             && a.side == b.side
             && (a.px - b.px).abs() < 1e-12
             && (a.sz - b.sz).abs() < 1e-12
+            && (a.start_position - b.start_position).abs() < 1e-10
     });
-    out
 }
 
 pub fn parse_hl_candles(v: &Value) -> Vec<CandlePoint> {
@@ -338,6 +366,24 @@ struct OpenPos {
     source_wallet: String,
 }
 
+fn infer_bar_ms(series: &[CandlePoint]) -> i64 {
+    if series.len() < 2 {
+        return 900_000;
+    }
+    let mut best = i64::MAX;
+    for w in series.windows(2).take(16) {
+        let d = w[1].t.saturating_sub(w[0].t);
+        if d > 0 && d < best {
+            best = d;
+        }
+    }
+    if best == i64::MAX {
+        900_000
+    } else {
+        best.clamp(60_000, 3_600_000)
+    }
+}
+
 fn resolve_price(
     candles: &HashMap<String, Vec<CandlePoint>>,
     coin: &str,
@@ -356,9 +402,8 @@ fn resolve_price(
         return series[idx].o;
     }
     if idx > 0 {
-        // Inside candle [idx - 1]: if we are strictly past open, use close as conservative lag proxy,
-        // unless next candle starts at at_ms (handled above).
-        return series[idx - 1].c;
+        // Use the open price of the enclosing candle so we never leak future close prices.
+        return series[idx - 1].o;
     }
     series[0].o
 }
@@ -463,14 +508,17 @@ pub fn simulate_wallet_copy(
     }
     events.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
 
-    // Benchmark series: prefer BTC, else first coin with candles.
+    // Benchmark series: prefer BTC, else lexicographically first coin with >= 2 candles.
     let benchmark_coin: Option<String> = if candles.get("BTC").is_some_and(|v| v.len() >= 2) {
         Some("BTC".to_string())
     } else {
-        candles
+        let mut keys: Vec<&String> = candles
             .iter()
-            .find(|(_, v)| v.len() >= 2)
-            .map(|(k, _)| k.clone())
+            .filter(|(_, v)| v.len() >= 2)
+            .map(|(k, _)| k)
+            .collect();
+        keys.sort();
+        keys.first().map(|k| (*k).clone())
     };
     let bench_series: Option<&[CandlePoint]> = benchmark_coin
         .as_deref()
@@ -539,11 +587,7 @@ pub fn simulate_wallet_copy(
         let total_slip = pos.entry_slip_usd + exit_slip_usd;
         let eq_before = *equity;
         let raw_net = gross_pnl - total_slip - total_fees;
-        let net_pnl = if exit_reason == "liquidation" {
-            raw_net.max(-pos.margin_usd.min(eq_before))
-        } else {
-            raw_net.max(-eq_before)
-        };
+        let net_pnl = raw_net.max(-pos.margin_usd.min(eq_before));
         *equity = (*equity + net_pnl).max(0.0);
         if *equity > *peak_equity {
             *peak_equity = *equity;
@@ -610,8 +654,11 @@ pub fn simulate_wallet_copy(
             let Some(series) = candles.get(coin) else {
                 continue;
             };
+            let bar_ms = infer_bar_ms(series);
             let start_idx = series.partition_point(|c| c.t <= pos.last_checked_ms);
-            let end_idx = series.partition_point(|c| c.t <= up_to_ms);
+            // Only scan completed candles whose close time `c.t + bar_ms <= up_to_ms` so a
+            // mid-candle signal exit never looks ahead into future post-exit high/low wicks.
+            let end_idx = series.partition_point(|c| c.t.saturating_add(bar_ms) <= up_to_ms);
             let liq_px = if pos.dir > 0 {
                 pos.exec_entry_px * (1.0 - 0.9 / leverage)
             } else {
@@ -745,19 +792,25 @@ pub fn simulate_wallet_copy(
             }
         }
 
-        // Open new position if target_dir != 0, not already open, not stop-locked, and capital remains.
+        // Open new position if target_dir != 0, not already open, not stop-locked, and free margin remains.
+        let locked_margin: f64 = open_positions.values().map(|p| p.margin_usd).sum();
+        let free_equity = (equity - locked_margin).max(0.0);
         if target_dir != 0
             && !open_positions.contains_key(&fill.coin)
             && stopped_dir.get(&fill.coin).copied() != Some(target_dir)
             && open_positions.len() < max_positions
-            && equity > 1.0
+            && free_equity > 1.0
         {
             let size_val = if cfg.size_value.is_finite() { cfg.size_value } else { 20.0 };
             let (margin_usd, notional_usd) = match cfg.sizing.as_str() {
                 "fixed_usd" => {
-                    let max_ntl = equity * leverage;
-                    let ntl = size_val.clamp(10.0, max_ntl);
-                    (ntl / leverage, ntl)
+                    let max_ntl = free_equity * leverage;
+                    if max_ntl < 10.0 {
+                        (0.0, 0.0)
+                    } else {
+                        let ntl = size_val.clamp(10.0, max_ntl);
+                        (ntl / leverage, ntl)
+                    }
                 }
                 "proportional" => {
                     let whale_av = wallets[*wi]
@@ -766,13 +819,13 @@ pub fn simulate_wallet_copy(
                         .max(10_000.0);
                     let whale_pct = (fill.usd / whale_av).clamp(0.01, 1.0);
                     let mult = size_val.clamp(0.05, 10.0);
-                    let margin = (equity * whale_pct * mult).clamp(1.0, equity);
+                    let margin = (free_equity * whale_pct * mult).clamp(1.0, free_equity);
                     (margin, margin * leverage)
                 }
                 _ => {
                     // fixed_pct (default)
                     let pct = size_val.clamp(1.0, 100.0) / 100.0;
-                    let margin = equity * pct;
+                    let margin = free_equity * pct;
                     (margin, margin * leverage)
                 }
             };
@@ -880,7 +933,7 @@ pub fn simulate_wallet_copy(
         }
         total_fees += t.fees_usd;
         total_slip += t.slippage_usd;
-        total_hold_ms += i128::from((t.exit_time - t.entry_time).max(0));
+        total_hold_ms += i128::from(t.exit_time.saturating_sub(t.entry_time).max(0));
         let entry = coin_map.entry(t.coin.clone()).or_insert((0, 0, 0.0, 0.0));
         entry.0 += 1;
         if t.net_pnl_usd > 0.0 {
@@ -945,7 +998,7 @@ pub fn simulate_wallet_copy(
             .sum::<f64>()
             / n;
         let down_std = down_var.sqrt();
-        let span_days = (((end_t - start_t).max(DAY_MS)) as f64) / (DAY_MS as f64);
+        let span_days = (end_t.saturating_sub(start_t).max(DAY_MS) as f64) / (DAY_MS as f64);
         let ann = (n * (365.0 / span_days)).sqrt();
         let sh = if std > 1e-12 {
             ((mean / std) * ann).clamp(-20.0, 20.0)
@@ -1025,10 +1078,15 @@ pub fn simulate_wallet_copy(
 
 // ---------------------------------------------------------------- Cached Fetcher Service
 
+type TimedCache<T> = Mutex<HashMap<(String, u32), (Instant, Vec<T>)>>;
+type InflightMap = Mutex<HashMap<(String, u32), Arc<tokio::sync::Mutex<()>>>>;
+
 pub struct WalletBacktestService {
     http: reqwest::Client,
-    fills_cache: Mutex<HashMap<(String, u32), (Instant, Vec<WalletFill>)>>,
-    candles_cache: Mutex<HashMap<(String, u32), (Instant, Vec<CandlePoint>)>>,
+    fills_cache: TimedCache<WalletFill>,
+    candles_cache: TimedCache<CandlePoint>,
+    fills_inflight: InflightMap,
+    candles_inflight: InflightMap,
 }
 
 impl WalletBacktestService {
@@ -1043,7 +1101,22 @@ impl WalletBacktestService {
             http,
             fills_cache: Mutex::new(HashMap::new()),
             candles_cache: Mutex::new(HashMap::new()),
+            fills_inflight: Mutex::new(HashMap::new()),
+            candles_inflight: Mutex::new(HashMap::new()),
         })
+    }
+
+    fn inflight_lock(map: &InflightMap, key: &(String, u32)) -> Arc<tokio::sync::Mutex<()>> {
+        let Ok(mut guard) = map.lock() else {
+            return Arc::new(tokio::sync::Mutex::new(()));
+        };
+        if guard.len() > MAX_CACHE_ENTRIES * 2 {
+            guard.retain(|_, v| Arc::strong_count(v) > 1);
+        }
+        guard
+            .entry(key.clone())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
     }
 
     pub async fn fetch_wallet_fills(&self, raw_addr: &str, days: u32) -> anyhow::Result<Vec<WalletFill>> {
@@ -1051,12 +1124,19 @@ impl WalletBacktestService {
             .ok_or_else(|| anyhow::anyhow!("invalid Hyperliquid 0x wallet address"))?;
         let days = days.clamp(1, 90);
         let key = (addr.clone(), days);
-        if let Ok(cache) = self.fills_cache.lock() {
-            if let Some((at, rows)) = cache.get(&key) {
-                if at.elapsed() < CACHE_TTL {
-                    return Ok(rows.clone());
-                }
-            }
+        if let Ok(cache) = self.fills_cache.lock()
+            && let Some((at, rows)) = cache.get(&key)
+            && at.elapsed() < CACHE_TTL
+        {
+            return Ok(rows.clone());
+        }
+        let gate = Self::inflight_lock(&self.fills_inflight, &key);
+        let _singleflight = gate.lock().await;
+        if let Ok(cache) = self.fills_cache.lock()
+            && let Some((at, rows)) = cache.get(&key)
+            && at.elapsed() < CACHE_TTL
+        {
+            return Ok(rows.clone());
         }
 
         let to_ms = now_ms();
@@ -1101,20 +1181,7 @@ impl WalletBacktestService {
             }
         }
 
-        collected.sort_by(|a, b| {
-            a.time
-                .cmp(&b.time)
-                .then_with(|| a.coin.cmp(&b.coin))
-                .then_with(|| a.side.cmp(&b.side))
-                .then_with(|| a.px.total_cmp(&b.px))
-        });
-        collected.dedup_by(|a, b| {
-            a.time == b.time
-                && a.coin == b.coin
-                && a.side == b.side
-                && (a.px - b.px).abs() < 1e-12
-                && (a.sz - b.sz).abs() < 1e-12
-        });
+        sort_and_dedup_fills(&mut collected);
         if collected.len() > MAX_FILLS_PER_WALLET {
             let drop_n = collected.len() - MAX_FILLS_PER_WALLET;
             collected.drain(0..drop_n);
@@ -1123,10 +1190,10 @@ impl WalletBacktestService {
         if let Ok(mut cache) = self.fills_cache.lock() {
             if cache.len() >= MAX_CACHE_ENTRIES {
                 cache.retain(|_, (at, _)| at.elapsed() < CACHE_TTL);
-                if cache.len() >= MAX_CACHE_ENTRIES {
-                    if let Some(oldest) = cache.iter().min_by_key(|(_, (at, _))| *at).map(|(k, _)| k.clone()) {
-                        cache.remove(&oldest);
-                    }
+                if cache.len() >= MAX_CACHE_ENTRIES
+                    && let Some(oldest) = cache.iter().min_by_key(|(_, (at, _))| *at).map(|(k, _)| k.clone())
+                {
+                    cache.remove(&oldest);
                 }
             }
             cache.insert(key, (Instant::now(), collected.clone()));
@@ -1138,12 +1205,19 @@ impl WalletBacktestService {
         let canon = canonical_coin(coin);
         let days = days.clamp(1, 90);
         let key = (canon.clone(), days);
-        if let Ok(cache) = self.candles_cache.lock() {
-            if let Some((at, rows)) = cache.get(&key) {
-                if at.elapsed() < CACHE_TTL {
-                    return Ok(rows.clone());
-                }
-            }
+        if let Ok(cache) = self.candles_cache.lock()
+            && let Some((at, rows)) = cache.get(&key)
+            && at.elapsed() < CACHE_TTL
+        {
+            return Ok(rows.clone());
+        }
+        let gate = Self::inflight_lock(&self.candles_inflight, &key);
+        let _singleflight = gate.lock().await;
+        if let Ok(cache) = self.candles_cache.lock()
+            && let Some((at, rows)) = cache.get(&key)
+            && at.elapsed() < CACHE_TTL
+        {
+            return Ok(rows.clone());
         }
 
         let to_ms = now_ms();
@@ -1204,7 +1278,9 @@ pub async fn get_wallet_fills(
     Query(q): Query<WalletFillsQuery>,
 ) -> ApiResult<Json<Value>> {
     let client_key = limits::client(&headers).unwrap_or_else(|| "local".to_string());
-    if !state.limits.take(limits::WALLET_BACKTEST, &client_key) {
+    if !state.limits.take(limits::WALLET_BACKTEST, &client_key)
+        || !state.limits.take(limits::WALLET_BACKTEST_GLOBAL, "global")
+    {
         return Err(ApiError(
             StatusCode::TOO_MANY_REQUESTS,
             "too many wallet fill requests; wait a moment".into(),
@@ -1253,7 +1329,9 @@ pub async fn post_wallet_backtest(
     Json(req): Json<BacktestRequest>,
 ) -> ApiResult<Json<Value>> {
     let client_key = limits::client(&headers).unwrap_or_else(|| "local".to_string());
-    if !state.limits.take(limits::WALLET_BACKTEST, &client_key) {
+    if !state.limits.take(limits::WALLET_BACKTEST, &client_key)
+        || !state.limits.take(limits::WALLET_BACKTEST_GLOBAL, "global")
+    {
         return Err(ApiError(
             StatusCode::TOO_MANY_REQUESTS,
             "too many backtest requests; wait a moment".into(),
@@ -1385,6 +1463,7 @@ mod tests {
             end_position,
             closed_pnl: 0.0,
             fee: 0.0,
+            tid: None,
         }
     }
 
@@ -1577,5 +1656,110 @@ mod tests {
         assert!((res.trades[0].entry_px - 105.0).abs() < 1e-6);
         assert!((res.trades[0].exit_px - 120.0).abs() < 1e-6);
         assert!(res.summary.net_profit_usd > 700.0);
+    }
+
+    #[test]
+    fn same_ms_sell_sweep_preserves_order_and_closes_flat() {
+        let raw = json!([
+            {
+                "coin": "BTC",
+                "px": "100000",
+                "sz": "10",
+                "side": "B",
+                "time": 1_000,
+                "startPosition": "0",
+                "dir": "Open Long",
+                "closedPnl": "0",
+                "fee": "0"
+            },
+            {
+                "coin": "BTC",
+                "px": "99950",
+                "sz": "4",
+                "side": "A",
+                "time": 2_000,
+                "startPosition": "4",
+                "dir": "Close Long",
+                "closedPnl": "0",
+                "fee": "0"
+            },
+            {
+                "coin": "BTC",
+                "px": "100000",
+                "sz": "6",
+                "side": "A",
+                "time": 2_000,
+                "startPosition": "10",
+                "dir": "Close Long",
+                "closedPnl": "0",
+                "fee": "0"
+            }
+        ]);
+        let fills = parse_hl_user_fills(&raw, 0, 5_000);
+        assert_eq!(fills.len(), 3);
+        // First sell fill at t=2000 must be the higher-price 10->4 fill, then 4->0 fill!
+        assert!((fills[1].px - 100_000.0).abs() < 1e-6);
+        assert!((fills[2].end_position).abs() < 1e-9);
+        let series = vec![WalletFillSeries {
+            wallet: "0x1111111111111111111111111111111111111111".into(),
+            label: None,
+            account_value: 1_000_000.0,
+            fills,
+        }];
+        let res = simulate_wallet_copy(&series, &HashMap::new(), &BacktestConfig::default());
+        assert_eq!(res.trades.len(), 1, "must close flat without opening phantom long");
+        assert_eq!(res.trades[0].exit_reason, "signal_close");
+    }
+
+    #[test]
+    fn low_equity_fixed_usd_never_panics_and_reserves_concurrent_margin() {
+        // After a severe loss bringing equity to $5 (max_ntl = $5 < $10), fixed_usd must skip cleanly without panicking.
+        let series = vec![WalletFillSeries {
+            wallet: "0x1111111111111111111111111111111111111111".into(),
+            label: None,
+            account_value: 100_000.0,
+            fills: vec![
+                fill(1_000, "BTC", "buy", "Open Long", 100.0, 1.0, 0.0),
+                fill(2_000, "BTC", "sell", "Close Long", 5.0, 1.0, 1.0), // -95% loss -> equity = $5
+                fill(3_000, "ETH", "buy", "Open Long", 100.0, 1.0, 0.0), // max_ntl = $5 < $10 -> must NOT panic
+                fill(4_000, "ETH", "sell", "Close Long", 110.0, 1.0, 1.0),
+            ],
+        }];
+        let cfg = BacktestConfig {
+            initial_capital: 100.0,
+            sizing: "fixed_usd".into(),
+            size_value: 100.0,
+            leverage: 1.0,
+            slippage_bps: 0.0,
+            fee_bps: 0.0,
+            ..Default::default()
+        };
+        let res = simulate_wallet_copy(&series, &HashMap::new(), &cfg);
+        assert_eq!(res.trades.len(), 1);
+        assert!((res.summary.final_equity - 5.0).abs() < 1e-6);
+
+        // Concurrent positions reserve margin so 2 concurrent 100% positions cannot stack 200% equity!
+        let conc = vec![WalletFillSeries {
+            wallet: "0x1111111111111111111111111111111111111111".into(),
+            label: None,
+            account_value: 100_000.0,
+            fills: vec![
+                fill(1_000, "BTC", "buy", "Open Long", 100.0, 1.0, 0.0),
+                fill(1_500, "ETH", "buy", "Open Long", 100.0, 1.0, 0.0), // free_equity == 0 -> skipped!
+                fill(2_000, "BTC", "sell", "Close Long", 110.0, 1.0, 1.0),
+                fill(2_500, "ETH", "sell", "Close Long", 110.0, 1.0, 1.0),
+            ],
+        }];
+        let cfg2 = BacktestConfig {
+            initial_capital: 10_000.0,
+            sizing: "fixed_pct".into(),
+            size_value: 100.0,
+            leverage: 1.0,
+            slippage_bps: 0.0,
+            fee_bps: 0.0,
+            ..Default::default()
+        };
+        let res2 = simulate_wallet_copy(&conc, &HashMap::new(), &cfg2);
+        assert_eq!(res2.trades.len(), 1, "second concurrent 100% position must wait for free margin");
     }
 }

@@ -6,7 +6,9 @@
  * the exchange's bars; nothing about the strategy leaves it but a link the
  * reader chooses to share. Loaded the first time a chart opens it.
  */
-import { createMemo, createSignal, For, lazy, Match, onCleanup, Show, Switch } from 'solid-js';
+import { createMemo, createSignal, For, Match, onCleanup, Show, Switch } from 'solid-js';
+import { lazy } from '../lib/lazy';
+import { resolveCoinMarket } from '../lib/whale-intel-api';
 import type { PoolData } from '../engine/backtest-worker';
 import type { BacktestResult, StrategyRun } from '../engine/protocol';
 import { barOf, money, pct, ratio, REASONS, shareOf, span, statsOf, tradesCsv, tradesOf, venueFees, type Stats, type TradeRow } from '../lib/backtest';
@@ -132,21 +134,23 @@ export function StrategyTester(props: TesterProps) {
           <Icon name="flask" size={13} />
           {tl('Strategy tester')}
         </span>
-        <span class="bt-kpis num">
-          <Show when={stats()} fallback={<span class="dim">{failed() ? '' : !props.run ? tl('No strategy yet') : props.result === null ? tl('Working it out…') : tl('No bars yet')}</span>}>
-            {(s) => (
-              <>
-                <span class={tone(s().net)}>{pct(s().netPct)}</span>
-                <span data-tip="The deepest fall of the equity from a high">DD {pct(-s().maxDdPct)}</span>
-                <span data-tip="What the winners made over what the losers lost">PF {ratio(s().profitFactor)}</span>
-                <span>{s().closed === 0 && s().trades > 0 ? tl('1 open trade') : `${s().closed} ${s().closed === 1 ? 'trade' : 'trades'}${s().trades > s().closed ? ' · 1 open' : ''}`}</span>
-                <span class="bt-wide">{tl('Win')} {pct(s().winRate, false)}</span>
-              </>
-            )}
-          </Show>
-          <Show when={failed()}>{(f) => <span class="warn">▲ {f().line > 0 ? tlf('Line {0}: ', f().line) : ''}{f().message}</span>}</Show>
-          <Show when={next()}>{(n) => <span class="badge">{n()}</span>}</Show>
-        </span>
+        <Show when={!walletMode()}>
+          <span class="bt-kpis num">
+            <Show when={stats()} fallback={<span class="dim">{failed() ? '' : !props.run ? tl('No strategy yet') : props.result === null ? tl('Working it out…') : tl('No bars yet')}</span>}>
+              {(s) => (
+                <>
+                  <span class={tone(s().net)}>{pct(s().netPct)}</span>
+                  <span data-tip="The deepest fall of the equity from a high">DD {pct(-s().maxDdPct)}</span>
+                  <span data-tip="What the winners made over what the losers lost">PF {ratio(s().profitFactor)}</span>
+                  <span>{s().closed === 0 && s().trades > 0 ? tl('1 open trade') : `${s().closed} ${s().closed === 1 ? 'trade' : 'trades'}${s().trades > s().closed ? ' · 1 open' : ''}`}</span>
+                  <span class="bt-wide">{tl('Win')} {pct(s().winRate, false)}</span>
+                </>
+              )}
+            </Show>
+            <Show when={failed()}>{(f) => <span class="warn">▲ {f().line > 0 ? tlf('Line {0}: ', f().line) : ''}{f().message}</span>}</Show>
+            <Show when={next()}>{(n) => <span class="badge">{n()}</span>}</Show>
+          </span>
+        </Show>
         <span class="spacer" />
         <button class="iconbtn" classList={{ on: props.state.draw }} aria-label={props.state.draw ? tl('Hide the trades on the chart') : tl('Show the trades on the chart')} data-tip={props.state.draw ? 'Trades drawn on the chart · click to hide' : 'Trades hidden · click to draw them'} onClick={() => props.onChange({ draw: !props.state.draw })}>
           <Icon name={props.state.draw ? 'eye' : 'eyeOff'} size={13} />
@@ -177,7 +181,7 @@ export function StrategyTester(props: TesterProps) {
           <Icon name="close" size={13} />
         </button>
       </header>
-      <Show when={liveOpen()}>
+      <Show when={liveOpen() && !walletMode()}>
         <StrategyLive market={props.market} timeframe={props.timeframe} onOn={() => !props.state.alerts && props.onChange({ alerts: true })} />
       </Show>
       <Show
@@ -187,9 +191,14 @@ export function StrategyTester(props: TesterProps) {
             <WalletBacktestView
               compact
               onJumpChart={(coin, fromMs, toMs) => {
-                props.onOpenMarket(`binance-perp:${coin}USDT`);
-                const pad = Math.max((toMs - fromMs) * 0.25, 30 * 60_000);
-                props.onShowSpan(fromMs - pad, toMs + pad);
+                void resolveCoinMarket(coin).then((mkt) => {
+                  const switched = Boolean(mkt && mkt !== props.market);
+                  if (switched && mkt) props.onOpenMarket(mkt);
+                  const pad = Math.max((toMs - fromMs) * 0.25, 30 * 60_000);
+                  const go = () => props.onShowSpan(fromMs - pad, toMs + pad);
+                  if (switched) setTimeout(go, 450);
+                  else go();
+                });
               }}
             />
           </div>

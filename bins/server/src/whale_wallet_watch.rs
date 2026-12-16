@@ -61,7 +61,7 @@ pub fn normalize_tracked_wallet(raw: &str) -> Option<(String, bool)> {
     if let Some(evm) = normalize_wallet(s) {
         return Some((evm, true));
     }
-    if s.len() > 8 && s[..8].eq_ignore_ascii_case("lighter#") {
+    if s.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("lighter#")) {
         let rest = &s[8..];
         if !rest.is_empty() && rest.len() <= 20 && rest.bytes().all(|b| b.is_ascii_digit()) {
             return Some((format!("lighter#{rest}"), false));
@@ -132,6 +132,23 @@ pub fn parse_wallet_threshold(raw: &str) -> Option<f64> {
     } else {
         None
     }
+}
+
+fn looks_like_usd_amount(raw: &str) -> bool {
+    let cleaned = raw
+        .trim()
+        .trim_start_matches('$')
+        .replace([',', '_'], "")
+        .to_ascii_lowercase();
+    if cleaned.is_empty() {
+        return false;
+    }
+    let num_str = cleaned
+        .strip_suffix('b')
+        .or_else(|| cleaned.strip_suffix('m'))
+        .or_else(|| cleaned.strip_suffix('k'))
+        .unwrap_or(&cleaned);
+    !num_str.is_empty() && num_str.parse::<f64>().is_ok()
 }
 
 fn is_urgent_wallet_event(ev: &WhaleEventRow) -> bool {
@@ -304,6 +321,7 @@ pub struct WalletWatches {
     gate: Mutex<WalletWatchGate>,
     hl_whales: OnceLock<Arc<HyperliquidWhales>>,
     notify: Option<Arc<Notifier>>,
+    refresh_lock: tokio::sync::Mutex<()>,
     tx: mpsc::Sender<WhaleEventRow>,
 }
 
@@ -316,12 +334,21 @@ impl WalletWatches {
             gate: Mutex::new(WalletWatchGate::default()),
             hl_whales: OnceLock::new(),
             notify,
+            refresh_lock: tokio::sync::Mutex::new(()),
             tx,
         });
         let loader = it.clone();
         tokio::spawn(async move {
-            let n = loader.refresh().await;
-            tracing::info!(wallet_watches = n, "loaded per-wallet whale alert watches");
+            for attempt in 0..3 {
+                if attempt > 0 {
+                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                }
+                if let Ok(n) = loader.try_refresh().await {
+                    tracing::info!(wallet_watches = n, "loaded per-wallet whale alert watches");
+                    return;
+                }
+            }
+            tracing::warn!("initial load of per-wallet whale alert watches failed after retries");
         });
         tokio::spawn(dispatch_loop(it.clone(), rx));
         it
@@ -340,20 +367,35 @@ impl WalletWatches {
         let _ = self.tx.try_send(ev.clone());
     }
 
-    /// Reload all enabled per-wallet subscriptions from Postgres and sync EVM pins to Hyperliquid.
+    /// Reload all enabled per-wallet subscriptions from Postgres (serialized to prevent
+    /// lost updates across concurrent mutations) and sync EVM pins to Hyperliquid.
     pub async fn refresh(&self) -> usize {
-        let Ok(client) = self.pool.get().await else {
-            return self.watches.lock().map(|w| w.len()).unwrap_or(0);
-        };
-        let Ok(rows) = client
-            .query(
-                "SELECT owner, wallet, label, min_usd, notify FROM whale_wallet_watch WHERE notify = TRUE",
-                &[],
-            )
+        self.try_refresh()
             .await
-        else {
-            return self.watches.lock().map(|w| w.len()).unwrap_or(0);
+            .unwrap_or_else(|_| self.watches.lock().map(|w| w.len()).unwrap_or(0))
+    }
+
+    async fn try_refresh(&self) -> anyhow::Result<usize> {
+        let _guard = self.refresh_lock.lock().await;
+        let client = self.pool.get().await?;
+        // Only activate watches whose owner is a real account or has an unmuted notification
+        // channel so anonymous browser IDs cannot crowd out the 24-slot Hyperliquid pin pool.
+        let sql = if self.notify.is_some() {
+            "SELECT w.owner, w.wallet, w.label, w.min_usd, w.notify
+             FROM whale_wallet_watch w
+             WHERE w.notify = TRUE
+               AND (EXISTS (SELECT 1 FROM account c WHERE c.owner = w.owner)
+                    OR EXISTS (SELECT 1 FROM telegram_chat t WHERE t.owner = w.owner AND NOT t.muted)
+                    OR EXISTS (SELECT 1 FROM discord_user d WHERE d.owner = w.owner AND NOT d.muted)
+                    OR EXISTS (SELECT 1 FROM push_device p WHERE p.owner = w.owner AND NOT p.muted))
+             ORDER BY w.updated_at DESC"
+        } else {
+            "SELECT owner, wallet, label, min_usd, notify
+             FROM whale_wallet_watch
+             WHERE notify = TRUE
+             ORDER BY updated_at DESC"
         };
+        let rows = client.query(sql, &[]).await?;
         let loaded: Vec<WalletWatch> = rows
             .into_iter()
             .filter_map(|r| {
@@ -373,7 +415,7 @@ impl WalletWatches {
             *guard = loaded;
         }
         self.sync_hl_pins();
-        count
+        Ok(count)
     }
 
     fn sync_hl_pins(&self) {
@@ -650,6 +692,11 @@ pub async fn handle_telegram_follow(state: &AppState, owner: &str, args: &str) -
     for tok in rest {
         if let Some(parsed) = parse_wallet_threshold(tok) {
             min_usd = parsed;
+        } else if looks_like_usd_amount(tok) {
+            return format!(
+                "Invalid threshold '{tok}'. Minimum wallet alert threshold is ${} (e.g. 10k, 50k, 250k, 1m).",
+                format_turnover(WALLET_WATCH_MIN_USD)
+            );
         } else {
             label_parts.push(*tok);
         }
@@ -833,6 +880,8 @@ mod tests {
             None
         );
         assert_eq!(normalize_tracked_wallet("contains spaces and junk!"), None);
+        // Non-ASCII multi-byte UTF-8 where byte index 8 splits a char must never panic.
+        assert_eq!(normalize_tracked_wallet("a🔥🔥000000"), None);
     }
 
     #[test]

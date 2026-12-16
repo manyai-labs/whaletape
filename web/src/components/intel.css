@@ -156,7 +156,7 @@
 
 .wi-seg button.on {
   background: var(--primary);
-  color: #fff;
+  color: var(--bg);
 }
 
 .wi-input,
@@ -200,7 +200,7 @@
 .wi-btn.primary {
   border-color: var(--primary);
   background: var(--primary);
-  color: #fff;
+  color: var(--bg);
 }
 
 .wi-btn.primary:hover {
@@ -575,12 +575,4 @@
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
   gap: 8px;
-}
-
-.bull {
-  color: var(--bull);
-}
-
-.bear {
-  color: var(--bear);
 }

@@ -44,7 +44,9 @@ pub const OPEN_INTEREST: Rate = Rate { name: "open-interest", per_min: 120.0, bu
 /// Multi-venue long/short ratio fetches, which fan out to upstream exchanges on cache miss.
 pub const LONG_SHORT: Rate = Rate { name: "long-short", per_min: 60.0, burst: 20.0 };
 /// Wallet-follow backtest & historical fills fetches (fans out to Hyperliquid /info on cache miss).
-pub const WALLET_BACKTEST: Rate = Rate { name: "wallet-backtest", per_min: 20.0, burst: 8.0 };
+pub const WALLET_BACKTEST: Rate = Rate { name: "wallet-backtest", per_min: 12.0, burst: 6.0 };
+/// Shared global wallet-backtest upstream cap across all visitors so Hyperliquid IP limits stay protected.
+pub const WALLET_BACKTEST_GLOBAL: Rate = Rate { name: "wallet-backtest-global", per_min: 30.0, burst: 10.0 };
 /// In-app AI microstructure Q&A & test alert requests per address.
 pub const AI_ASK: Rate = Rate { name: "ai-ask", per_min: 12.0, burst: 6.0 };
 /// Shared global AI completion cap across all visitors so LLM API spend stays bounded.

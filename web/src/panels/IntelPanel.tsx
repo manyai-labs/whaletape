@@ -11,12 +11,11 @@
 
 import { createEffect, createMemo, createSignal, For, Match, onCleanup, Show, Switch } from 'solid-js';
 import { chartControllers } from '../app/ui';
-import SmartMoneyView from '../components/SmartMoneyView';
-import WalletBacktestView from '../components/WalletBacktestView';
 import '../components/intel.css';
 import { ExchangeLogo, exchangeOfVenue } from '../lib/exchanges';
 import { formatPrice, formatTurnover, priceDecimals } from '../lib/format';
 import { Icon } from '../lib/icons';
+import { lazy } from '../lib/lazy';
 import { isMarket } from '../lib/markets';
 import { tfMs } from '../lib/timeframes';
 import { formatClock } from '../lib/timezone';
@@ -25,6 +24,7 @@ import { hlOrderTag } from '../lib/whale-detector';
 import {
   deleteWalletWatch,
   fetchWalletWatches,
+  resolveCoinMarket,
   saveWalletWatch,
   shortWallet,
 } from '../lib/whale-intel-api';
@@ -77,6 +77,8 @@ const RADAR_KINDS: readonly { id: WhaleKind | 'all'; label: string }[] = [
   { id: 'onchain_flow', label: 'On-Chain' },
 ];
 const WATCH_COINS = ['BTC', 'ETH', 'SOL', 'HYPE', 'XRP', 'DOGE'] as const;
+const SmartMoneyView = lazy(() => import('../components/SmartMoneyView'));
+const WalletBacktestView = lazy(() => import('../components/WalletBacktestView'));
 
 const fmtSigned = (v: number): string => `${v >= 0 ? '+' : '-'}$${formatTurnover(Math.abs(v))}`;
 
@@ -102,29 +104,39 @@ export default function IntelPanel(props: { panel: IntelPanelState }) {
   const [newLabel, setNewLabel] = createSignal('');
   const [newMinUsd, setNewMinUsd] = createSignal(50_000);
   const [alertBusy, setAlertBusy] = createSignal(false);
+  const [followBusy, setFollowBusy] = createSignal<Set<string>>(new Set());
+  const [watchesLoaded, setWatchesLoaded] = createSignal(false);
   const [btSeed, setBtSeed] = createSignal<Array<{ wallet: string; label?: string }>>([]);
 
-  // Keep live multi-exchange whale stream active for current coin.
+  let disposed = false;
+  onCleanup(() => {
+    disposed = true;
+  });
+
+  // Keep live multi-exchange whale stream active for current market + coin (matches WhalesPanel).
   createEffect(() => {
-    const held = holdWhaleCoin(coin());
+    const held = holdWhaleCoin(market(), coin());
     onCleanup(() => held.release());
   });
 
-  // Poll Hyperliquid positions + L2 walls/slicers every 12s while panel is open.
+  // Poll Hyperliquid positions every 12s, and L2 walls/slicers only when Radar or Liquidity tab is open.
   createEffect(() => {
     const c = coin();
+    const needsSignals = activeTab() === 'radar' || activeTab() === 'liquidity';
     let alive = true;
     const load = () => {
       void fetchWhalePositions()
         .then((s) => {
-          if (alive) setHlSnap(s);
+          if (alive && s && Array.isArray(s.positions) && Array.isArray(s.orders)) setHlSnap(s);
         })
         .catch(() => {});
-      void fetchWhaleSignals(c)
-        .then((s) => {
-          if (alive) setSignalsSnap(s);
-        })
-        .catch(() => {});
+      if (needsSignals) {
+        void fetchWhaleSignals(c)
+          .then((s) => {
+            if (alive && s && Array.isArray(s.slicers) && Array.isArray(s.walls)) setSignalsSnap(s);
+          })
+          .catch(() => {});
+      }
     };
     load();
     const timer = setInterval(load, 12_000);
@@ -134,20 +146,20 @@ export default function IntelPanel(props: { panel: IntelPanelState }) {
     });
   });
 
-  // Load alerts state whenever Alerts or Positions tab is active.
+  // Load alerts state independently via Promise.allSettled so one endpoint failure never blanks others.
+  let watchSeq = 0;
   const refreshWatches = async () => {
-    try {
-      const [ww, cw, ca] = await Promise.all([
-        fetchWalletWatches(),
-        fetchWhaleWatches(),
-        fetchConfluenceAlerts(undefined, 12),
-      ]);
-      setWalletWatches(ww);
-      setCoinWatches(cw);
-      setRecentAlerts(ca.alerts);
-    } catch {
-      // Ignore offline errors
-    }
+    const seq = ++watchSeq;
+    const [ww, cw, ca] = await Promise.allSettled([
+      fetchWalletWatches(),
+      fetchWhaleWatches(),
+      fetchConfluenceAlerts(undefined, 12),
+    ]);
+    if (disposed || seq !== watchSeq) return;
+    if (ww.status === 'fulfilled') setWalletWatches(ww.value);
+    if (cw.status === 'fulfilled') setCoinWatches(cw.value);
+    if (ca.status === 'fulfilled') setRecentAlerts(ca.value.alerts);
+    setWatchesLoaded(true);
   };
 
   createEffect(() => {
@@ -185,16 +197,16 @@ export default function IntelPanel(props: { panel: IntelPanelState }) {
   const jumpToCoin = (targetCoin: string, fromMs?: number, toMs?: number) => {
     const ch = linkedChart();
     if (!ch) return;
-    const bin = `binance-perp:${targetCoin}USDT`;
-    const hl = `hyperliquid-perp:${targetCoin}USD`;
-    const next = isMarket(bin) ? bin : isMarket(hl) ? hl : null;
-    if (next && whaleCoinOf(marketOf(ch)) !== targetCoin) {
-      setPanelMarket(ch.id, next);
-    }
-    if (fromMs !== undefined && toMs !== undefined) {
-      const pad = Math.max((toMs - fromMs) * 0.25, 30 * 60_000);
-      chartControllers.get(ch.id)?.showSpan(fromMs - pad, toMs + pad);
-    }
+    void resolveCoinMarket(targetCoin).then((next) => {
+      const switched = Boolean(next && whaleCoinOf(marketOf(ch)) !== targetCoin);
+      if (switched && next) setPanelMarket(ch.id, next);
+      if (fromMs !== undefined && toMs !== undefined) {
+        const pad = Math.max((toMs - fromMs) * 0.25, 30 * 60_000);
+        const go = () => chartControllers.get(ch.id)?.showSpan(fromMs - pad, toMs + pad);
+        if (switched) setTimeout(go, 450);
+        else go();
+      }
+    });
   };
 
   const jumpToEvent = (ev: WhaleEvent) => {
@@ -223,6 +235,8 @@ export default function IntelPanel(props: { panel: IntelPanelState }) {
   const toggleFollowWallet = async (wallet: string, label?: string, ev?: MouseEvent) => {
     ev?.stopPropagation();
     const key = wallet.toLowerCase();
+    if (followBusy().has(key)) return;
+    setFollowBusy((prev) => new Set([...prev, key]));
     try {
       if (followedSet().has(key)) {
         await deleteWalletWatch(wallet);
@@ -234,6 +248,35 @@ export default function IntelPanel(props: { panel: IntelPanelState }) {
       await refreshWatches();
     } catch (e) {
       toast({ tone: 'warn', title: 'Follow update failed', body: e instanceof Error ? e.message : String(e) });
+    } finally {
+      if (!disposed) {
+        setFollowBusy((prev) => {
+          const next = new Set(prev);
+          next.delete(key);
+          return next;
+        });
+      }
+    }
+  };
+
+  const removeWalletWatch = async (wallet: string, label?: string) => {
+    const key = wallet.toLowerCase();
+    if (followBusy().has(key)) return;
+    setFollowBusy((prev) => new Set([...prev, key]));
+    try {
+      await deleteWalletWatch(wallet);
+      toast({ tone: 'info', title: 'Removed wallet watch', body: label ?? shortWallet(wallet) });
+      await refreshWatches();
+    } catch (e) {
+      toast({ tone: 'warn', title: 'Remove failed', body: e instanceof Error ? e.message : String(e) });
+    } finally {
+      if (!disposed) {
+        setFollowBusy((prev) => {
+          const next = new Set(prev);
+          next.delete(key);
+          return next;
+        });
+      }
     }
   };
 
@@ -241,21 +284,22 @@ export default function IntelPanel(props: { panel: IntelPanelState }) {
     e.preventDefault();
     const raw = newWallet().trim();
     if (!raw) return;
+    const minUsd = Math.max(10_000, Number.isFinite(newMinUsd()) ? newMinUsd() : 50_000);
     setAlertBusy(true);
     try {
       await saveWalletWatch(raw, {
         label: newLabel().trim() || undefined,
-        minUsd: Math.max(10_000, newMinUsd()),
+        minUsd,
         notify: true,
       });
       setNewWallet('');
       setNewLabel('');
-      toast({ tone: 'info', title: 'Wallet watch saved', body: `Alerts enabled for ${shortWallet(raw)} (≥$${formatTurnover(newMinUsd())}).` });
+      toast({ tone: 'info', title: 'Wallet watch saved', body: `Alerts enabled for ${shortWallet(raw)} (≥$${formatTurnover(minUsd)}).` });
       await refreshWatches();
     } catch (err) {
       toast({ tone: 'warn', title: 'Could not follow wallet', body: err instanceof Error ? err.message : String(err) });
     } finally {
-      setAlertBusy(false);
+      if (!disposed) setAlertBusy(false);
     }
   };
 
@@ -762,13 +806,24 @@ export default function IntelPanel(props: { panel: IntelPanelState }) {
                 </button>
               </div>
               <div class="wi-bar" style={{ 'font-size': '.68rem' }}>
-                <span classList={{ bull: Boolean(walletWatches()?.telegramLinked), bear: !walletWatches()?.telegramLinked }}>
-                  {walletWatches()?.telegramLinked
-                    ? '● Telegram chat linked — coin & wallet alerts deliver automatically'
-                    : walletWatches()?.telegramConfigured
-                      ? '○ Link your Telegram chat in Settings → Notifications to receive push alerts'
-                      : '○ Telegram bot not configured on this server (in-app alert log active)'}
-                </span>
+                <Show
+                  when={walletWatches()}
+                  fallback={
+                    <span class="dim">
+                      {watchesLoaded() ? '○ Alert server unreachable right now' : 'Loading Telegram alert status…'}
+                    </span>
+                  }
+                >
+                  {(ww) => (
+                    <span classList={{ bull: ww().telegramLinked, bear: !ww().telegramLinked }}>
+                      {ww().telegramLinked
+                        ? '● Telegram chat linked — coin & wallet alerts deliver automatically'
+                        : ww().telegramConfigured
+                          ? '○ Link your Telegram chat in Settings → Notifications to receive push alerts'
+                          : '○ Telegram bot not configured on this server (in-app alert log active)'}
+                    </span>
+                  )}
+                </Show>
               </div>
               <div class="dim" style={{ 'font-size': '.63rem' }}>
                 Bot commands: <code>/smart 30d</code> · <code>/follow 0x... label 50k</code> · <code>/unfollow 0x...</code> · <code>/watch BTC 250k</code>
@@ -803,7 +858,10 @@ export default function IntelPanel(props: { panel: IntelPanelState }) {
                     step="10000"
                     title="Min USD (≥$10K)"
                     value={newMinUsd()}
-                    onInput={(e) => setNewMinUsd(Number(e.currentTarget.value) || 50_000)}
+                    onInput={(e) => {
+                      const v = e.currentTarget.valueAsNumber;
+                      if (Number.isFinite(v) && v >= 0) setNewMinUsd(v);
+                    }}
                   />
                   <button class="wi-btn primary" type="submit" disabled={alertBusy() || !newWallet().trim()}>
                     <Icon name="plus" size={11} /> Follow
@@ -840,7 +898,11 @@ export default function IntelPanel(props: { panel: IntelPanelState }) {
                                     Test
                                   </button>
                                 </Show>
-                                <button class="wi-btn xs" onClick={() => void toggleFollowWallet(w.wallet, w.label ?? undefined)}>
+                                <button
+                                  class="wi-btn xs"
+                                  disabled={followBusy().has(w.wallet.toLowerCase())}
+                                  onClick={() => void removeWalletWatch(w.wallet, w.label ?? undefined)}
+                                >
                                   Remove
                                 </button>
                               </span>

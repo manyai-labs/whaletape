@@ -470,7 +470,7 @@ class Slot {
   }
 
   private postBars(k: FormulaBars): void {
-    const c = copyBars(k);
+    const c = copyBars(this.whaleFlow ? { ...k, whaleFlow: this.whaleFlow } : k);
     scope.postMessage({ t: 'bars', id: this.id, value: { market: this.market, timeframe: this.timeframe, barMs: info(this.timeframe).barMs, decimals: this.engine.precision(), ...c } }, Object.values(c).map((a) => a.buffer));
   }
 
@@ -578,7 +578,11 @@ class Slot {
 
   setWhales(flat?: Float64Array, flow?: Float64Array): void {
     if (flat) this.engine.set_whales(flat);
-    if (flow) (this.whaleFlow = flow.length ? flow : null, this.formulasDue());
+    if (flow) {
+      this.whaleFlow = flow.length ? flow : null;
+      this.formulasDue();
+      if (this.watching && this.formulaBars) this.postBars(this.formulaBars);
+    }
   }
 
   /** The forming bar moved: formulas run over it again, but no more often than they can afford. */

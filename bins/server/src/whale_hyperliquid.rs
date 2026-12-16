@@ -1472,12 +1472,14 @@ fn build_position_event(
 
 // ---------------------------------------------------------------- Public Service
 
+type ProfileCacheEntry = (Instant, ClearinghouseSnapshot, Vec<WhaleOrder>);
+
 pub struct HyperliquidWhales {
     http: reqwest::Client,
     emit: Emitter,
     pool: Option<deadpool_postgres::Pool>,
     state: Mutex<TrackerState>,
-    profile_cache: Mutex<HashMap<String, (Instant, ClearinghouseSnapshot, Vec<WhaleOrder>)>>,
+    profile_cache: Mutex<HashMap<String, ProfileCacheEntry>>,
 }
 
 impl HyperliquidWhales {
@@ -1633,15 +1635,26 @@ impl HyperliquidWhales {
                 .ok()
                 .map(|v| parse_frontend_open_orders(&v, MIN_ORDER_USD))
                 .unwrap_or_default();
+            let mut fetched_ok = false;
             if let Some(ref snap) = ch {
+                fetched_ok = true;
                 if let Ok(mut cache) = self.profile_cache.lock() {
                     if cache.len() >= PROFILE_CACHE_MAX {
                         cache.retain(|_, (at, _, _)| at.elapsed() < PROFILE_CACHE_TTL);
+                        if cache.len() >= PROFILE_CACHE_MAX {
+                            if let Some(oldest) = cache
+                                .iter()
+                                .min_by_key(|(_, (at, _, _))| *at)
+                                .map(|(k, _)| k.clone())
+                            {
+                                cache.remove(&oldest);
+                            }
+                        }
                     }
                     cache.insert(addr.clone(), (Instant::now(), snap.clone(), ord.clone()));
                 }
             }
-            (ch, ord, None, now_ms())
+            (ch, ord, None, if fetched_ok { now_ms() } else { 0 })
         };
 
         let display_name = tracked_label.or_else(|| lb_entry.as_ref().and_then(|e| e.display_name.clone()));
@@ -1736,20 +1749,31 @@ impl HyperliquidWhales {
                     }));
                 }
             }
+            let exp_since = now_ms() - 7 * 86_400_000;
             if let Ok(rows) = client
                 .query(
-                    "SELECT
-                         (at / 300000) * 300000 AS bucket_at,
+                    "WITH latest AS (
+                         SELECT DISTINCT ON ((at / 300000) * 300000, coin)
+                             (at / 300000) * 300000 AS bucket_at,
+                             szi,
+                             notional_usd,
+                             unrealized_pnl,
+                             account_value
+                         FROM whale_position_snapshot
+                         WHERE wallet = $1 AND at >= $2
+                         ORDER BY 1 DESC, coin, at DESC
+                     )
+                     SELECT
+                         bucket_at,
                          SUM(CASE WHEN szi > 0 THEN notional_usd ELSE 0 END) AS long_usd,
                          SUM(CASE WHEN szi < 0 THEN notional_usd ELSE 0 END) AS short_usd,
                          SUM(unrealized_pnl) AS unrealized_pnl,
                          MAX(account_value) AS account_value
-                     FROM whale_position_snapshot
-                     WHERE wallet = $1
+                     FROM latest
                      GROUP BY 1
                      ORDER BY 1 DESC
                      LIMIT 96",
-                    &[&addr],
+                    &[&addr, &exp_since],
                 )
                 .await
             {
