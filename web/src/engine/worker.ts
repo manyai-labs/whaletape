@@ -1441,7 +1441,7 @@ async function hold(market: string, timeframe: string, bars: number): Promise<{ 
 
 const lastBars = (c: Cols, n: number): Cols => sliceCols(c, Math.max(0, c.time.length - n));
 /** Bars to hand the page: copies, whose buffers can be given away. */
-const copyBars = (k: FormulaBars) => ({ time: k.time.slice(), open: k.open.slice(), high: k.high.slice(), low: k.low.slice(), close: k.close.slice(), volume: k.volume.slice(), ...(k.buy ? { buy: k.buy.slice() } : {}) });
+const copyBars = (k: FormulaBars) => ({ time: k.time.slice(), open: k.open.slice(), high: k.high.slice(), low: k.low.slice(), close: k.close.slice(), volume: k.volume.slice(), ...(k.buy ? { buy: k.buy.slice() } : {}), ...(k.whaleFlow ? { whaleFlow: k.whaleFlow.slice() } : {}) });
 
 /** Source bars in one profile session. */
 const SESSION_BARS: Record<string, number> = { '1d': 24, '1w': 7, '1M': 31 };
