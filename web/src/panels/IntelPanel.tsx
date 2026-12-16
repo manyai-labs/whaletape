@@ -114,8 +114,12 @@ export default function IntelPanel(props: { panel: IntelPanelState }) {
   const [btSeed, setBtSeed] = createSignal<Array<{ wallet: string; label?: string }>>([]);
 
   let disposed = false;
+  let jumpSeq = 0;
+  let jumpTimer: ReturnType<typeof setTimeout> | undefined;
   onCleanup(() => {
     disposed = true;
+    jumpSeq++;
+    clearTimeout(jumpTimer);
   });
 
   // Keep live multi-exchange whale stream active for current market + coin (matches WhalesPanel).
@@ -202,13 +206,18 @@ export default function IntelPanel(props: { panel: IntelPanelState }) {
   const jumpToCoin = (targetCoin: string, fromMs?: number, toMs?: number) => {
     const ch = linkedChart();
     if (!ch) return;
+    const seq = ++jumpSeq;
+    clearTimeout(jumpTimer);
     void resolveCoinMarket(targetCoin).then((next) => {
-      const switched = Boolean(next && whaleCoinOf(marketOf(ch)) !== targetCoin);
+      if (disposed || seq !== jumpSeq) return;
+      const switched = Boolean(next && next !== marketOf(ch));
       if (switched && next) setPanelMarket(ch.id, next);
       if (fromMs !== undefined && toMs !== undefined) {
         const pad = Math.max((toMs - fromMs) * 0.25, 30 * 60_000);
-        const go = () => chartControllers.get(ch.id)?.showSpan(fromMs - pad, toMs + pad);
-        if (switched) setTimeout(go, 450);
+        const go = () => {
+          if (!disposed && seq === jumpSeq) chartControllers.get(ch.id)?.showSpan(fromMs - pad, toMs + pad);
+        };
+        if (switched) jumpTimer = setTimeout(go, 450);
         else go();
       }
     });
@@ -677,8 +686,12 @@ export default function IntelPanel(props: { panel: IntelPanelState }) {
                                         const allPos = (hlSnap()?.positions ?? []).filter(
                                           (x) => x.wallet.toLowerCase() === p.wallet.toLowerCase(),
                                         );
-                                        const ov = buildWalletProfileOverlay(p.wallet, p.label, allPos.length > 0 ? allPos : [p]);
-                                        ov.focusCoin = p.coin;
+                                        const ov = buildWalletProfileOverlay(
+                                          p.wallet,
+                                          p.label,
+                                          allPos.length > 0 ? allPos : [p],
+                                          p.coin,
+                                        );
                                         setWalletChartOverlay(ov);
                                         pinOverlayToChart(ov);
                                         toast({

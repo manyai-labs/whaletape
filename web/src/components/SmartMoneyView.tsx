@@ -4,7 +4,7 @@ import { createEffect, createMemo, createSignal, For, onCleanup, onMount, Show }
 import { formatPrice, formatTurnover, priceDecimals } from '../lib/format';
 import { Icon } from '../lib/icons';
 import { toast } from '../lib/toasts';
-import { formatClock } from '../lib/timezone';
+import { formatAlertTime, formatClock } from '../lib/timezone';
 import {
   buildWalletProfileOverlay,
   setWalletChartOverlay,
@@ -90,40 +90,49 @@ function venueLabel(venue: string): string {
 
 function ExposureHistorySvg(props: { points: readonly WalletExposurePoint[] }) {
   const geom = createMemo(() => {
-    const pts = props.points;
+    const pts = props.points
+      .filter(
+        (p) =>
+          Number.isFinite(p.at) &&
+          Number.isFinite(p.netExposureUsd) &&
+          Number.isFinite(p.totalExposureUsd) &&
+          Number.isFinite(p.unrealizedPnl),
+      )
+      .sort((a, b) => a.at - b.at);
     if (pts.length < 2) return null;
     const W = 520;
     const H = 96;
     const padX = 6;
     const padY = 10;
-    let minY = 0;
-    let maxY = 0;
+    let minNet = 0;
+    let maxVal = 0;
     let maxGross = 0;
     for (const p of pts) {
-      if (p.netExposureUsd < minY) minY = p.netExposureUsd;
-      if (p.netExposureUsd > maxY) maxY = p.netExposureUsd;
+      if (p.netExposureUsd < minNet) minNet = p.netExposureUsd;
+      if (p.netExposureUsd > maxVal) maxVal = p.netExposureUsd;
       if (p.totalExposureUsd > maxGross) maxGross = p.totalExposureUsd;
+      if (p.totalExposureUsd > maxVal) maxVal = p.totalExposureUsd;
     }
-    const maxAbs = Math.max(Math.abs(minY), Math.abs(maxY), 1);
-    const lo = Math.min(minY, -maxAbs * 0.15);
-    const hi = Math.max(maxY, maxAbs * 0.15);
+    // Share a single USD vertical scale for Net & Gross so Gross (>= |Net|) can never plot below Net.
+    const lo = Math.min(minNet * 1.1, -Math.max(maxVal * 0.08, 1));
+    const hi = Math.max(maxVal * 1.05, 1);
     const spanY = Math.max(1, hi - lo);
     const t0 = pts[0]!.at;
     const t1 = pts[pts.length - 1]!.at;
     const xOf = (t: number, idx: number) =>
       t1 > t0 ? padX + ((t - t0) / (t1 - t0)) * (W - padX * 2) : padX + (idx / (pts.length - 1)) * (W - padX * 2);
-    const yNet = (v: number) => H - padY - ((v - lo) / spanY) * (H - padY * 2);
-    const yGross = (v: number) => H - padY - (maxGross > 0 ? (v / maxGross) * (H - padY * 2) : 0);
-    const zeroY = yNet(0);
+    const yOf = (v: number) => H - padY - ((v - lo) / spanY) * (H - padY * 2);
+    const zeroY = yOf(0);
 
-    const netLine = pts.map((p, i) => `${i === 0 ? 'M' : 'L'}${xOf(p.at, i).toFixed(1)},${yNet(p.netExposureUsd).toFixed(1)}`).join(' ');
+    const netLine = pts.map((p, i) => `${i === 0 ? 'M' : 'L'}${xOf(p.at, i).toFixed(1)},${yOf(p.netExposureUsd).toFixed(1)}`).join(' ');
     const grossLine = pts
-      .map((p, i) => `${i === 0 ? 'M' : 'L'}${xOf(p.at, i).toFixed(1)},${yGross(p.totalExposureUsd).toFixed(1)}`)
+      .map((p, i) => `${i === 0 ? 'M' : 'L'}${xOf(p.at, i).toFixed(1)},${yOf(p.totalExposureUsd).toFixed(1)}`)
       .join(' ');
     const lastX = xOf(pts[pts.length - 1]!.at, pts.length - 1).toFixed(1);
     const firstX = xOf(pts[0]!.at, 0).toFixed(1);
     const netArea = `${netLine} L${lastX},${zeroY.toFixed(1)} L${firstX},${zeroY.toFixed(1)} Z`;
     const latest = pts[pts.length - 1]!;
+    const fmtSpan = t1 - t0 > 18 * 3_600_000 ? formatAlertTime : formatClock;
     return {
       W,
       H,
@@ -134,8 +143,8 @@ function ExposureHistorySvg(props: { points: readonly WalletExposurePoint[] }) {
       bull: latest.netExposureUsd >= 0,
       latest,
       maxGross,
-      firstAt: t0,
-      lastAt: t1,
+      firstLabel: fmtSpan(t0),
+      lastLabel: fmtSpan(t1),
     };
   });
 
@@ -155,15 +164,38 @@ function ExposureHistorySvg(props: { points: readonly WalletExposurePoint[] }) {
               </span>
               {' · '}
               <span class="dim">
-                {formatClock(g().firstAt)}–{formatClock(g().lastAt)}
+                {g().firstLabel}–{g().lastLabel}
               </span>
             </span>
           </div>
           <svg class="exp-svg" viewBox={`0 0 ${g().W} ${g().H}`} preserveAspectRatio="none">
-            <line x1="0" x2={g().W} y1={g().zeroY} y2={g().zeroY} stroke="var(--border)" stroke-dasharray="3 3" stroke-width="1" />
+            <line
+              x1="0"
+              x2={g().W}
+              y1={g().zeroY}
+              y2={g().zeroY}
+              stroke="var(--border)"
+              stroke-dasharray="3 3"
+              stroke-width="1"
+              vector-effect="non-scaling-stroke"
+            />
             <path d={g().netArea} fill={g().bull ? 'var(--bull)' : 'var(--bear)'} fill-opacity="0.12" />
-            <path d={g().grossLine} fill="none" stroke="var(--dim)" stroke-width="1.2" stroke-dasharray="3 3" opacity="0.7" />
-            <path d={g().netLine} fill="none" stroke={g().bull ? 'var(--bull)' : 'var(--bear)'} stroke-width="1.8" />
+            <path
+              d={g().grossLine}
+              fill="none"
+              stroke="var(--dim)"
+              stroke-width="1.2"
+              stroke-dasharray="3 3"
+              opacity="0.7"
+              vector-effect="non-scaling-stroke"
+            />
+            <path
+              d={g().netLine}
+              fill="none"
+              stroke={g().bull ? 'var(--bull)' : 'var(--bear)'}
+              stroke-width="1.8"
+              vector-effect="non-scaling-stroke"
+            />
           </svg>
         </div>
       )}
@@ -238,6 +270,10 @@ export default function SmartMoneyView(props: SmartMoneyViewProps) {
       });
       if (disposed || seq !== multiSeq) return;
       setMultiSnap(data);
+      const curV = multiVenue();
+      if (curV !== 'all' && data.venues.length > 0 && !data.venues.some((v) => v.venue === curV)) {
+        setMultiVenue('all');
+      }
     } catch (e) {
       if (disposed || seq !== multiSeq) return;
       setMultiError(e instanceof Error ? e.message : 'Could not load Multi-Venue Whale Leaderboard');
@@ -391,7 +427,12 @@ export default function SmartMoneyView(props: SmartMoneyViewProps) {
                 value={query()}
                 onInput={(e) => setQuery(e.currentTarget.value)}
               />
-              <button class="wi-btn" onClick={() => void loadMulti()} disabled={multiLoading()}>
+              <button
+                class="wi-btn"
+                aria-label="Refresh multi-venue whales"
+                onClick={() => void loadMulti()}
+                disabled={multiLoading()}
+              >
                 <Icon name="reset" size={11} />
                 <Show when={!props.compact}>Refresh</Show>
               </button>
@@ -420,7 +461,12 @@ export default function SmartMoneyView(props: SmartMoneyViewProps) {
             value={query()}
             onInput={(e) => setQuery(e.currentTarget.value)}
           />
-          <button class="wi-btn" onClick={() => void loadLeaderboard()} disabled={loading()}>
+          <button
+            class="wi-btn"
+            aria-label="Refresh smart money leaderboard"
+            onClick={() => void loadLeaderboard()}
+            disabled={loading()}
+          >
             <Icon name="reset" size={11} />
             <Show when={!props.compact}>Refresh</Show>
           </button>
@@ -477,7 +523,8 @@ export default function SmartMoneyView(props: SmartMoneyViewProps) {
                           <span>· avg ${formatTurnover(row.avgSizeUsd)}</span>
                           <Show when={row.topCoin}>
                             {(c) => (
-                              <span
+                              <button
+                                type="button"
                                 class="sm-chip"
                                 onClick={(e) => {
                                   e.stopPropagation();
@@ -485,7 +532,7 @@ export default function SmartMoneyView(props: SmartMoneyViewProps) {
                                 }}
                               >
                                 {c()}
-                              </span>
+                              </button>
                             )}
                           </Show>
                         </span>
@@ -500,13 +547,18 @@ export default function SmartMoneyView(props: SmartMoneyViewProps) {
                       <div class="sm-pnl num">
                         <span classList={{ bull: row.netFlowUsd > 0, bear: row.netFlowUsd < 0 }}>{fmtSigned(row.netFlowUsd)}</span>
                         <span class="dim" style={{ 'font-size': '.6rem' }}>
-                          {row.smartScore !== null ? `HL Score ${row.smartScore.toFixed(0)}` : formatClock(row.lastAt)}
+                          {row.smartScore !== null
+                            ? `HL Score ${row.smartScore.toFixed(0)}`
+                            : multiHours() > 24
+                              ? formatAlertTime(row.lastAt)
+                              : formatClock(row.lastAt)}
                         </span>
                       </div>
                       <div class="sm-acts">
                         <button
                           class="wi-btn xs"
                           classList={{ on: isFollowed() }}
+                          aria-label={isFollowed() ? 'Unfollow wallet' : 'Follow wallet'}
                           data-tip={isFollowed() ? 'Following via Telegram alerts — click to unfollow' : 'Follow wallet for Telegram alerts'}
                           disabled={toggling().has(key)}
                           onClick={(e) => void toggleFollowWallet(row.wallet, row.displayName, e)}
@@ -517,6 +569,7 @@ export default function SmartMoneyView(props: SmartMoneyViewProps) {
                         <Show when={row.isEvm && props.onBacktestWallet}>
                           <button
                             class="wi-btn xs"
+                            aria-label="Backtest wallet"
                             data-tip="Simulate copy-trading this wallet in Strategy Tester"
                             onClick={(e) => {
                               e.stopPropagation();
@@ -580,7 +633,8 @@ export default function SmartMoneyView(props: SmartMoneyViewProps) {
                         </Show>
                         <Show when={row.topCoin}>
                           {(c) => (
-                            <span
+                            <button
+                              type="button"
                               class="sm-chip"
                               onClick={(e) => {
                                 e.stopPropagation();
@@ -588,7 +642,7 @@ export default function SmartMoneyView(props: SmartMoneyViewProps) {
                               }}
                             >
                               {c()}
-                            </span>
+                            </button>
                           )}
                         </Show>
                       </span>
@@ -615,6 +669,7 @@ export default function SmartMoneyView(props: SmartMoneyViewProps) {
                       <button
                         class="wi-btn xs"
                         classList={{ on: isFollowed() }}
+                        aria-label={isFollowed() ? 'Unfollow wallet' : 'Follow wallet'}
                         data-tip={isFollowed() ? 'Following via Telegram alerts — click to unfollow' : 'Follow wallet for Telegram alerts & live HL tracking'}
                         disabled={toggling().has(key)}
                         onClick={(e) => void toggleFollow(row, e)}
@@ -625,6 +680,7 @@ export default function SmartMoneyView(props: SmartMoneyViewProps) {
                       <Show when={props.onBacktestWallet}>
                         <button
                           class="wi-btn xs"
+                          aria-label="Backtest wallet"
                           data-tip="Simulate copy-trading this wallet in Strategy Tester"
                           onClick={(e) => {
                             e.stopPropagation();

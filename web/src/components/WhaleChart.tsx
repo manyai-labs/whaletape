@@ -65,6 +65,7 @@ import {
 import {
   clearWalletChartOverlay,
   filterWalletOverlayForCoin,
+  layoutPinnedLevels,
   projectOverlayTrades,
   walletChartOverlay,
 } from '../lib/wallet-overlay';
@@ -452,7 +453,7 @@ export default function WhaleChart(props: WhaleChartProps) {
     return layoutChartLevels(lvls, (p) => priceToY(p, r.p0!, r.p500!, r.p1000!), pb.top, pb.bottom, 18);
   });
 
-  const activeWalletOverlay = createMemo(() => filterWalletOverlayForCoin(walletChartOverlay(), coin()));
+  const activeWalletOverlay = createMemo(() => filterWalletOverlayForCoin(walletChartOverlay(), market()));
 
   const walletOverlayLevels = createMemo(() => {
     if (!props.marks) return [];
@@ -461,13 +462,14 @@ export default function WhaleChart(props: WhaleChartProps) {
     const r = props.range;
     if (!r || r.p0 === undefined || r.p500 === undefined || r.p1000 === undefined) return [];
     const pb = plotBounds();
-    const out: Array<{ level: (typeof ov.levels)[number]; y: number }> = [];
+    const ph = Math.max(0, pb.bottom - pb.top);
+    const raw: Array<{ level: (typeof ov.levels)[number]; y: number }> = [];
     for (const level of ov.levels) {
       const gy = priceToY(level.price, r.p0, r.p500, r.p1000);
       if (gy === null || gy < pb.top - 10 || gy > pb.bottom + 10) continue;
-      out.push({ level, y: gy - pb.top });
+      raw.push({ level, y: gy - pb.top });
     }
-    return out;
+    return layoutPinnedLevels(raw, ph, 18);
   });
 
   const walletOverlayTrades = createMemo(() => {
@@ -693,9 +695,15 @@ export default function WhaleChart(props: WhaleChartProps) {
                   }}
                 </For>
                 <For each={walletOverlayLevels()}>
-                  {({ level, y }) => {
+                  {({ level, y, labelY }) => {
                     const isLiq = level.kind === 'liq';
-                    const col = isLiq ? 'var(--alert, #eab308)' : level.side === 'long' ? 'var(--bull)' : 'var(--bear)';
+                    const col = isLiq ? 'var(--warn, #ffc247)' : level.side === 'long' ? 'var(--bull)' : 'var(--bear)';
+                    const badgeW = Math.min(148, Math.max(84, pw() - 12));
+                    // Place pinned wallet badges opposite `.wh-lvl-pill` (left when axis is right, right when axis is left)
+                    // so they never overlap regular wall/VWAP pills along the price axis.
+                    const badgeX = pb().axisLeft ? Math.max(4, pw() - badgeW - 6) : 6;
+                    const kindTag = isLiq ? 'LIQ' : level.side === 'long' ? 'L' : 'S';
+                    const txt = `★ ${level.trader.slice(0, 9)} ${kindTag} $${formatTurnover(level.notionalUsd)}`;
                     return (
                       <g>
                         <line
@@ -709,28 +717,18 @@ export default function WhaleChart(props: WhaleChartProps) {
                           opacity="0.92"
                         />
                         <rect
-                          x={pb().axisLeft ? 6 : Math.max(4, pw() - 154)}
-                          y={Math.max(2, y - 9)}
-                          width={148}
+                          x={badgeX}
+                          y={labelY}
+                          width={badgeW}
                           height={16}
                           rx={2}
                           fill="var(--surface)"
                           fill-opacity="0.92"
                           stroke={col}
                           stroke-width="1"
-                        >
-                          <title>
-                            {`Pinned Wallet · ${level.label} · $${formatTurnover(level.notionalUsd)} @ ${formatPrice(level.price, digits(level.price))}`}
-                          </title>
-                        </rect>
-                        <text
-                          x={pb().axisLeft ? 12 : Math.max(10, pw() - 148)}
-                          y={Math.max(13, y + 2.5)}
-                          font-size="9"
-                          font-weight="700"
-                          fill={col}
-                        >
-                          {`★ ${level.label.slice(0, 14)} $${formatTurnover(level.notionalUsd)}`}
+                        />
+                        <text x={badgeX + 5} y={labelY + 11.5} font-size="9" font-weight="700" fill={col}>
+                          {txt}
                         </text>
                       </g>
                     );
@@ -742,39 +740,39 @@ export default function WhaleChart(props: WhaleChartProps) {
                     const win = t.netPnlUsd >= 0;
                     const col = win ? 'var(--bull)' : 'var(--bear)';
                     const entryCol = t.side === 'long' ? 'var(--bull)' : 'var(--bear)';
-                    const dec = digits(t.entryPx);
                     const pnlTxt = `${win ? '+' : '-'}$${formatTurnover(Math.abs(t.netPnlUsd))}`;
-                    const tip = `#${t.id} ${t.side.toUpperCase()} ${t.coin} · Entry ${formatPrice(t.entryPx, dec)} → Exit ${formatPrice(t.exitPx, dec)} · ${pnlTxt} (${t.returnPct >= 0 ? '+' : ''}${t.returnPct.toFixed(1)}%) · ${t.exitReason.replaceAll('_', ' ')}`;
                     const tri =
                       t.side === 'long'
                         ? `${pt.x1},${pt.y1 - 5.5} ${pt.x1 - 4.5},${pt.y1 + 3.5} ${pt.x1 + 4.5},${pt.y1 + 3.5}`
                         : `${pt.x1},${pt.y1 + 5.5} ${pt.x1 - 4.5},${pt.y1 - 3.5} ${pt.x1 + 4.5},${pt.y1 - 3.5}`;
+                    const flipRight = pt.x2 > pw() - 64;
+                    const lblX = flipRight ? pt.x2 - 6 : pt.x2 + 5;
+                    const lblY = Math.min(Math.max(12, pt.y2 + 3), Math.max(12, ph() - 4));
                     return (
                       <g>
-                        <line
-                          x1={pt.x1}
-                          y1={pt.y1}
-                          x2={pt.x2}
-                          y2={pt.y2}
-                          stroke={col}
-                          stroke-width="1.5"
-                          stroke-dasharray="4 2"
-                          opacity="0.88"
-                        >
-                          <title>{tip}</title>
-                        </line>
+                        <Show when={pt.line}>
+                          {(seg) => (
+                            <line
+                              x1={seg().x1}
+                              y1={seg().y1}
+                              x2={seg().x2}
+                              y2={seg().y2}
+                              stroke={col}
+                              stroke-width="1.5"
+                              stroke-dasharray="4 2"
+                              opacity="0.88"
+                            />
+                          )}
+                        </Show>
                         <Show when={pt.entryVisible}>
-                          <polygon points={tri} fill={entryCol} stroke="var(--bg)" stroke-width="1">
-                            <title>{tip}</title>
-                          </polygon>
+                          <polygon points={tri} fill={entryCol} stroke="var(--bg)" stroke-width="1" />
                         </Show>
                         <Show when={pt.exitVisible}>
-                          <circle cx={pt.x2} cy={pt.y2} r="3.5" fill={col} stroke="var(--bg)" stroke-width="1">
-                            <title>{tip}</title>
-                          </circle>
+                          <circle cx={pt.x2} cy={pt.y2} r="3.5" fill={col} stroke="var(--bg)" stroke-width="1" />
                           <text
-                            x={pt.x2 + 5}
-                            y={pt.y2 + 3}
+                            x={lblX}
+                            y={lblY}
+                            text-anchor={flipRight ? 'end' : 'start'}
                             font-size="9"
                             font-weight="700"
                             fill={col}

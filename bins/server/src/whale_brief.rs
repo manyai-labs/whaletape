@@ -515,6 +515,7 @@ pub fn score_confluence(
     }
 
     // 10. Hyperliquid Smart Money Positioning & Recent Flips (score >= 55 wallets, HLP excluded)
+    // Score structural skew and fresh flips independently so opposing flows properly surface conflict.
     if let Some(ref sm) = extras.smart_money {
         let scale = coin_scale(coin);
         let min_ntl = 2_000_000.0 * scale;
@@ -524,37 +525,51 @@ pub fn score_confluence(
         let bull_flip = sm.recent_flips_long >= 1 && sm.recent_buy_changes_usd >= min_delta;
         let bear_skew = total >= min_ntl && sm.skew <= -0.45 && sm.short_wallets >= 2;
         let bear_flip = sm.recent_flips_short >= 1 && sm.recent_sell_changes_usd >= min_delta;
-        if bull_skew || bull_flip {
-            let pts = if bull_skew && bull_flip { 2 } else { 1 };
-            bull_pts += pts;
-            let flip_note = if sm.recent_flips_long > 0 {
-                format!(" · {} fresh long flip(s)", sm.recent_flips_long)
+        let signed_net = |net: f64| -> String {
+            if net >= 0.0 {
+                format!("+${}", format_turnover(net))
             } else {
-                String::new()
-            };
+                format!("-${}", format_turnover(net.abs()))
+            }
+        };
+        if bull_skew {
+            bull_pts += 1;
             bull_factors.push(format!(
-                "Smart Money Long skew ({:+.0}%, {}L vs {}S, +${} net, avg score {:.0}{flip_note})",
+                "Smart Money Long skew ({:+.0}%, {}L vs {}S, {} net, avg score {:.0})",
                 sm.skew * 100.0,
                 sm.long_wallets,
                 sm.short_wallets,
-                format_turnover(sm.net_usd.max(0.0)),
+                signed_net(sm.net_usd),
                 sm.avg_smart_score,
             ));
-        } else if bear_skew || bear_flip {
-            let pts = if bear_skew && bear_flip { 2 } else { 1 };
-            bear_pts += pts;
-            let flip_note = if sm.recent_flips_short > 0 {
-                format!(" · {} fresh short flip(s)", sm.recent_flips_short)
-            } else {
-                String::new()
-            };
+        }
+        if bull_flip {
+            bull_pts += 1;
+            bull_factors.push(format!(
+                "Smart Money fresh Long flip ({} wallet{}, +${} buy delta)",
+                sm.recent_flips_long,
+                if sm.recent_flips_long == 1 { "" } else { "s" },
+                format_turnover(sm.recent_buy_changes_usd),
+            ));
+        }
+        if bear_skew {
+            bear_pts += 1;
             bear_factors.push(format!(
-                "Smart Money Short skew ({:+.0}%, {}S vs {}L, -${} net, avg score {:.0}{flip_note})",
+                "Smart Money Short skew ({:+.0}%, {}S vs {}L, {} net, avg score {:.0})",
                 sm.skew * 100.0,
                 sm.short_wallets,
                 sm.long_wallets,
-                format_turnover(sm.net_usd.abs()),
+                signed_net(sm.net_usd),
                 sm.avg_smart_score,
+            ));
+        }
+        if bear_flip {
+            bear_pts += 1;
+            bear_factors.push(format!(
+                "Smart Money fresh Short flip ({} wallet{}, -${} sell delta)",
+                sm.recent_flips_short,
+                if sm.recent_flips_short == 1 { "" } else { "s" },
+                format_turnover(sm.recent_sell_changes_usd),
             ));
         }
     }
@@ -850,11 +865,27 @@ pub fn render_brief_markdown(brief: &Value) -> String {
         let su = sm.get("smartShortUsd").and_then(Value::as_f64).unwrap_or(0.0);
         let skew = sm.get("skew").and_then(Value::as_f64).unwrap_or(0.0) * 100.0;
         let avg_sc = sm.get("avgSmartScore").and_then(Value::as_f64).unwrap_or(0.0);
-        md.push_str(&format!(
-            "\n## Smart Money Positioning (Hyperliquid Score ≥55)\n- **Exposure:** Long `${}` ({lw} wallets) vs Short `${}` ({sw} wallets) · Skew `{skew:+.0}%` · Avg Score `{avg_sc:.0}`\n",
-            format_turnover(lu),
-            format_turnover(su),
-        ));
+        let fl = sm.get("recentFlipsLong").and_then(Value::as_u64).unwrap_or(0);
+        let fs = sm.get("recentFlipsShort").and_then(Value::as_u64).unwrap_or(0);
+        let buy_d = sm.get("recentBuyChangesUsd").and_then(Value::as_f64).unwrap_or(0.0);
+        let sell_d = sm.get("recentSellChangesUsd").and_then(Value::as_f64).unwrap_or(0.0);
+        if lu > 0.0 || su > 0.0 || fl > 0 || fs > 0 || buy_d > 0.0 || sell_d > 0.0 {
+            md.push_str("\n## Smart Money Positioning (Hyperliquid Score ≥55)\n");
+            if lu > 0.0 || su > 0.0 {
+                md.push_str(&format!(
+                    "- **Exposure:** Long `${}` ({lw} wallets) vs Short `${}` ({sw} wallets) · Skew `{skew:+.0}%` · Avg Score `{avg_sc:.0}`\n",
+                    format_turnover(lu),
+                    format_turnover(su),
+                ));
+            }
+            if fl > 0 || fs > 0 || buy_d > 0.0 || sell_d > 0.0 {
+                md.push_str(&format!(
+                    "- **Recent Activity:** Buy delta `+${}` · Sell delta `-${}` · Flips `{fl}L / {fs}S`\n",
+                    format_turnover(buy_d),
+                    format_turnover(sell_d),
+                ));
+            }
+        }
     }
 
     if let Some(ls) = brief["longShort"].as_object() {
@@ -1363,7 +1394,7 @@ fn parse_coin_arg(args: &Value, default_btc: bool) -> Result<Option<String>, Str
     }
 }
 
-async fn call_mcp_tool(state: &AppState, name: &str, args: &Value) -> Result<(String, Value), String> {
+async fn call_mcp_tool(state: &AppState, headers: &HeaderMap, name: &str, args: &Value) -> Result<(String, Value), String> {
     match name {
         "get_market_brief" => {
             let coin = parse_coin_arg(args, true)?.unwrap();
@@ -1624,7 +1655,15 @@ async fn call_mcp_tool(state: &AppState, name: &str, args: &Value) -> Result<(St
             Ok((serde_json::to_string_pretty(&res).unwrap_or_default(), res))
         }
         "get_wallet_shadow_strategies" => {
-            let res = crate::whale_wallet_shadow::mcp_shadow_summary(state).await;
+            let is_admin = crate::decisions::require_strict_admin_auth(state, headers, "read all wallet shadow strategies").is_ok();
+            let owner_filter = if is_admin {
+                None
+            } else {
+                let own = crate::api::owner(headers)
+                    .map_err(|_| "strict admin token or x-tradoor-owner header required to read wallet shadow strategies".to_string())?;
+                Some(own)
+            };
+            let res = crate::whale_wallet_shadow::mcp_shadow_summary(state, owner_filter.as_deref()).await;
             Ok((serde_json::to_string_pretty(&res).unwrap_or_default(), res))
         }
         other => Err(format!("unknown MCP tool: {other}")),
@@ -1684,7 +1723,7 @@ pub async fn mcp_rpc(
                 return rpc_err(id, -32602, "missing params.name");
             };
             let args = req.params.get("arguments").cloned().unwrap_or_else(|| json!({}));
-            match call_mcp_tool(&state, name, &args).await {
+            match call_mcp_tool(&state, &headers, name, &args).await {
                 Ok((text, structured)) => rpc_ok(
                     id,
                     json!({
@@ -1819,8 +1858,31 @@ mod tests {
         assert!(squeeze.bullish_factors.iter().any(|f| f.contains("Funding crowded short")));
         assert!(squeeze.bullish_factors.iter().any(|f| f.contains("Standing Liq Magnet above")));
         assert!(squeeze.bullish_factors.iter().any(|f| f.contains("Smart Money Long skew")));
+        assert!(squeeze.bullish_factors.iter().any(|f| f.contains("Smart Money fresh Long flip")));
         assert!(squeeze.key_levels.iter().any(|l| l.kind == "liq_cluster_short"));
         assert!(squeeze.key_levels.iter().any(|l| l.kind == "oi_buildup_zone"));
+
+        // Verify opposing Smart Money Short skew + fresh Long flip records BOTH sides without dropping skew.
+        let opposed = MicrostructureExtras {
+            smart_money: Some(crate::whale_hyperliquid::SmartMoneyCoinSummary {
+                coin: "BTC".into(),
+                smart_long_usd: 500_000.0,
+                smart_short_usd: 10_000_000.0,
+                net_usd: -9_500_000.0,
+                long_wallets: 1,
+                short_wallets: 3,
+                avg_smart_score: 76.0,
+                skew: -0.90,
+                recent_buy_changes_usd: 800_000.0,
+                recent_sell_changes_usd: 0.0,
+                recent_flips_long: 1,
+                recent_flips_short: 0,
+            }),
+            ..Default::default()
+        };
+        let split = score_confluence("BTC", Some(95_100.0), &json!({}), &json!({}), &json!({}), &OnchainSummary1h::default(), &liqs, &opposed);
+        assert!(split.bullish_factors.iter().any(|f| f.contains("fresh Long flip")));
+        assert!(split.bearish_factors.iter().any(|f| f.contains("Short skew") && f.contains("-$9.5M net")));
 
         // Conflicted regime: bullish TWAP (+2) vs bearish perp whale anomaly (-2) + short buildup (-1) -> score -1, both sides >= 2 -> conflicted!
         let conflict_sig = json!({ "slicers": signals["slicers"], "coincidences": [], "icebergs": [], "walls": [] });

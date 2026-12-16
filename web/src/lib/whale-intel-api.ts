@@ -3,6 +3,7 @@
 
 import { catalog, json as apiJson } from './api';
 import { isMarket } from './markets';
+import { canonicalCoin } from './whale-coin';
 import type {
   LeaderboardSort,
   LeaderboardWindow,
@@ -25,10 +26,10 @@ export function shortWallet(addr: string): string {
   return `${s.slice(0, 6)}…${s.slice(-4)}`;
 }
 
-/** Resolve a canonical coin ticker (e.g. BTC, HYPE, PURR) to a real listed market in the catalog,
+/** Resolve a canonical coin ticker (e.g. BTC, HYPE, kPEPE -> 1000PEPE) to a real listed market in the catalog,
  *  preferring Binance Perp when listed and falling back cleanly to Hyperliquid Perp or any perp/spot match. */
 export async function resolveCoinMarket(coin: string): Promise<string | null> {
-  const upper = coin.trim().toUpperCase();
+  const upper = canonicalCoin(coin);
   if (!upper) return null;
   const bin = `binance-perp:${upper}USDT`;
   const hl = `hyperliquid-perp:${upper}USD`;
@@ -36,9 +37,9 @@ export async function resolveCoinMarket(coin: string): Promise<string | null> {
     const cat = await catalog();
     if (cat.byMarket.has(bin)) return bin;
     if (cat.byMarket.has(hl)) return hl;
-    const anyPerp = cat.products.find((p) => p.kind === 'perp' && p.base.toUpperCase() === upper);
+    const anyPerp = cat.products.find((p) => p.kind === 'perp' && canonicalCoin(p.base) === upper);
     if (anyPerp) return anyPerp.market;
-    const anySpot = cat.products.find((p) => p.base.toUpperCase() === upper);
+    const anySpot = cat.products.find((p) => canonicalCoin(p.base) === upper);
     if (anySpot) return anySpot.market;
   } catch {
     // Offline fallback: prefer Hyperliquid for HL-originated views

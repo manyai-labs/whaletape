@@ -530,14 +530,44 @@ fn format_multi_venue_rows(
 /// across Hyperliquid, Lighter, GMX v2, Drift (Solana), and on-chain flows.
 async fn whale_leaderboard_multi(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Query(q): Query<MultiLeaderboardQuery>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    let hours = q.hours.unwrap_or(168).clamp(1, 24 * 30);
+    let client_key = limits::client(&headers).unwrap_or_else(|| "local".to_string());
+    if !state.limits.take(limits::LONG_SHORT, &client_key) {
+        return Err(ApiError(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many multi-venue leaderboard requests; wait a moment".into(),
+        ));
+    }
+    let hours = q.hours.unwrap_or(168).clamp(1, 168);
     let venue_filter = sanitize_venue_filter(q.venue.as_deref());
     let limit = q.limit.unwrap_or(50).clamp(1, 100);
     let now = tradoor_store::now_ms();
     let since = now - hours * 3_600_000;
     let hlp = whale_hyperliquid::HLP_VAULT_ADDRESS;
+    let hl_meta = state
+        .hl_whales
+        .as_ref()
+        .map(|h| h.smart_meta_map())
+        .unwrap_or_default();
+    let q_low = q
+        .q
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+    let q_like: Option<String> = q_low.as_ref().map(|s| {
+        let esc = s.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_");
+        format!("%{esc}%")
+    });
+    let matched_hl_addrs: Vec<String> = match q_low.as_deref() {
+        Some(needle) => hl_meta
+            .iter()
+            .filter(|(_, (_, lbl))| lbl.as_deref().is_some_and(|n| n.to_ascii_lowercase().contains(needle)))
+            .map(|(addr, _)| addr.clone())
+            .collect(),
+        None => Vec::new(),
+    };
 
     let client = state.pool.get().await?;
     let raw_pg = client
@@ -549,6 +579,13 @@ async fn whale_leaderboard_multi(
                    AND at >= $1
                    AND LOWER(wallet) <> $3
                    AND ($2::text IS NULL OR venue = $2)
+                   AND (
+                       $4::text IS NULL
+                       OR LOWER(wallet) LIKE $4 ESCAPE '\\'
+                       OR LOWER(venue) LIKE $4 ESCAPE '\\'
+                       OR LOWER(coin) LIKE $4 ESCAPE '\\'
+                       OR LOWER(wallet) = ANY($5)
+                   )
              ),
              coin_totals AS (
                  SELECT wallet, venue, coin, SUM(usd) AS coin_usd,
@@ -583,7 +620,7 @@ async fn whale_leaderboard_multi(
              LEFT JOIN coin_totals ct ON ct.wallet = a.wallet AND ct.venue = a.venue AND ct.rn = 1
              ORDER BY a.total_usd DESC, a.events DESC, a.wallet ASC
              LIMIT 250",
-            &[&since, &venue_filter, &hlp],
+            &[&since, &venue_filter, &hlp, &q_like, &matched_hl_addrs],
         )
         .await?;
     let venue_pg = client
@@ -622,11 +659,6 @@ async fn whale_leaderboard_multi(
             })
         })
         .collect();
-    let hl_meta = state
-        .hl_whales
-        .as_ref()
-        .map(|h| h.smart_meta_map())
-        .unwrap_or_default();
     let rows = format_multi_venue_rows(raw_rows, &hl_meta, q.q.as_deref(), limit);
     Ok(Json(json!({
         "updatedAt": now,

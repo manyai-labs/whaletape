@@ -137,12 +137,29 @@ function EquityCurveSvg(props: { curve: readonly EquityPoint[]; initialCapital: 
               stroke="var(--border)"
               stroke-dasharray="3 3"
               stroke-width="1"
+              vector-effect="non-scaling-stroke"
             />
             <path d={g().area} fill={g().bull ? 'var(--bull)' : 'var(--bear)'} fill-opacity="0.10" />
             <Show when={g().benchLine}>
-              {(bl) => <path d={bl()} fill="none" stroke="var(--dim)" stroke-width="1.3" stroke-dasharray="4 3" opacity="0.75" />}
+              {(bl) => (
+                <path
+                  d={bl()}
+                  fill="none"
+                  stroke="var(--dim)"
+                  stroke-width="1.3"
+                  stroke-dasharray="4 3"
+                  opacity="0.75"
+                  vector-effect="non-scaling-stroke"
+                />
+              )}
             </Show>
-            <path d={g().eqLine} fill="none" stroke={g().bull ? 'var(--bull)' : 'var(--bear)'} stroke-width="2" />
+            <path
+              d={g().eqLine}
+              fill="none"
+              stroke={g().bull ? 'var(--bull)' : 'var(--bear)'}
+              stroke-width="2"
+              vector-effect="non-scaling-stroke"
+            />
           </svg>
         </div>
       )}
@@ -170,20 +187,49 @@ export default function WalletBacktestView(props: WalletBacktestViewProps) {
   // Live Forward Shadow Strategies state
   const [shadows, setShadows] = createSignal<ShadowStrategySummary[]>([]);
   const [shadowBusy, setShadowBusy] = createSignal(false);
+  const [shadowMutating, setShadowMutating] = createSignal<Set<number>>(new Set());
   const [expandedShadow, setExpandedShadow] = createSignal<number | null>(null);
   const [shadowTrades, setShadowTrades] = createSignal<Record<number, ShadowTradeItem[]>>({});
   const [shadowTradesLoading, setShadowTradesLoading] = createSignal<number | null>(null);
+  const [shadowTradesErr, setShadowTradesErr] = createSignal<Record<number, string>>({});
+  const [plottedOverlayId, setPlottedOverlayId] = createSignal<string | null>(null);
 
   let disposed = false;
   let fetchSeq = 0;
+  let shadowSeq = 0;
+  let shadowTradesSeq = 0;
   onCleanup(() => {
     disposed = true;
   });
 
+  const loadExpandedShadowTrades = async (id: number) => {
+    const seq = ++shadowTradesSeq;
+    try {
+      const resp = await fetchShadowTrades(id);
+      if (disposed || seq !== shadowTradesSeq) return;
+      setShadowTrades((prev) => ({ ...prev, [id]: resp.trades }));
+      setShadowTradesErr((prev) => {
+        if (!(id in prev)) return prev;
+        const next = { ...prev };
+        delete next[id];
+        return next;
+      });
+    } catch (e) {
+      if (disposed || seq !== shadowTradesSeq) return;
+      setShadowTradesErr((prev) => ({ ...prev, [id]: e instanceof Error ? e.message : 'Failed to load shadow trades' }));
+    }
+  };
+
   const loadShadows = async () => {
+    const seq = ++shadowSeq;
     try {
       const resp = await fetchShadowStrategies();
-      if (!disposed) setShadows(resp.strategies);
+      if (disposed || seq !== shadowSeq) return;
+      setShadows(resp.strategies);
+      const exp = expandedShadow();
+      if (exp !== null && resp.strategies.some((s) => s.id === exp)) {
+        void loadExpandedShadowTrades(exp);
+      }
     } catch {
       // Offline or uninitialized
     }
@@ -193,6 +239,7 @@ export default function WalletBacktestView(props: WalletBacktestViewProps) {
     const items = basket();
     if (items.length === 0 || shadowBusy()) return;
     setShadowBusy(true);
+    shadowSeq++;
     try {
       const c = cfg();
       const firstLbl = items[0]?.label || shortWallet(items[0]!.wallet);
@@ -201,7 +248,12 @@ export default function WalletBacktestView(props: WalletBacktestViewProps) {
           ? `${c.mode === 'inverse' ? 'Inverse ' : ''}${firstLbl}`
           : `${c.mode === 'inverse' ? 'Inverse ' : ''}${firstLbl} +${items.length - 1}`;
       const sizing: 'fixed_pct' | 'fixed_usd' = c.sizing === 'fixed_usd' ? 'fixed_usd' : 'fixed_pct';
-      const sizeValue = c.sizing === 'proportional' ? 20 : c.sizeValue;
+      const sizeValue =
+        c.sizing === 'proportional'
+          ? 20
+          : sizing === 'fixed_pct'
+            ? Math.min(100, Math.max(1, c.sizeValue))
+            : Math.max(10, c.sizeValue);
       const created = await createShadowStrategy({
         name,
         wallets: items.map((w) => w.wallet),
@@ -218,6 +270,7 @@ export default function WalletBacktestView(props: WalletBacktestViewProps) {
         initialCapital: c.initialCapital,
       });
       if (disposed) return;
+      shadowSeq++;
       setShadows((prev) => [created, ...prev.filter((s) => s.id !== created.id)]);
       toast({
         tone: 'info',
@@ -237,42 +290,65 @@ export default function WalletBacktestView(props: WalletBacktestViewProps) {
   };
 
   const toggleShadowActive = async (strat: ShadowStrategySummary) => {
+    if (shadowMutating().has(strat.id)) return;
+    const nextActive = !strat.active;
+    setShadowMutating((prev) => new Set([...prev, strat.id]));
+    shadowSeq++;
     try {
-      await patchShadowStrategy(strat.id, { active: !strat.active });
+      await patchShadowStrategy(strat.id, { active: nextActive });
       if (disposed) return;
-      setShadows((prev) => prev.map((s) => (s.id === strat.id ? { ...s, active: !strat.active } : s)));
+      shadowSeq++;
+      setShadows((prev) => prev.map((s) => (s.id === strat.id ? { ...s, active: nextActive } : s)));
     } catch (e) {
       if (!disposed) {
         toast({ tone: 'warn', title: 'Update failed', body: e instanceof Error ? e.message : 'Could not update strategy' });
+      }
+    } finally {
+      if (!disposed) {
+        setShadowMutating((prev) => {
+          const next = new Set(prev);
+          next.delete(strat.id);
+          return next;
+        });
       }
     }
   };
 
   const removeShadow = async (id: number) => {
+    if (shadowMutating().has(id)) return;
+    setShadowMutating((prev) => new Set([...prev, id]));
+    shadowSeq++;
     try {
       await deleteShadowStrategy(id);
       if (disposed) return;
+      shadowSeq++;
       setShadows((prev) => prev.filter((s) => s.id !== id));
       if (expandedShadow() === id) setExpandedShadow(null);
     } catch (e) {
       if (!disposed) {
         toast({ tone: 'warn', title: 'Delete failed', body: e instanceof Error ? e.message : 'Could not delete strategy' });
       }
+    } finally {
+      if (!disposed) {
+        setShadowMutating((prev) => {
+          const next = new Set(prev);
+          next.delete(id);
+          return next;
+        });
+      }
     }
   };
 
   const toggleExpandShadow = async (id: number) => {
     if (expandedShadow() === id) {
+      shadowTradesSeq++;
       setExpandedShadow(null);
       return;
     }
     setExpandedShadow(id);
     setShadowTradesLoading(id);
     try {
-      const resp = await fetchShadowTrades(id);
-      if (!disposed) setShadowTrades((prev) => ({ ...prev, [id]: resp.trades }));
-    } catch {
-      // ignore
+      await loadExpandedShadowTrades(id);
     } finally {
       if (!disposed && shadowTradesLoading() === id) setShadowTradesLoading(null);
     }
@@ -398,14 +474,19 @@ export default function WalletBacktestView(props: WalletBacktestViewProps) {
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
 
-  const plotOnChart = () => {
-    const rep = report();
-    if (!rep || rep.trades.length === 0) return;
+  const buildCurrentOverlay = (rep: WalletBacktestReport, idOverride?: string) => {
     const items = basket();
     const firstLbl = items[0]?.label || (items[0] ? shortWallet(items[0].wallet) : 'Wallet');
     const title =
       items.length > 1 ? `${firstLbl} +${items.length - 1} (${cfg().mode})` : `${firstLbl} (${cfg().mode})`;
-    const ov = buildBacktestOverlay(title, rep.trades);
+    return buildBacktestOverlay(title, rep.trades, undefined, idOverride);
+  };
+
+  const plotOnChart = () => {
+    const rep = report();
+    if (!rep || rep.trades.length === 0) return;
+    const ov = buildCurrentOverlay(rep);
+    setPlottedOverlayId(ov.id);
     setWalletChartOverlay(ov);
     if (props.onPlotOverlay) {
       props.onPlotOverlay(ov);
@@ -418,6 +499,21 @@ export default function WalletBacktestView(props: WalletBacktestViewProps) {
       body: `Showing ${ov.trades.length} simulated trades${ov.focusCoin ? ` (focused on ${ov.focusCoin})` : ''}.`,
     });
   };
+
+  // Keep plotted backtest overlay live-synced when user tweaks parameters locally!
+  createEffect(() => {
+    const rep = report();
+    const activeId = plottedOverlayId();
+    if (!activeId) return;
+    const cur = untrack(() => walletChartOverlay());
+    if (!cur || cur.id !== activeId) return;
+    if (!rep || rep.trades.length === 0) {
+      clearWalletChartOverlay();
+      setPlottedOverlayId(null);
+      return;
+    }
+    setWalletChartOverlay(buildCurrentOverlay(rep, activeId));
+  });
 
   return (
     <div class="wbt-wrap" classList={{ compact: props.compact }}>
@@ -900,16 +996,38 @@ export default function WalletBacktestView(props: WalletBacktestViewProps) {
                   {(st) => {
                     const isOpen = () => expandedShadow() === st.id;
                     const trades = () => shadowTrades()[st.id] ?? [];
+                    const trErr = () => shadowTradesErr()[st.id];
+                    const busy = () => shadowMutating().has(st.id);
                     return (
                       <>
                         <tr class="clickable" onClick={() => void toggleExpandShadow(st.id)}>
                           <td>
-                            <div style={{ 'font-weight': '600' }}>{st.name}</div>
-                            <div class="dim" style={{ 'font-size': '.6rem' }}>
-                              {st.mode.toUpperCase()} · {st.wallets.length}w · {st.leverage}×
-                              {st.stopLossPct ? ` · SL ${st.stopLossPct}%` : ''}
-                              {st.takeProfitPct ? ` · TP ${st.takeProfitPct}%` : ''}
-                            </div>
+                            <button
+                              type="button"
+                              aria-expanded={isOpen()}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                void toggleExpandShadow(st.id);
+                              }}
+                              style={{
+                                border: '0',
+                                background: 'transparent',
+                                color: 'inherit',
+                                padding: '0',
+                                'text-align': 'left',
+                                cursor: 'pointer',
+                              }}
+                            >
+                              <div style={{ 'font-weight': '600' }}>
+                                {isOpen() ? '▾ ' : '▸ '}
+                                {st.name}
+                              </div>
+                              <div class="dim" style={{ 'font-size': '.6rem' }}>
+                                {st.mode.toUpperCase()} · {st.wallets.length}w · {st.leverage}×
+                                {st.stopLossPct ? ` · SL ${st.stopLossPct}%` : ''}
+                                {st.takeProfitPct ? ` · TP ${st.takeProfitPct}%` : ''}
+                              </div>
+                            </button>
                           </td>
                           <td>
                             <span class="wi-badge" classList={{ bull: st.active, dim: !st.active }}>
@@ -939,10 +1057,15 @@ export default function WalletBacktestView(props: WalletBacktestViewProps) {
                           </td>
                           <td class="r" onClick={(e) => e.stopPropagation()}>
                             <span style={{ display: 'inline-flex', gap: '4px' }}>
-                              <button class="wi-btn xs" onClick={() => void toggleShadowActive(st)}>
+                              <button class="wi-btn xs" disabled={busy()} onClick={() => void toggleShadowActive(st)}>
                                 {st.active ? 'Pause' : 'Resume'}
                               </button>
-                              <button class="wi-btn xs" onClick={() => void removeShadow(st.id)} aria-label="Delete shadow strategy">
+                              <button
+                                class="wi-btn xs"
+                                disabled={busy()}
+                                onClick={() => void removeShadow(st.id)}
+                                aria-label="Delete shadow strategy"
+                              >
                                 <Icon name="close" size={10} />
                               </button>
                             </span>
@@ -955,12 +1078,15 @@ export default function WalletBacktestView(props: WalletBacktestViewProps) {
                                 when={shadowTradesLoading() !== st.id}
                                 fallback={<div class="dim">Loading shadow trades…</div>}
                               >
+                                <Show when={trErr()}>{(err) => <div class="wi-err">{err()}</div>}</Show>
                                 <Show
                                   when={trades().length > 0}
                                   fallback={
-                                    <div class="dim">
-                                      Waiting for live Hyperliquid basket signals ({st.wallets.map(shortWallet).join(', ')}) — evaluated every 30s.
-                                    </div>
+                                    <Show when={!trErr()}>
+                                      <div class="dim">
+                                        Waiting for live Hyperliquid basket signals ({st.wallets.map(shortWallet).join(', ')}) — evaluated every 30s.
+                                      </div>
+                                    </Show>
                                   }
                                 >
                                   <table class="wi-table num" style={{ 'font-size': '.65rem' }}>

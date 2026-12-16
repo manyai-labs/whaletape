@@ -803,6 +803,7 @@ struct TrackerState {
     hlp: Option<HlpSummary>,
     leaderboard: Vec<SmartWalletEntry>,
     leaderboard_updated_at: i64,
+    last_mark_px: HashMap<String, (f64, i64)>,
     recent_changes: VecDeque<WhaleEventRow>,
     updated_at: i64,
     seq: u64,
@@ -815,6 +816,7 @@ impl TrackerState {
             hlp: None,
             leaderboard: Vec::new(),
             leaderboard_updated_at: 0,
+            last_mark_px: HashMap::new(),
             recent_changes: VecDeque::with_capacity(MAX_RECENT_CHANGES),
             updated_at: 0,
             seq: 0,
@@ -1197,6 +1199,11 @@ impl TrackerState {
         w.last_polled_ms = now;
         if snap.account_value > 0.0 || !w.has_baseline {
             w.account_value = snap.account_value;
+        }
+        for (c, p) in &snap.positions {
+            if p.mark_px.is_finite() && p.mark_px > 0.0 {
+                self.last_mark_px.insert(c.clone(), (p.mark_px, now));
+            }
         }
         self.updated_at = self.updated_at.max(now);
 
@@ -1612,14 +1619,17 @@ impl TrackerState {
 
     /// Aggregate directional positioning & recent flips of top Smart Money wallets on `coin`
     /// (excluding HLP vault market-making inventory) for Pillar 10 of `whale_brief::score_confluence`.
+    /// Requires the leaderboard to be hydrated and strictly enforces `smart_score >= 55.0`.
     fn smart_money_summary(&self, raw_coin: &str, window_min: i64, now: i64) -> Option<SmartMoneyCoinSummary> {
+        if self.leaderboard.is_empty() {
+            return None;
+        }
         let coin = canonical_coin(raw_coin);
         let score_by_addr: HashMap<&str, f64> = self
             .leaderboard
             .iter()
             .map(|e| (e.address.as_str(), e.smart_score))
             .collect();
-        let has_lb = !score_by_addr.is_empty();
 
         let mut smart_long_usd = 0.0f64;
         let mut smart_short_usd = 0.0f64;
@@ -1632,10 +1642,9 @@ impl TrackerState {
             if w.address == HLP_VAULT_ADDRESS {
                 continue;
             }
-            let score_opt = score_by_addr.get(w.address.as_str()).copied();
-            if has_lb && !w.watched && score_opt.is_none_or(|s| s < 55.0) {
+            let Some(sc) = score_by_addr.get(w.address.as_str()).copied().filter(|&s| s >= 55.0) else {
                 continue;
-            }
+            };
             let Some(p) = w.positions.get(&coin) else { continue };
             if p.notional_usd < MIN_POSITION_USD {
                 continue;
@@ -1647,10 +1656,8 @@ impl TrackerState {
                 smart_short_usd += p.notional_usd;
                 short_wallets += 1;
             }
-            if let Some(sc) = score_opt {
-                score_sum += sc;
-                scored_n += 1;
-            }
+            score_sum += sc;
+            scored_n += 1;
         }
 
         let cutoff = now.saturating_sub(window_min.clamp(1, 1_440) * 60_000);
@@ -1667,8 +1674,7 @@ impl TrackerState {
             if addr == HLP_VAULT_ADDRESS {
                 continue;
             }
-            let is_watched = self.wallets.get(addr).is_some_and(|w| w.watched);
-            if has_lb && !is_watched && score_by_addr.get(addr).copied().is_none_or(|s| s < 55.0) {
+            if score_by_addr.get(addr).copied().is_none_or(|s| s < 55.0) {
                 continue;
             }
             if ev.side == "buy" {
@@ -1677,9 +1683,9 @@ impl TrackerState {
                 recent_sell_changes_usd += ev.usd;
             }
             if let Some(lbl) = ev.label.as_deref() {
-                if lbl.contains("Flipped Long") {
+                if lbl.contains(" Flipped Long $") {
                     recent_flips_long += 1;
-                } else if lbl.contains("Flipped Short") {
+                } else if lbl.contains(" Flipped Short $") {
                     recent_flips_short += 1;
                 }
             }
@@ -1874,16 +1880,57 @@ impl HyperliquidWhales {
             .unwrap_or_default()
     }
 
-    /// Best-effort latest Hyperliquid mark price for `coin` across tracked positions.
-    pub fn latest_mark_px(&self, raw_coin: &str) -> Option<f64> {
+    /// Best-effort latest Hyperliquid mark price for `coin` across active tracked positions
+    /// and recently observed clearinghouse mark snapshots (within `max_age_ms`).
+    pub fn latest_mark_px(&self, raw_coin: &str, max_age_ms: i64) -> Option<f64> {
         let coin = canonical_coin(raw_coin);
+        let now = now_ms();
         let state = self.state.lock().ok()?;
-        state
+        if let Some(px) = state
             .wallets
             .values()
             .filter_map(|w| w.positions.get(&coin))
             .map(|p| p.mark_px)
             .find(|px| px.is_finite() && *px > 0.0)
+        {
+            return Some(px);
+        }
+        state
+            .last_mark_px
+            .get(&coin)
+            .filter(|(px, at)| px.is_finite() && *px > 0.0 && now.saturating_sub(*at) <= max_age_ms)
+            .map(|(px, _)| *px)
+    }
+
+    /// On-demand keyless `allMids` lookup from Hyperliquid `/info` for accurate shadow trade exits
+    /// when a closed coin has no active tracked position or watched L2 price feed.
+    pub async fn fetch_all_mids(&self) -> HashMap<String, f64> {
+        let req = json!({ "type": "allMids" });
+        let Ok(val) = self.post_info(&req).await else {
+            return HashMap::new();
+        };
+        let Some(obj) = val.as_object() else {
+            return HashMap::new();
+        };
+        let now = now_ms();
+        let mut out = HashMap::with_capacity(obj.len());
+        for (raw_coin, v) in obj {
+            let coin = canonical_coin(raw_coin);
+            if coin.is_empty() {
+                continue;
+            }
+            if let Some(px) = parse_pos_f64(v).filter(|p| p.is_finite() && *p > 0.0) {
+                out.insert(coin, px);
+            }
+        }
+        if !out.is_empty() {
+            if let Ok(mut state) = self.state.lock() {
+                for (c, px) in &out {
+                    state.last_mark_px.insert(c.clone(), (*px, now));
+                }
+            }
+        }
+        out
     }
 
     /// Smart Money directional consensus & recent flips on `coin` (Pillar 10 of confluence scorer).

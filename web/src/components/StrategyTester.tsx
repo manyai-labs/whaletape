@@ -9,7 +9,6 @@
 import { createMemo, createSignal, For, Match, onCleanup, Show, Switch } from 'solid-js';
 import { lazy } from '../lib/lazy';
 import { resolveCoinMarket } from '../lib/whale-intel-api';
-import { patchPanel, targetChart } from '../workspace/store';
 import type { PoolData } from '../engine/backtest-worker';
 import type { BacktestResult, StrategyRun } from '../engine/protocol';
 import { barOf, money, pct, ratio, REASONS, shareOf, span, statsOf, tradesCsv, tradesOf, venueFees, type Stats, type TradeRow } from '../lib/backtest';
@@ -44,6 +43,7 @@ export interface TesterProps {
   onClose(): void;
   onShowSpan(from: number, to: number): void;
   onOpenMarket(market: string): void;
+  onEnableWhales?: () => void;
   /** Docked beside the chart rather than under it. */
   beside: boolean;
 }
@@ -95,7 +95,30 @@ export function StrategyTester(props: TesterProps) {
     window.removeEventListener('pointermove', drag);
     window.removeEventListener('pointerup', stop);
   };
-  onCleanup(stop);
+  let jumpSeq = 0;
+  let jumpTimer: ReturnType<typeof setTimeout> | undefined;
+  const jumpChart = (coin: string, fromMs?: number, toMs?: number) => {
+    const seq = ++jumpSeq;
+    clearTimeout(jumpTimer);
+    void resolveCoinMarket(coin).then((mkt) => {
+      if (seq !== jumpSeq) return;
+      const switched = Boolean(mkt && mkt !== props.market);
+      if (switched && mkt) props.onOpenMarket(mkt);
+      if (fromMs !== undefined && toMs !== undefined) {
+        const pad = Math.max((toMs - fromMs) * 0.25, 30 * 60_000);
+        const go = () => {
+          if (seq === jumpSeq) props.onShowSpan(fromMs - pad, toMs + pad);
+        };
+        if (switched) jumpTimer = setTimeout(go, 450);
+        else go();
+      }
+    });
+  };
+  onCleanup(() => {
+    jumpSeq++;
+    clearTimeout(jumpTimer);
+    stop();
+  });
 
   const share = async () => {
     const s = props.state;
@@ -191,33 +214,11 @@ export function StrategyTester(props: TesterProps) {
           <div class="bt-body">
             <WalletBacktestView
               compact
-              onJumpChart={(coin, fromMs, toMs) => {
-                void resolveCoinMarket(coin).then((mkt) => {
-                  const switched = Boolean(mkt && mkt !== props.market);
-                  if (switched && mkt) props.onOpenMarket(mkt);
-                  const pad = Math.max((toMs - fromMs) * 0.25, 30 * 60_000);
-                  const go = () => props.onShowSpan(fromMs - pad, toMs + pad);
-                  if (switched) setTimeout(go, 450);
-                  else go();
-                });
-              }}
+              onJumpChart={(coin, fromMs, toMs) => jumpChart(coin, fromMs, toMs)}
               onPlotOverlay={(ov) => {
-                const ch = targetChart();
-                if (ch && ch.type === 'chart' && !ch.whales) {
-                  patchPanel(ch.id, { whales: true });
-                }
+                props.onEnableWhales?.();
                 if (ov.focusCoin) {
-                  void resolveCoinMarket(ov.focusCoin).then((mkt) => {
-                    const switched = Boolean(mkt && mkt !== props.market);
-                    if (switched && mkt) props.onOpenMarket(mkt);
-                    if (ov.focusSpan) {
-                      const [fromMs, toMs] = ov.focusSpan;
-                      const pad = Math.max((toMs - fromMs) * 0.25, 30 * 60_000);
-                      const go = () => props.onShowSpan(fromMs - pad, toMs + pad);
-                      if (switched) setTimeout(go, 450);
-                      else go();
-                    }
-                  });
+                  jumpChart(ov.focusCoin, ov.focusSpan?.[0], ov.focusSpan?.[1]);
                 }
               }}
             />

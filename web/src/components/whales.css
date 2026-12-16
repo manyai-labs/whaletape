@@ -203,9 +203,9 @@
 .wh-lvl-pill.on .wh-lvl-val { color: var(--text); }
 .wh-wov-chip {
   position: absolute;
-  top: 6px;
+  bottom: 8px;
   left: 8px;
-  z-index: 3;
+  z-index: 6;
   pointer-events: auto;
   display: inline-flex;
   align-items: center;

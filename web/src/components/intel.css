@@ -595,6 +595,10 @@
   color: var(--bull);
 }
 
+.wi-badge.dim {
+  color: var(--muted, var(--text));
+}
+
 .mv-row {
   display: grid;
   grid-template-columns: 30px minmax(120px, 1.5fr) minmax(88px, .9fr) minmax(82px, .9fr) auto;

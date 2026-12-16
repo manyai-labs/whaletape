@@ -6,6 +6,7 @@
 //! with honest entry/exit slippage + taker fees and grades realized & unrealized PnL / R-multiples.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use axum::extract::{Path, State};
@@ -21,9 +22,25 @@ use crate::whale_wallet_watch::sanitize_watch_label;
 
 pub const MAX_SHADOW_STRATEGIES_PER_OWNER: i64 = 5;
 pub const MAX_SHADOW_WALLETS: usize = 5;
+const MAX_GLOBAL_SHADOW_WALLETS: usize = 24;
 const MAX_OPEN_SHADOW_TRADES: usize = 6;
 const TICK_INTERVAL: Duration = Duration::from_secs(30);
 const INITIAL_DELAY: Duration = Duration::from_secs(15);
+const MARK_MAX_AGE_MS: i64 = 5 * 60_000;
+
+static PIN_SYNC_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+
+fn pin_sync_lock() -> &'static tokio::sync::Mutex<()> {
+    PIN_SYNC_LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct ClosedTradeStats {
+    closed_n: usize,
+    wins: usize,
+    realized_pnl: f64,
+    total_r: f64,
+}
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -155,9 +172,9 @@ pub fn evaluate_open_trade_exit(
     }
     let dir: f64 = if trade.side == "long" { 1.0 } else { -1.0 };
     let cur_dir: i8 = if trade.side == "long" { 1 } else { -1 };
-    let lev = leverage.clamp(1.0, 20.0);
-    let slip = slip_bps.clamp(0.0, 200.0) / 10_000.0;
-    let fee_rate = fee_bps.clamp(0.0, 100.0) / 10_000.0;
+    let lev = if leverage.is_finite() { leverage.clamp(1.0, 20.0) } else { 2.0 };
+    let slip = if slip_bps.is_finite() { slip_bps.clamp(0.0, 200.0) } else { 5.0 } / 10_000.0;
+    let fee_rate = if fee_bps.is_finite() { fee_bps.clamp(0.0, 100.0) } else { 4.5 } / 10_000.0;
 
     let liq_px = if cur_dir > 0 {
         trade.entry_px * (1.0 - 0.9 / lev)
@@ -179,7 +196,8 @@ pub fn evaluate_open_trade_exit(
             if cur_dir > 0 {
                 trade.entry_px * (1.0 + pct / 100.0)
             } else {
-                trade.entry_px * (1.0 - pct / 100.0)
+                // Shorts cannot profit more than ~95% move toward 0; keep TP strictly positive.
+                trade.entry_px * (1.0 - (pct / 100.0).min(0.95))
             }
         });
 
@@ -187,7 +205,9 @@ pub fn evaluate_open_trade_exit(
         if (cur_dir > 0 && mark_px <= liq_px) || (cur_dir < 0 && mark_px >= liq_px) {
             (liq_px.max(1e-9), false, "liquidation")
         } else if let Some(sl) = sl_px.filter(|&s| (cur_dir > 0 && mark_px <= s) || (cur_dir < 0 && mark_px >= s)) {
-            (sl, true, "stop_loss")
+            // Honest live gap-through SL fill: execute at the worse of sl_px and observed mark_px.
+            let fill = if cur_dir > 0 { sl.min(mark_px) } else { sl.max(mark_px) };
+            (fill.max(1e-9), true, "stop_loss")
         } else if let Some(tp) = tp_px.filter(|&t| (cur_dir > 0 && mark_px >= t) || (cur_dir < 0 && mark_px <= t)) {
             (tp, false, "take_profit")
         } else if target_dir != cur_dir {
@@ -244,6 +264,35 @@ fn unrealized_pnl_of(trade: &ShadowTradeRow, mark_px: f64) -> f64 {
     ((mark_px - trade.entry_px) * qty * dir - trade.fees_usd).max(-trade.margin_usd)
 }
 
+/// Release `stopped_dir` suppression once a baselined basket flattens or flips away from the stopped direction.
+fn reconcile_stopped_dirs(
+    stopped_dir: &mut HashMap<(i64, String), i8>,
+    strat_id: i64,
+    consensus: &HashMap<String, (i8, f64, Vec<String>)>,
+) {
+    stopped_dir.retain(|(sid, coin), &mut blocked_dir| {
+        if *sid != strat_id {
+            return true;
+        }
+        consensus.get(coin).is_some_and(|&(dir, _, _)| dir == blocked_dir)
+    });
+}
+
+fn is_reentry_suppressed(
+    stopped_dir: &HashMap<(i64, String), i8>,
+    strat_id: i64,
+    coin: &str,
+    dir: i8,
+) -> bool {
+    stopped_dir
+        .get(&(strat_id, coin.to_string()))
+        .is_some_and(|&blocked| blocked == dir)
+}
+
+fn suppresses_same_dir_reentry(exit_reason: &str) -> bool {
+    matches!(exit_reason, "stop_loss" | "take_profit" | "liquidation")
+}
+
 // ---------------------------------------------------------------- Background Forward Evaluator
 
 pub fn spawn(state: AppState) {
@@ -255,10 +304,11 @@ pub fn spawn(state: AppState) {
         }
         let mut ticker = tokio::time::interval(TICK_INTERVAL);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut stopped_dir: HashMap<(i64, String), i8> = HashMap::new();
         loop {
             tokio::select! {
                 _ = ticker.tick() => {
-                    if let Err(e) = evaluate_once(&state).await {
+                    if let Err(e) = evaluate_once(&state, &mut stopped_dir).await {
                         tracing::debug!(error = %e, "wallet shadow strategy tick");
                     }
                 }
@@ -392,22 +442,97 @@ async fn load_trades_for_strategies(
         .collect())
 }
 
-async fn evaluate_once(state: &AppState) -> anyhow::Result<()> {
-    let Some(hl) = state.hl_whales.as_ref() else {
-        return Ok(());
+async fn load_closed_stats_sql(
+    pool: &deadpool_postgres::Pool,
+    strat_ids: &[i64],
+) -> anyhow::Result<HashMap<i64, ClosedTradeStats>> {
+    if strat_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let client = pool.get().await?;
+    let rows = client
+        .query(
+            "SELECT strategy_id,
+                    COUNT(*)::bigint AS closed_n,
+                    COALESCE(SUM(CASE WHEN net_pnl_usd > 0 THEN 1 ELSE 0 END), 0)::bigint AS wins,
+                    COALESCE(SUM(net_pnl_usd), 0)::double precision AS realized_pnl,
+                    COALESCE(SUM(COALESCE(r_multiple, 0)), 0)::double precision AS total_r
+             FROM whale_shadow_trade
+             WHERE strategy_id = ANY($1) AND status <> 'open'
+             GROUP BY strategy_id",
+            &[&strat_ids],
+        )
+        .await?;
+    let mut out = HashMap::with_capacity(rows.len());
+    for r in rows {
+        let sid: i64 = r.get(0);
+        out.insert(
+            sid,
+            ClosedTradeStats {
+                closed_n: r.get::<_, i64>(1).max(0) as usize,
+                wins: r.get::<_, i64>(2).max(0) as usize,
+                realized_pnl: r.get(3),
+                total_r: r.get(4),
+            },
+        );
+    }
+    Ok(out)
+}
+
+async fn collect_prioritized_shadow_wallets(
+    pool: &deadpool_postgres::Pool,
+    strategies: &[ShadowStrategyRow],
+) -> Vec<String> {
+    let ids: Vec<i64> = strategies.iter().map(|s| s.id).collect();
+    let open_strat_ids: HashSet<i64> = if ids.is_empty() {
+        HashSet::new()
+    } else if let Ok(client) = pool.get().await {
+        client
+            .query(
+                "SELECT DISTINCT strategy_id FROM whale_shadow_trade WHERE strategy_id = ANY($1) AND status = 'open'",
+                &[&ids],
+            )
+            .await
+            .map(|rows| rows.into_iter().map(|r| r.get::<_, i64>(0)).collect())
+            .unwrap_or_default()
+    } else {
+        HashSet::new()
     };
-    let strategies = load_strategies_sql(&state.work, None, true).await?;
-    // Pin unique EVM wallets of active shadow strategies into Hyperliquid poller.
+
+    // Prioritize strategies holding open trades so active positions are never starved by the HL pin cap.
     let mut all_wallets: Vec<String> = Vec::new();
     let mut seen = HashSet::new();
-    for s in &strategies {
-        for w in &s.wallets {
-            if seen.insert(w.clone()) {
-                all_wallets.push(w.clone());
+    for pass_open_first in [true, false] {
+        for s in strategies {
+            if open_strat_ids.contains(&s.id) != pass_open_first {
+                continue;
+            }
+            for w in &s.wallets {
+                if seen.insert(w.clone()) {
+                    all_wallets.push(w.clone());
+                }
             }
         }
     }
-    hl.set_shadow_wallets(all_wallets.clone());
+    all_wallets
+}
+
+async fn evaluate_once(
+    state: &AppState,
+    stopped_dir: &mut HashMap<(i64, String), i8>,
+) -> anyhow::Result<()> {
+    let Some(hl) = state.hl_whales.as_ref() else {
+        return Ok(());
+    };
+    let (strategies, all_wallets) = {
+        let _guard = pin_sync_lock().lock().await;
+        let strategies = load_strategies_sql(&state.work, None, true).await?;
+        let all_wallets = collect_prioritized_shadow_wallets(&state.work, &strategies).await;
+        hl.set_shadow_wallets(all_wallets.clone());
+        (strategies, all_wallets)
+    };
+    let active_ids: HashSet<i64> = strategies.iter().map(|s| s.id).collect();
+    stopped_dir.retain(|(sid, _), _| active_ids.contains(sid));
     if strategies.is_empty() {
         return Ok(());
     }
@@ -421,6 +546,17 @@ async fn evaluate_once(state: &AppState) -> anyhow::Result<()> {
     }
 
     let now = now_ms();
+    // On-demand `allMids` fallback fetched at most once per tick if any open shadow trade lacks a fresh HL mark.
+    let needs_mids = open_by_strat
+        .values()
+        .flatten()
+        .any(|t| hl.latest_mark_px(&t.coin, MARK_MAX_AGE_MS).is_none());
+    let all_mids: HashMap<String, f64> = if needs_mids {
+        hl.fetch_all_mids().await
+    } else {
+        HashMap::new()
+    };
+
     let mut client = state.work.get().await?;
 
     for strat in strategies {
@@ -439,8 +575,11 @@ async fn evaluate_once(state: &AppState) -> anyhow::Result<()> {
         } else {
             HashMap::new()
         };
+        if all_baselined {
+            reconcile_stopped_dirs(stopped_dir, strat.id, &consensus);
+        }
         let mut opens = open_by_strat.remove(&strat.id).unwrap_or_default();
-        let mut equity = strat.equity;
+        let mut equity = if strat.equity.is_finite() { strat.equity.max(0.0) } else { 0.0 };
         let mut changed = false;
 
         // 1. Evaluate exits on existing open trades.
@@ -454,13 +593,20 @@ async fn evaluate_once(state: &AppState) -> anyhow::Result<()> {
             } else {
                 cur_dir
             };
-            let mark_px = state
-                .whales
-                .as_ref()
-                .and_then(|w| w.latest_price(&trade.coin, now))
-                .or_else(|| consensus.get(&trade.coin).map(|(_, px, _)| *px))
-                .or_else(|| hl.latest_mark_px(&trade.coin))
-                .unwrap_or(trade.entry_px);
+            // Prefer fresh Hyperliquid mark price (`consensus` -> recent `last_mark_px` -> `allMids` -> multi-venue `whales`).
+            // Never close at `trade.entry_px` when no live price exists; wait for the next tick instead.
+            let mark_px_opt = consensus
+                .get(&trade.coin)
+                .map(|(_, px, _)| *px)
+                .filter(|px| px.is_finite() && *px > 0.0)
+                .or_else(|| hl.latest_mark_px(&trade.coin, MARK_MAX_AGE_MS))
+                .or_else(|| all_mids.get(&trade.coin).copied().filter(|px| px.is_finite() && *px > 0.0))
+                .or_else(|| state.whales.as_ref().and_then(|w| w.latest_price(&trade.coin, now)));
+
+            let Some(mark_px) = mark_px_opt else {
+                still_open.push(trade);
+                continue;
+            };
 
             if let Some(out) = evaluate_open_trade_exit(
                 &trade,
@@ -472,36 +618,53 @@ async fn evaluate_once(state: &AppState) -> anyhow::Result<()> {
                 strat.slippage_bps,
                 strat.fee_bps,
             ) {
-                let tx = client.transaction().await?;
-                let updated = tx
-                    .execute(
-                        "UPDATE whale_shadow_trade
-                         SET status = 'closed', closed_at = $2, exit_px = $3, fees_usd = $4, slippage_usd = $5,
-                             net_pnl_usd = $6, return_pct = $7, r_multiple = $8, exit_reason = $9
-                         WHERE id = $1 AND status = 'open'",
-                        &[
-                            &trade.id,
-                            &now,
-                            &out.exit_px,
-                            &out.fees_usd,
-                            &out.slippage_usd,
-                            &out.net_pnl_usd,
-                            &out.return_pct,
-                            &out.r_multiple,
-                            &out.exit_reason,
-                        ],
-                    )
-                    .await?;
-                if updated == 1 {
-                    equity = (equity + out.net_pnl_usd).max(0.0);
-                    changed = true;
-                    tx.execute(
-                        "UPDATE whale_shadow_strategy SET equity = $2, updated_at = $3 WHERE id = $1",
-                        &[&strat.id, &equity, &now],
-                    )
-                    .await?;
+                let close_res: anyhow::Result<u64> = async {
+                    let tx = client.transaction().await?;
+                    let updated = tx
+                        .execute(
+                            "UPDATE whale_shadow_trade
+                             SET status = 'closed', closed_at = $2, exit_px = $3, fees_usd = $4, slippage_usd = $5,
+                                 net_pnl_usd = $6, return_pct = $7, r_multiple = $8, exit_reason = $9
+                             WHERE id = $1 AND status = 'open'",
+                            &[
+                                &trade.id,
+                                &now,
+                                &out.exit_px,
+                                &out.fees_usd,
+                                &out.slippage_usd,
+                                &out.net_pnl_usd,
+                                &out.return_pct,
+                                &out.r_multiple,
+                                &out.exit_reason,
+                            ],
+                        )
+                        .await?;
+                    if updated == 1 {
+                        let next_eq = (equity + out.net_pnl_usd).max(0.0);
+                        tx.execute(
+                            "UPDATE whale_shadow_strategy SET equity = $2, updated_at = $3 WHERE id = $1",
+                            &[&strat.id, &next_eq, &now],
+                        )
+                        .await?;
+                    }
+                    tx.commit().await?;
+                    Ok(updated)
                 }
-                tx.commit().await?;
+                .await;
+                match close_res {
+                    Ok(1) => {
+                        equity = (equity + out.net_pnl_usd).max(0.0);
+                        changed = true;
+                        if suppresses_same_dir_reentry(out.exit_reason) {
+                            stopped_dir.insert((strat.id, trade.coin.clone()), cur_dir);
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        tracing::debug!(error = %e, strategy_id = strat.id, trade_id = trade.id, "shadow trade close failed");
+                        still_open.push(trade);
+                    }
+                }
             } else {
                 still_open.push(trade);
             }
@@ -511,52 +674,63 @@ async fn evaluate_once(state: &AppState) -> anyhow::Result<()> {
             continue;
         }
 
-        // 2. Open new shadow trades where basket consensus is active and coin isn't open.
+        // 2. Open new shadow trades deterministically where basket consensus is active and coin isn't open/stopped.
         let open_coins: HashSet<String> = still_open.iter().map(|t| t.coin.clone()).collect();
-        let mut locked_margin: f64 = still_open.iter().map(|t| t.margin_usd).sum();
+        let mut locked_margin: f64 = still_open
+            .iter()
+            .map(|t| if t.margin_usd.is_finite() { t.margin_usd.max(0.0) } else { 0.0 })
+            .sum();
         let mut open_count = still_open.len();
-        let slip = strat.slippage_bps.clamp(0.0, 200.0) / 10_000.0;
-        let fee_rate = strat.fee_bps.clamp(0.0, 100.0) / 10_000.0;
-        let lev = strat.leverage.clamp(1.0, 20.0);
+        let slip = if strat.slippage_bps.is_finite() { strat.slippage_bps.clamp(0.0, 200.0) } else { 5.0 } / 10_000.0;
+        let fee_rate = if strat.fee_bps.is_finite() { strat.fee_bps.clamp(0.0, 100.0) } else { 4.5 } / 10_000.0;
+        let lev = if strat.leverage.is_finite() { strat.leverage.clamp(1.0, 20.0) } else { 2.0 };
+        let size_val = if strat.size_value.is_finite() { strat.size_value } else { 20.0 };
 
-        for (coin, (dir, mark_px, agreeing)) in consensus {
-            if open_count >= MAX_OPEN_SHADOW_TRADES || open_coins.contains(&coin) {
+        let mut ordered_consensus: Vec<(String, i8, f64, Vec<String>)> = consensus
+            .into_iter()
+            .map(|(coin, (dir, px, wallets))| (coin, dir, px, wallets))
+            .collect();
+        ordered_consensus.sort_by(|a, b| b.3.len().cmp(&a.3.len()).then_with(|| a.0.cmp(&b.0)));
+
+        for (coin, dir, mark_px, agreeing) in ordered_consensus {
+            if open_count >= MAX_OPEN_SHADOW_TRADES
+                || open_coins.contains(&coin)
+                || is_reentry_suppressed(stopped_dir, strat.id, &coin, dir)
+            {
                 continue;
             }
             let free_equity = (equity - locked_margin).max(0.0);
-            if free_equity <= 10.0 {
+            if !(free_equity.is_finite() && free_equity > 10.0) {
                 break;
             }
             let (margin_usd, notional_usd) = if strat.sizing == "fixed_usd" {
                 let max_ntl = free_equity * lev;
-                if max_ntl < 10.0 {
+                if !(max_ntl.is_finite() && max_ntl >= 10.0) {
                     continue;
                 }
-                let ntl = strat.size_value.clamp(10.0, max_ntl);
+                let ntl = size_val.clamp(10.0, max_ntl);
                 (ntl / lev, ntl)
             } else {
-                let pct = strat.size_value.clamp(1.0, 100.0) / 100.0;
+                let pct = size_val.clamp(1.0, 100.0) / 100.0;
                 let margin = free_equity * pct;
                 (margin, margin * lev)
             };
-            if notional_usd < 10.0 || mark_px <= 0.0 {
+            if !(notional_usd.is_finite() && notional_usd >= 10.0 && mark_px.is_finite() && mark_px > 0.0) {
                 continue;
             }
-            let raw_px = state
-                .whales
-                .as_ref()
-                .and_then(|w| w.latest_price(&coin, now))
-                .unwrap_or(mark_px);
+            // Prefer live Hyperliquid mark price (`mark_px` from consensus) to stay consistent with HL position marks.
+            let raw_px = mark_px;
             let exec_entry = if dir > 0 { raw_px * (1.0 + slip) } else { raw_px * (1.0 - slip) };
             let qty = notional_usd / exec_entry;
             let entry_fee = notional_usd * fee_rate;
             let entry_slip = (exec_entry - raw_px).abs() * qty;
             let side = if dir > 0 { "long" } else { "short" };
-            let _ = client
+            match client
                 .execute(
                     "INSERT INTO whale_shadow_trade
                      (strategy_id, coin, side, status, opened_at, entry_px, notional_usd, margin_usd, fees_usd, slippage_usd, source_wallets)
-                     VALUES ($1, $2, $3, 'open', $4, $5, $6, $7, $8, $9, $10)",
+                     SELECT $1, $2, $3, 'open', $4, $5, $6, $7, $8, $9, $10
+                     WHERE EXISTS (SELECT 1 FROM whale_shadow_strategy WHERE id = $1 AND active = TRUE)",
                     &[
                         &strat.id,
                         &coin,
@@ -570,18 +744,33 @@ async fn evaluate_once(state: &AppState) -> anyhow::Result<()> {
                         &agreeing,
                     ],
                 )
-                .await?;
-            locked_margin += margin_usd;
-            open_count += 1;
-            changed = true;
+                .await
+            {
+                Ok(1) => {
+                    locked_margin += margin_usd;
+                    open_count += 1;
+                    changed = true;
+                }
+                Ok(_) => {
+                    // Strategy was paused or deleted mid-tick; stop opening for this strategy.
+                    break;
+                }
+                Err(e) => {
+                    tracing::debug!(error = %e, strategy_id = strat.id, coin = %coin, "shadow trade open failed");
+                    break;
+                }
+            }
         }
         if changed {
-            let _ = client
+            if let Err(e) = client
                 .execute(
                     "UPDATE whale_shadow_strategy SET updated_at = $2 WHERE id = $1",
                     &[&strat.id, &now],
                 )
-                .await;
+                .await
+            {
+                tracing::debug!(error = %e, strategy_id = strat.id, "shadow strategy updated_at bump failed");
+            }
         }
     }
     Ok(())
@@ -591,34 +780,21 @@ async fn evaluate_once(state: &AppState) -> anyhow::Result<()> {
 
 fn build_strategy_summary(
     strat: &ShadowStrategyRow,
-    trades: &[ShadowTradeRow],
+    open_trades: &[ShadowTradeRow],
+    closed: ClosedTradeStats,
     state: &AppState,
     now: i64,
 ) -> Value {
-    let mut open_n = 0usize;
-    let mut closed_n = 0usize;
-    let mut wins = 0usize;
-    let mut realized_pnl = 0.0f64;
+    let open_n = open_trades.len();
     let mut unrealized_pnl = 0.0f64;
-    let mut total_r = 0.0f64;
-    for t in trades {
-        if t.status == "open" {
-            open_n += 1;
-            let mark = state
-                .whales
-                .as_ref()
-                .and_then(|w| w.latest_price(&t.coin, now))
-                .or_else(|| state.hl_whales.as_ref().and_then(|h| h.latest_mark_px(&t.coin)))
-                .unwrap_or(t.entry_px);
-            unrealized_pnl += unrealized_pnl_of(t, mark);
-        } else {
-            closed_n += 1;
-            if t.net_pnl_usd > 0.0 {
-                wins += 1;
-            }
-            realized_pnl += t.net_pnl_usd;
-            total_r += t.r_multiple.unwrap_or(0.0);
-        }
+    for t in open_trades {
+        let mark = state
+            .hl_whales
+            .as_ref()
+            .and_then(|h| h.latest_mark_px(&t.coin, MARK_MAX_AGE_MS))
+            .or_else(|| state.whales.as_ref().and_then(|w| w.latest_price(&t.coin, now)))
+            .unwrap_or(t.entry_px);
+        unrealized_pnl += unrealized_pnl_of(t, mark);
     }
     let mtm_equity = (strat.equity + unrealized_pnl).max(0.0);
     let return_pct = if strat.initial_capital > 0.0 {
@@ -626,7 +802,11 @@ fn build_strategy_summary(
     } else {
         0.0
     };
-    let win_rate = if closed_n > 0 { (wins as f64) / (closed_n as f64) } else { 0.0 };
+    let win_rate = if closed.closed_n > 0 {
+        (closed.wins as f64) / (closed.closed_n as f64)
+    } else {
+        0.0
+    };
     json!({
         "id": strat.id,
         "name": strat.name,
@@ -644,12 +824,12 @@ fn build_strategy_summary(
         "initialCapital": strat.initial_capital,
         "equity": strat.equity,
         "mtmEquity": mtm_equity,
-        "realizedPnlUsd": realized_pnl,
+        "realizedPnlUsd": closed.realized_pnl,
         "unrealizedPnlUsd": unrealized_pnl,
         "returnPct": return_pct,
-        "totalR": total_r,
+        "totalR": closed.total_r,
         "openTrades": open_n,
-        "closedTrades": closed_n,
+        "closedTrades": closed.closed_n,
         "winRate": win_rate,
         "active": strat.active,
         "createdAt": strat.created_at,
@@ -658,21 +838,28 @@ fn build_strategy_summary(
 }
 
 /// Read-only aggregate scorecard for MCP `get_wallet_shadow_strategies`.
-pub async fn mcp_shadow_summary(state: &AppState) -> Value {
+/// Scoped to `owner_filter` for non-admin callers to prevent cross-tenant leakage.
+pub async fn mcp_shadow_summary(state: &AppState, owner_filter: Option<&str>) -> Value {
     let now = now_ms();
-    let strategies = load_strategies_sql(&state.pool, None, false).await.unwrap_or_default();
-    let ids: Vec<i64> = strategies.iter().map(|s| s.id).collect();
-    let all_trades = load_trades_for_strategies(&state.pool, &ids, false).await.unwrap_or_default();
-    let mut by_strat: HashMap<i64, Vec<ShadowTradeRow>> = HashMap::new();
-    for t in all_trades {
-        by_strat.entry(t.strategy_id).or_default().push(t);
+    let strategies = load_strategies_sql(&state.pool, owner_filter, false)
+        .await
+        .unwrap_or_default();
+    let ids: Vec<i64> = strategies.iter().take(25).map(|s| s.id).collect();
+    let open_trades = load_trades_for_strategies(&state.pool, &ids, true)
+        .await
+        .unwrap_or_default();
+    let closed_stats = load_closed_stats_sql(&state.pool, &ids).await.unwrap_or_default();
+    let mut open_by_strat: HashMap<i64, Vec<ShadowTradeRow>> = HashMap::new();
+    for t in open_trades {
+        open_by_strat.entry(t.strategy_id).or_default().push(t);
     }
     let items: Vec<Value> = strategies
         .iter()
         .take(25)
         .map(|s| {
-            let list = by_strat.get(&s.id).map(Vec::as_slice).unwrap_or(&[]);
-            build_strategy_summary(s, list, state, now)
+            let opens = open_by_strat.get(&s.id).map(Vec::as_slice).unwrap_or(&[]);
+            let closed = closed_stats.get(&s.id).copied().unwrap_or_default();
+            build_strategy_summary(s, opens, closed, state, now)
         })
         .collect();
     json!({
@@ -691,16 +878,18 @@ pub async fn list_shadow_strategies(
     let now = now_ms();
     let strategies = load_strategies_sql(&state.pool, Some(&own), false).await?;
     let ids: Vec<i64> = strategies.iter().map(|s| s.id).collect();
-    let trades = load_trades_for_strategies(&state.pool, &ids, false).await?;
-    let mut by_strat: HashMap<i64, Vec<ShadowTradeRow>> = HashMap::new();
-    for t in trades {
-        by_strat.entry(t.strategy_id).or_default().push(t);
+    let open_trades = load_trades_for_strategies(&state.pool, &ids, true).await?;
+    let closed_stats = load_closed_stats_sql(&state.pool, &ids).await?;
+    let mut open_by_strat: HashMap<i64, Vec<ShadowTradeRow>> = HashMap::new();
+    for t in open_trades {
+        open_by_strat.entry(t.strategy_id).or_default().push(t);
     }
     let items: Vec<Value> = strategies
         .iter()
         .map(|s| {
-            let list = by_strat.get(&s.id).map(Vec::as_slice).unwrap_or(&[]);
-            build_strategy_summary(s, list, &state, now)
+            let opens = open_by_strat.get(&s.id).map(Vec::as_slice).unwrap_or(&[]);
+            let closed = closed_stats.get(&s.id).copied().unwrap_or_default();
+            build_strategy_summary(s, opens, closed, &state, now)
         })
         .collect();
     Ok(Json(json!({
@@ -735,6 +924,13 @@ pub async fn create_shadow_strategy(
     Json(req): Json<CreateShadowRequest>,
 ) -> ApiResult<Json<Value>> {
     let own = owner(&headers)?;
+    let client_key = crate::limits::client(&headers).unwrap_or_else(|| own.clone());
+    if !state.limits.take(crate::limits::LONG_SHORT, &client_key) {
+        return Err(ApiError(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many shadow strategy requests; wait a moment".into(),
+        ));
+    }
     if req.wallets.is_empty() || req.wallets.len() > MAX_SHADOW_WALLETS {
         return Err(ApiError::bad_request(format!(
             "provide between 1 and {MAX_SHADOW_WALLETS} 0x wallet addresses"
@@ -755,43 +951,55 @@ pub async fn create_shadow_strategy(
         .as_deref()
         .and_then(sanitize_watch_label)
         .unwrap_or_else(|| format!("Wallet Basket ({})", wallets.len()));
-    let mode = if req.mode.as_deref().is_some_and(|m| m.eq_ignore_ascii_case("inverse")) {
-        "inverse".to_string()
-    } else {
-        "mirror".to_string()
+    let mode = match req.mode.as_deref().map(str::trim) {
+        None | Some("") | Some("mirror") | Some("MIRROR") => "mirror".to_string(),
+        Some("inverse") | Some("INVERSE") => "inverse".to_string(),
+        Some(other) => return Err(ApiError::bad_request(format!("mode must be mirror or inverse, got {other}"))),
     };
-    let sizing = if req.sizing.as_deref() == Some("fixed_usd") {
-        "fixed_usd".to_string()
-    } else {
-        "fixed_pct".to_string()
+    let sizing = match req.sizing.as_deref().map(str::trim) {
+        None | Some("") | Some("fixed_pct") => "fixed_pct".to_string(),
+        Some("fixed_usd") => "fixed_usd".to_string(),
+        Some(other) => return Err(ApiError::bad_request(format!("sizing must be fixed_pct or fixed_usd, got {other}"))),
     };
-    let initial_capital = req
-        .initial_capital
-        .filter(|v| v.is_finite())
-        .unwrap_or(10_000.0)
-        .clamp(100.0, 1e8);
-    let size_value = req
-        .size_value
-        .filter(|v| v.is_finite())
-        .unwrap_or(20.0)
-        .clamp(1.0, 1e7);
-    let leverage = req
-        .leverage
-        .filter(|v| v.is_finite())
-        .unwrap_or(2.0)
-        .clamp(1.0, 20.0);
-    let slippage_bps = req
-        .slippage_bps
-        .filter(|v| v.is_finite())
-        .unwrap_or(5.0)
-        .clamp(0.0, 200.0);
-    let fee_bps = req
-        .fee_bps
-        .filter(|v| v.is_finite())
-        .unwrap_or(4.5)
-        .clamp(0.0, 100.0);
-    let sl_pct = req.stop_loss_pct.filter(|v| v.is_finite() && *v > 0.0 && *v < 95.0);
-    let tp_pct = req.take_profit_pct.filter(|v| v.is_finite() && *v > 0.0 && *v < 10_000.0);
+    let initial_capital = match req.initial_capital {
+        None => 10_000.0,
+        Some(v) if v.is_finite() && (100.0..=1e8).contains(&v) => v,
+        Some(_) => return Err(ApiError::bad_request("initialCapital must be between 100 and 1e8")),
+    };
+    let size_value = match (sizing.as_str(), req.size_value) {
+        ("fixed_pct", None) => 20.0,
+        ("fixed_pct", Some(v)) if v.is_finite() && (1.0..=100.0).contains(&v) => v,
+        ("fixed_pct", Some(_)) => return Err(ApiError::bad_request("sizeValue for fixed_pct must be between 1 and 100")),
+        ("fixed_usd", None) => 1_000.0,
+        ("fixed_usd", Some(v)) if v.is_finite() && (10.0..=1e7).contains(&v) => v,
+        ("fixed_usd", Some(_)) => return Err(ApiError::bad_request("sizeValue for fixed_usd must be between 10 and 1e7")),
+        _ => unreachable!(),
+    };
+    let leverage = match req.leverage {
+        None => 2.0,
+        Some(v) if v.is_finite() && (1.0..=20.0).contains(&v) => v,
+        Some(_) => return Err(ApiError::bad_request("leverage must be between 1 and 20")),
+    };
+    let slippage_bps = match req.slippage_bps {
+        None => 5.0,
+        Some(v) if v.is_finite() && (0.0..=200.0).contains(&v) => v,
+        Some(_) => return Err(ApiError::bad_request("slippageBps must be between 0 and 200")),
+    };
+    let fee_bps = match req.fee_bps {
+        None => 4.5,
+        Some(v) if v.is_finite() && (0.0..=100.0).contains(&v) => v,
+        Some(_) => return Err(ApiError::bad_request("feeBps must be between 0 and 100")),
+    };
+    let sl_pct = match req.stop_loss_pct {
+        None => None,
+        Some(v) if v.is_finite() && v > 0.0 && v < 95.0 => Some(v),
+        Some(_) => return Err(ApiError::bad_request("stopLossPct must be > 0 and < 95")),
+    };
+    let tp_pct = match req.take_profit_pct {
+        None => None,
+        Some(v) if v.is_finite() && v > 0.0 && v < 10_000.0 => Some(v),
+        Some(_) => return Err(ApiError::bad_request("takeProfitPct must be > 0 and < 10000")),
+    };
     let coins: Vec<String> = req
         .coins
         .iter()
@@ -823,6 +1031,24 @@ pub async fn create_shadow_strategy(
         return Err(ApiError::bad_request(format!(
             "at most {MAX_SHADOW_STRATEGIES_PER_OWNER} live shadow strategies per owner"
         )));
+    }
+    // Check global active Hyperliquid shadow pin pool capacity so strategies don't silently starve.
+    let active_wallets_row = tx
+        .query_one(
+            "SELECT COUNT(DISTINCT w) FROM (
+                 SELECT unnest(wallets) AS w FROM whale_shadow_strategy WHERE active = TRUE
+                 UNION
+                 SELECT unnest($1::text[]) AS w
+             ) t",
+            &[&wallets],
+        )
+        .await?;
+    let projected_global_wallets: i64 = active_wallets_row.get(0);
+    if projected_global_wallets as usize > MAX_GLOBAL_SHADOW_WALLETS {
+        return Err(ApiError(
+            StatusCode::TOO_MANY_REQUESTS,
+            format!("live shadow wallet polling pool is full ({MAX_GLOBAL_SHADOW_WALLETS} max active unique wallets)"),
+        ));
     }
     let row = tx
         .query_one(
@@ -875,7 +1101,7 @@ pub async fn create_shadow_strategy(
         created_at: now,
         updated_at: now,
     };
-    Ok(Json(build_strategy_summary(&created, &[], &state, now)))
+    Ok(Json(build_strategy_summary(&created, &[], ClosedTradeStats::default(), &state, now)))
 }
 
 #[derive(Deserialize)]
@@ -917,16 +1143,9 @@ pub async fn patch_shadow_strategy(
 
 async fn sync_shadow_pins(state: &AppState) {
     let Some(hl) = state.hl_whales.as_ref() else { return };
+    let _guard = pin_sync_lock().lock().await;
     if let Ok(strategies) = load_strategies_sql(&state.pool, None, true).await {
-        let mut all_wallets: Vec<String> = Vec::new();
-        let mut seen = HashSet::new();
-        for s in &strategies {
-            for w in &s.wallets {
-                if seen.insert(w.clone()) {
-                    all_wallets.push(w.clone());
-                }
-            }
-        }
+        let all_wallets = collect_prioritized_shadow_wallets(&state.pool, &strategies).await;
         hl.set_shadow_wallets(all_wallets);
     }
 }
@@ -1038,17 +1257,27 @@ mod tests {
         // No exit while target_dir stays +1 and price is between SL (95) and TP (110).
         assert!(evaluate_open_trade_exit(&trade, 102.0, 1, Some(5.0), Some(10.0), 2.0, 5.0, 4.5).is_none());
 
-        // Stop-loss at 95 (-5% on 2x -> -$100 gross minus fees/slippage, ~-1.0R)
+        // Stop-loss fills at worse of SL (95) and observed mark (94 -> gap-through fills honestly at 94!)
         let sl = evaluate_open_trade_exit(&trade, 94.0, 1, Some(5.0), Some(10.0), 2.0, 0.0, 0.0).unwrap();
         assert_eq!(sl.exit_reason, "stop_loss");
-        assert!((sl.exit_px - 95.0).abs() < 1e-6);
-        assert!((sl.net_pnl_usd - (-100.0)).abs() < 1e-6);
-        assert!((sl.r_multiple - (-1.0)).abs() < 1e-6);
+        assert!((sl.exit_px - 94.0).abs() < 1e-6);
+        assert!((sl.net_pnl_usd - (-120.0)).abs() < 1e-6);
+
+        // Exact SL touch at 95 fills at 95 (-1.0R)
+        let sl_exact = evaluate_open_trade_exit(&trade, 95.0, 1, Some(5.0), Some(10.0), 2.0, 0.0, 0.0).unwrap();
+        assert!((sl_exact.exit_px - 95.0).abs() < 1e-6);
+        assert!((sl_exact.r_multiple - (-1.0)).abs() < 1e-6);
 
         // Take-profit at 110 (+10% -> +$200 -> +2.0R)
         let tp = evaluate_open_trade_exit(&trade, 112.0, 1, Some(5.0), Some(10.0), 2.0, 0.0, 0.0).unwrap();
         assert_eq!(tp.exit_reason, "take_profit");
         assert!((tp.r_multiple - 2.0).abs() < 1e-6);
+
+        // Short with large TP% (>100%) still clamps TP strictly positive instead of <= 0
+        let short_t = sample_open_trade("short", 100.0, 2_000.0, 1_000.0);
+        let short_tp = evaluate_open_trade_exit(&short_t, 4.0, -1, None, Some(150.0), 2.0, 0.0, 0.0).unwrap();
+        assert_eq!(short_tp.exit_reason, "take_profit");
+        assert!(short_tp.exit_px > 0.0);
 
         // Signal flip closes at mark with slippage & fees
         let flip = evaluate_open_trade_exit(&trade, 105.0, -1, Some(5.0), Some(10.0), 2.0, 10.0, 5.0).unwrap();
@@ -1059,5 +1288,25 @@ mod tests {
         let liq = evaluate_open_trade_exit(&trade, 40.0, 1, None, None, 2.0, 0.0, 0.0).unwrap();
         assert_eq!(liq.exit_reason, "liquidation");
         assert!(liq.net_pnl_usd >= -trade.margin_usd);
+    }
+
+    #[test]
+    fn suppresses_same_direction_reentry_after_sl_tp_liq_until_consensus_changes() {
+        let mut stopped = HashMap::new();
+        assert!(suppresses_same_dir_reentry("stop_loss"));
+        assert!(suppresses_same_dir_reentry("take_profit"));
+        assert!(suppresses_same_dir_reentry("liquidation"));
+        assert!(!suppresses_same_dir_reentry("signal_close"));
+
+        stopped.insert((7i64, "BTC".to_string()), 1i8);
+        let same_dir = HashMap::from([("BTC".to_string(), (1i8, 100_000.0, vec!["0x1".into()]))]);
+        reconcile_stopped_dirs(&mut stopped, 7, &same_dir);
+        assert!(is_reentry_suppressed(&stopped, 7, "BTC", 1), "must block immediate same-dir re-entry");
+        assert!(!is_reentry_suppressed(&stopped, 7, "BTC", -1), "must allow opposite-dir entry");
+
+        // Once basket flips or flattens, suppression clears cleanly.
+        let flipped = HashMap::from([("BTC".to_string(), (-1i8, 100_000.0, vec!["0x1".into()]))]);
+        reconcile_stopped_dirs(&mut stopped, 7, &flipped);
+        assert!(!is_reentry_suppressed(&stopped, 7, "BTC", 1));
     }
 }

@@ -2,6 +2,7 @@
  *  Enables instant parameter tuning (lag, SL/TP, leverage, sizing, mirror/inverse, consensus)
  *  on cached Hyperliquid fills & candles without re-hitting upstream APIs. */
 
+import { canonicalCoin } from './whale-coin.ts';
 import type {
   CandleTuple,
   CoinBreakdown,
@@ -12,6 +13,8 @@ import type {
   WalletFill,
   WalletFillSeries,
 } from './whale-intel-types.ts';
+
+export { canonicalCoin };
 
 const DAY_MS = 86_400_000;
 const MAX_EQUITY_POINTS = 300;
@@ -51,19 +54,6 @@ const finite = (v: number): number => (Number.isFinite(v) ? v : 0);
 const clamp = (v: number, lo: number, hi: number): number => Math.min(hi, Math.max(lo, v));
 
 const cmpAscii = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0);
-
-/** Canonicalize Hyperliquid coin ticker matching Rust `canonical_coin`:
- *  strips HIP-3 `dex:` prefix and expands lowercase `k` prefix ONLY when followed by uppercase letters (e.g. `kPEPE` -> `1000PEPE`, leaving `kaito`/`KAS` intact). */
-export function canonicalCoin(raw: string): string {
-  const trimmed = raw.trim();
-  if (!trimmed) return '';
-  const colon = trimmed.indexOf(':');
-  const base = colon >= 0 ? trimmed.slice(colon + 1) : trimmed;
-  if (/^k[A-Z]+$/.test(base)) {
-    return `1000${base.slice(1)}`;
-  }
-  return base.toUpperCase();
-}
 
 function inferBarMs(series: readonly CandleTuple[]): number {
   if (series.length < 2) return 900_000;
