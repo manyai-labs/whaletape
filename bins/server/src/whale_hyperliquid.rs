@@ -34,7 +34,7 @@ use crate::whales::WhaleEventRow;
 
 const INFO_URL: &str = tradoor_venues::hyperliquid::INFO;
 const LEADERBOARD_URL: &str = "https://stats-data.hyperliquid.xyz/Mainnet/leaderboard";
-const HLP_VAULT_ADDRESS: &str = "0xdfc24b077bc1425ad1dea75bcb6f8158e10df303";
+pub(crate) const HLP_VAULT_ADDRESS: &str = "0xdfc24b077bc1425ad1dea75bcb6f8158e10df303";
 const HLP_VAULT_LABEL: &str = "HLP Vault";
 
 const MAX_TRACKED_WALLETS: usize = 24;
@@ -1829,6 +1829,23 @@ impl HyperliquidWhales {
                     .find(|e| e.address == addr)
                     .and_then(|e| e.display_name.clone())
             })
+    }
+
+    /// Snapshot map of normalized EVM address -> `(smart_score, display_name)` for multi-venue enrichment.
+    pub fn smart_meta_map(&self) -> HashMap<String, (f64, Option<String>)> {
+        let Ok(state) = self.state.lock() else {
+            return HashMap::new();
+        };
+        let mut out = HashMap::with_capacity(state.leaderboard.len());
+        for e in &state.leaderboard {
+            let lbl = state
+                .wallets
+                .get(&e.address)
+                .and_then(|w| w.custom_label.clone())
+                .or_else(|| e.display_name.clone());
+            out.insert(e.address.clone(), (e.smart_score, lbl));
+        }
+        out
     }
 
     /// Detailed wallet profile (`GET /api/whales/wallets/{address}`):

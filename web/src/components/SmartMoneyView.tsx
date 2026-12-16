@@ -7,6 +7,7 @@ import { toast } from '../lib/toasts';
 import { formatClock } from '../lib/timezone';
 import {
   deleteWalletWatch,
+  fetchMultiVenueLeaderboard,
   fetchSmartLeaderboard,
   fetchWalletProfile,
   fetchWalletWatches,
@@ -16,8 +17,10 @@ import {
 import type {
   LeaderboardSort,
   LeaderboardWindow,
+  MultiVenueLeaderboardSnapshot,
   SmartLeaderboardSnapshot,
   SmartWalletRow,
+  WalletExposurePoint,
   WalletProfileSnapshot,
 } from '../lib/whale-intel-types';
 import './intel.css';
@@ -54,8 +57,116 @@ const EQUITY_FILTERS = [
 const fmtSigned = (v: number): string => `${v >= 0 ? '+' : '-'}$${formatTurnover(Math.abs(v))}`;
 const fmtPct = (v: number): string => `${v >= 0 ? '+' : ''}${(v * 100).toFixed(1)}%`;
 const RESERVED_FOLLOW_WORDS = new Set(['off', 'stop', 'remove', 'delete', 'mute', 'unfollow']);
+const MULTI_HOURS = [
+  { h: 24, label: '24h' },
+  { h: 168, label: '7d' },
+  { h: 720, label: '30d' },
+] as const;
+
+function venueLabel(venue: string): string {
+  switch (venue) {
+    case 'hyperliquid-perp':
+      return 'Hyperliquid';
+    case 'lighter-perp':
+      return 'Lighter';
+    case 'gmx-perp':
+      return 'GMX v2';
+    case 'drift-perp':
+      return 'Drift';
+    case 'ethereum':
+      return 'Ethereum';
+    case 'solana':
+      return 'Solana';
+    default:
+      return venue;
+  }
+}
+
+function ExposureHistorySvg(props: { points: readonly WalletExposurePoint[] }) {
+  const geom = createMemo(() => {
+    const pts = props.points;
+    if (pts.length < 2) return null;
+    const W = 520;
+    const H = 96;
+    const padX = 6;
+    const padY = 10;
+    let minY = 0;
+    let maxY = 0;
+    let maxGross = 0;
+    for (const p of pts) {
+      if (p.netExposureUsd < minY) minY = p.netExposureUsd;
+      if (p.netExposureUsd > maxY) maxY = p.netExposureUsd;
+      if (p.totalExposureUsd > maxGross) maxGross = p.totalExposureUsd;
+    }
+    const maxAbs = Math.max(Math.abs(minY), Math.abs(maxY), 1);
+    const lo = Math.min(minY, -maxAbs * 0.15);
+    const hi = Math.max(maxY, maxAbs * 0.15);
+    const spanY = Math.max(1, hi - lo);
+    const t0 = pts[0]!.at;
+    const t1 = pts[pts.length - 1]!.at;
+    const xOf = (t: number, idx: number) =>
+      t1 > t0 ? padX + ((t - t0) / (t1 - t0)) * (W - padX * 2) : padX + (idx / (pts.length - 1)) * (W - padX * 2);
+    const yNet = (v: number) => H - padY - ((v - lo) / spanY) * (H - padY * 2);
+    const yGross = (v: number) => H - padY - (maxGross > 0 ? (v / maxGross) * (H - padY * 2) : 0);
+    const zeroY = yNet(0);
+
+    const netLine = pts.map((p, i) => `${i === 0 ? 'M' : 'L'}${xOf(p.at, i).toFixed(1)},${yNet(p.netExposureUsd).toFixed(1)}`).join(' ');
+    const grossLine = pts
+      .map((p, i) => `${i === 0 ? 'M' : 'L'}${xOf(p.at, i).toFixed(1)},${yGross(p.totalExposureUsd).toFixed(1)}`)
+      .join(' ');
+    const lastX = xOf(pts[pts.length - 1]!.at, pts.length - 1).toFixed(1);
+    const firstX = xOf(pts[0]!.at, 0).toFixed(1);
+    const netArea = `${netLine} L${lastX},${zeroY.toFixed(1)} L${firstX},${zeroY.toFixed(1)} Z`;
+    const latest = pts[pts.length - 1]!;
+    return {
+      W,
+      H,
+      zeroY,
+      netLine,
+      netArea,
+      grossLine,
+      bull: latest.netExposureUsd >= 0,
+      latest,
+      maxGross,
+      firstAt: t0,
+      lastAt: t1,
+    };
+  });
+
+  return (
+    <Show when={geom()}>
+      {(g) => (
+        <div class="wbt-svg-wrap">
+          <div class="wbt-legend num">
+            <span>
+              <strong classList={{ bull: g().bull, bear: !g().bull }}>Net {fmtSigned(g().latest.netExposureUsd)}</strong>
+              {' · '}
+              <span class="dim">--- Gross ${formatTurnover(g().latest.totalExposureUsd)} (pk ${formatTurnover(g().maxGross)})</span>
+            </span>
+            <span>
+              <span classList={{ bull: g().latest.unrealizedPnl >= 0, bear: g().latest.unrealizedPnl < 0 }}>
+                uPnL {fmtSigned(g().latest.unrealizedPnl)}
+              </span>
+              {' · '}
+              <span class="dim">
+                {formatClock(g().firstAt)}–{formatClock(g().lastAt)}
+              </span>
+            </span>
+          </div>
+          <svg class="exp-svg" viewBox={`0 0 ${g().W} ${g().H}`} preserveAspectRatio="none">
+            <line x1="0" x2={g().W} y1={g().zeroY} y2={g().zeroY} stroke="var(--border)" stroke-dasharray="3 3" stroke-width="1" />
+            <path d={g().netArea} fill={g().bull ? 'var(--bull)' : 'var(--bear)'} fill-opacity="0.12" />
+            <path d={g().grossLine} fill="none" stroke="var(--dim)" stroke-width="1.2" stroke-dasharray="3 3" opacity="0.7" />
+            <path d={g().netLine} fill="none" stroke={g().bull ? 'var(--bull)' : 'var(--bear)'} stroke-width="1.8" />
+          </svg>
+        </div>
+      )}
+    </Show>
+  );
+}
 
 export default function SmartMoneyView(props: SmartMoneyViewProps) {
+  const [board, setBoard] = createSignal<'hl' | 'multi'>('hl');
   const [win, setWin] = createSignal<LeaderboardWindow>('month');
   const [sort, setSort] = createSignal<LeaderboardSort>('score');
   const [minEq, setMinEq] = createSignal(0);
@@ -63,6 +174,13 @@ export default function SmartMoneyView(props: SmartMoneyViewProps) {
   const [snap, setSnap] = createSignal<SmartLeaderboardSnapshot | null>(null);
   const [loading, setLoading] = createSignal(false);
   const [error, setError] = createSignal<string | null>(null);
+
+  // Multi-venue leaderboard state
+  const [multiHours, setMultiHours] = createSignal<number>(168);
+  const [multiVenue, setMultiVenue] = createSignal<string>('all');
+  const [multiSnap, setMultiSnap] = createSignal<MultiVenueLeaderboardSnapshot | null>(null);
+  const [multiLoading, setMultiLoading] = createSignal(false);
+  const [multiError, setMultiError] = createSignal<string | null>(null);
 
   const [followed, setFollowed] = createSignal<Set<string>>(new Set());
   const [toggling, setToggling] = createSignal<Set<string>>(new Set());
@@ -73,6 +191,7 @@ export default function SmartMoneyView(props: SmartMoneyViewProps) {
 
   let disposed = false;
   let lbSeq = 0;
+  let multiSeq = 0;
   let profileSeq = 0;
   onCleanup(() => {
     disposed = true;
@@ -100,6 +219,27 @@ export default function SmartMoneyView(props: SmartMoneyViewProps) {
     }
   };
 
+  const loadMulti = async () => {
+    const seq = ++multiSeq;
+    setMultiLoading(true);
+    setMultiError(null);
+    try {
+      const data = await fetchMultiVenueLeaderboard({
+        hours: multiHours(),
+        venue: multiVenue(),
+        limit: 50,
+        q: query(),
+      });
+      if (disposed || seq !== multiSeq) return;
+      setMultiSnap(data);
+    } catch (e) {
+      if (disposed || seq !== multiSeq) return;
+      setMultiError(e instanceof Error ? e.message : 'Could not load Multi-Venue Whale Leaderboard');
+    } finally {
+      if (!disposed && seq === multiSeq) setMultiLoading(false);
+    }
+  };
+
   const loadWatches = async () => {
     try {
       const res = await fetchWalletWatches();
@@ -115,11 +255,21 @@ export default function SmartMoneyView(props: SmartMoneyViewProps) {
   });
 
   createEffect(() => {
+    if (board() !== 'hl') return;
     win();
     sort();
     minEq();
     const q = query();
     const handle = setTimeout(() => void loadLeaderboard(), q ? 200 : 0);
+    onCleanup(() => clearTimeout(handle));
+  });
+
+  createEffect(() => {
+    if (board() !== 'multi') return;
+    multiHours();
+    multiVenue();
+    const q = query();
+    const handle = setTimeout(() => void loadMulti(), q ? 200 : 0);
     onCleanup(() => clearTimeout(handle));
   });
 
@@ -145,23 +295,23 @@ export default function SmartMoneyView(props: SmartMoneyViewProps) {
     }
   };
 
-  const toggleFollow = async (row: SmartWalletRow, ev: MouseEvent) => {
+  const toggleFollowWallet = async (wallet: string, label: string | null, ev: MouseEvent) => {
     ev.stopPropagation();
-    const key = row.wallet.toLowerCase();
+    const key = wallet.toLowerCase();
     if (toggling().has(key)) return;
     setToggling((prev) => new Set([...prev, key]));
     try {
       if (followed().has(key)) {
-        await deleteWalletWatch(row.wallet);
+        await deleteWalletWatch(wallet);
         if (disposed) return;
         setFollowed((prev) => {
           const next = new Set(prev);
           next.delete(key);
           return next;
         });
-        toast({ tone: 'info', title: 'Unfollowed wallet', body: `${row.displayName ?? shortWallet(row.wallet)} removed from alerts.` });
+        toast({ tone: 'info', title: 'Unfollowed wallet', body: `${label ?? shortWallet(wallet)} removed from alerts.` });
       } else {
-        await saveWalletWatch(row.wallet, { label: row.displayName ?? undefined, minUsd: 50_000, notify: true });
+        await saveWalletWatch(wallet, { label: label ?? undefined, minUsd: 50_000, notify: true });
         if (disposed) return;
         setFollowed((prev) => {
           const next = new Set(prev);
@@ -171,7 +321,7 @@ export default function SmartMoneyView(props: SmartMoneyViewProps) {
         toast({
           tone: 'info',
           title: 'Following wallet',
-          body: `${row.displayName ?? shortWallet(row.wallet)} pinned to Hyperliquid tracking & Telegram alerts (≥$50K).`,
+          body: `${label ?? shortWallet(wallet)} added to wallet Telegram alerts (≥$50K).`,
         });
       }
     } catch (e) {
@@ -189,6 +339,8 @@ export default function SmartMoneyView(props: SmartMoneyViewProps) {
     }
   };
 
+  const toggleFollow = (row: SmartWalletRow, ev: MouseEvent) => toggleFollowWallet(row.wallet, row.displayName, ev);
+
   const copyText = async (text: string, title: string, ev: MouseEvent) => {
     ev.stopPropagation();
     try {
@@ -200,37 +352,186 @@ export default function SmartMoneyView(props: SmartMoneyViewProps) {
   };
 
   const rows = createMemo(() => snap()?.rows ?? []);
+  const multiRows = createMemo(() => multiSnap()?.rows ?? []);
 
   return (
     <div class="sm-wrap" classList={{ compact: props.compact }}>
       <div class="wi-bar">
         <span class="wi-seg">
-          <For each={WINDOWS}>
-            {(w) => (
-              <button classList={{ on: win() === w.id }} onClick={() => setWin(w.id)}>
-                {w.label}
+          <button classList={{ on: board() === 'hl' }} onClick={() => setBoard('hl')}>
+            Hyperliquid Smart Money
+          </button>
+          <button classList={{ on: board() === 'multi' }} onClick={() => setBoard('multi')}>
+            Multi-Venue Whales
+          </button>
+        </span>
+        <Show
+          when={board() === 'hl'}
+          fallback={
+            <>
+              <span class="wi-seg">
+                <For each={MULTI_HOURS}>
+                  {(m) => (
+                    <button classList={{ on: multiHours() === m.h }} onClick={() => setMultiHours(m.h)}>
+                      {m.label}
+                    </button>
+                  )}
+                </For>
+              </span>
+              <input
+                class="wi-input"
+                style={{ flex: '1 1 110px', 'min-width': '95px' }}
+                placeholder="Search wallet, venue, coin…"
+                value={query()}
+                onInput={(e) => setQuery(e.currentTarget.value)}
+              />
+              <button class="wi-btn" onClick={() => void loadMulti()} disabled={multiLoading()}>
+                <Icon name="reset" size={11} />
+                <Show when={!props.compact}>Refresh</Show>
+              </button>
+            </>
+          }
+        >
+          <span class="wi-seg">
+            <For each={WINDOWS}>
+              {(w) => (
+                <button classList={{ on: win() === w.id }} onClick={() => setWin(w.id)}>
+                  {w.label}
+                </button>
+              )}
+            </For>
+          </span>
+          <select class="wi-select" value={sort()} onChange={(e) => setSort(e.currentTarget.value as LeaderboardSort)}>
+            <For each={SORTS}>{(s) => <option value={s.id}>Sort: {s.label}</option>}</For>
+          </select>
+          <select class="wi-select" value={minEq()} onChange={(e) => setMinEq(Number(e.currentTarget.value))}>
+            <For each={EQUITY_FILTERS}>{(f) => <option value={f.value}>{f.label}</option>}</For>
+          </select>
+          <input
+            class="wi-input"
+            style={{ flex: '1 1 110px', 'min-width': '95px' }}
+            placeholder="Search 0x or trader…"
+            value={query()}
+            onInput={(e) => setQuery(e.currentTarget.value)}
+          />
+          <button class="wi-btn" onClick={() => void loadLeaderboard()} disabled={loading()}>
+            <Icon name="reset" size={11} />
+            <Show when={!props.compact}>Refresh</Show>
+          </button>
+        </Show>
+      </div>
+
+      <Show when={board() === 'multi'}>
+        <div class="wi-bar">
+          <button class="wi-btn xs" classList={{ primary: multiVenue() === 'all' }} onClick={() => setMultiVenue('all')}>
+            All Venues
+          </button>
+          <For each={multiSnap()?.venues ?? []}>
+            {(v) => (
+              <button
+                class="wi-btn xs num"
+                classList={{ primary: multiVenue() === v.venue }}
+                onClick={() => setMultiVenue(v.venue)}
+              >
+                {venueLabel(v.venue)} · {v.wallets} (${formatTurnover(v.totalUsd)})
               </button>
             )}
           </For>
-        </span>
-        <select class="wi-select" value={sort()} onChange={(e) => setSort(e.currentTarget.value as LeaderboardSort)}>
-          <For each={SORTS}>{(s) => <option value={s.id}>Sort: {s.label}</option>}</For>
-        </select>
-        <select class="wi-select" value={minEq()} onChange={(e) => setMinEq(Number(e.currentTarget.value))}>
-          <For each={EQUITY_FILTERS}>{(f) => <option value={f.value}>{f.label}</option>}</For>
-        </select>
-        <input
-          class="wi-input"
-          style={{ flex: '1 1 110px', 'min-width': '95px' }}
-          placeholder="Search 0x or trader…"
-          value={query()}
-          onInput={(e) => setQuery(e.currentTarget.value)}
-        />
-        <button class="wi-btn" onClick={() => void loadLeaderboard()} disabled={loading()}>
-          <Icon name="reset" size={11} />
-          <Show when={!props.compact}>Refresh</Show>
-        </button>
-      </div>
+        </div>
+
+        <Show when={multiError()}>{(err) => <div class="wi-err">{err()}</div>}</Show>
+
+        <Show
+          when={multiRows().length > 0}
+          fallback={
+            <div class="wi-empty">
+              {multiLoading()
+                ? 'Aggregating attributed whales across Hyperliquid, Lighter, GMX v2 & Drift…'
+                : 'No wallet-attributed whale prints captured in this window yet.'}
+            </div>
+          }
+        >
+          <div class="sm-list">
+            <For each={multiRows()}>
+              {(row) => {
+                const key = row.wallet.toLowerCase();
+                const isFollowed = () => followed().has(key);
+                const buyPct = row.totalUsd > 0 ? Math.max(0, Math.min(100, (row.buyUsd / row.totalUsd) * 100)) : 50;
+                return (
+                  <div class="sm-row-wrap">
+                    <div class="mv-row">
+                      <span class="sm-rank num">#{row.rank}</span>
+                      <div class="sm-ident">
+                        <span class="sm-name" title={row.wallet}>
+                          {row.displayName || shortWallet(row.wallet)}
+                        </span>
+                        <span class="sm-meta num">
+                          <span class="wi-badge">{venueLabel(row.venue)}</span>
+                          <span>{row.events} tx</span>
+                          <span>· avg ${formatTurnover(row.avgSizeUsd)}</span>
+                          <Show when={row.topCoin}>
+                            {(c) => (
+                              <span
+                                class="sm-chip"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  props.onJumpCoin?.(c());
+                                }}
+                              >
+                                {c()}
+                              </span>
+                            )}
+                          </Show>
+                        </span>
+                      </div>
+                      <div class="sm-pnl num">
+                        <span>${formatTurnover(row.totalUsd)}</span>
+                        <div class="wi-exp-bar" title={`Buy $${formatTurnover(row.buyUsd)} / Sell $${formatTurnover(row.sellUsd)}`}>
+                          <div class="buy" style={{ width: `${buyPct.toFixed(1)}%` }} />
+                          <div class="sell" style={{ width: `${(100 - buyPct).toFixed(1)}%` }} />
+                        </div>
+                      </div>
+                      <div class="sm-pnl num">
+                        <span classList={{ bull: row.netFlowUsd > 0, bear: row.netFlowUsd < 0 }}>{fmtSigned(row.netFlowUsd)}</span>
+                        <span class="dim" style={{ 'font-size': '.6rem' }}>
+                          {row.smartScore !== null ? `HL Score ${row.smartScore.toFixed(0)}` : formatClock(row.lastAt)}
+                        </span>
+                      </div>
+                      <div class="sm-acts">
+                        <button
+                          class="wi-btn xs"
+                          classList={{ on: isFollowed() }}
+                          data-tip={isFollowed() ? 'Following via Telegram alerts — click to unfollow' : 'Follow wallet for Telegram alerts'}
+                          disabled={toggling().has(key)}
+                          onClick={(e) => void toggleFollowWallet(row.wallet, row.displayName, e)}
+                        >
+                          <Icon name="alarm" size={11} />
+                          <Show when={!props.compact}>{isFollowed() ? 'Following' : 'Follow'}</Show>
+                        </button>
+                        <Show when={row.isEvm && props.onBacktestWallet}>
+                          <button
+                            class="wi-btn xs"
+                            data-tip="Simulate copy-trading this wallet in Strategy Tester"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              props.onBacktestWallet?.(row.wallet, row.displayName ?? undefined);
+                            }}
+                          >
+                            <Icon name="flask" size={11} />
+                            <Show when={!props.compact}>Test</Show>
+                          </button>
+                        </Show>
+                      </div>
+                    </div>
+                  </div>
+                );
+              }}
+            </For>
+          </div>
+        </Show>
+      </Show>
+
+      <Show when={board() === 'hl'}>
 
       <Show when={snap()}>
         {(s) => (
@@ -446,21 +747,28 @@ export default function SmartMoneyView(props: SmartMoneyViewProps) {
 
                               <Show when={p().exposureHistory.length > 0}>
                                 <div class="dim" style={{ 'font-size': '.62rem', 'font-weight': '700', 'text-transform': 'uppercase' }}>
-                                  Recent Exposure Snapshots ({p().exposureHistory.length})
+                                  Exposure History ({p().exposureHistory.length} snapshots)
                                 </div>
-                                <div class="wi-bar num" style={{ 'font-size': '.62rem' }}>
-                                  <For each={p().exposureHistory.slice(-8).reverse()}>
-                                    {(pt) => (
-                                      <span class="wi-pill" title={`Long $${formatTurnover(pt.longUsd)} · Short $${formatTurnover(pt.shortUsd)} · uPnL ${fmtSigned(pt.unrealizedPnl)}`}>
-                                        <span class="dim">{formatClock(pt.at)}</span>
-                                        <span classList={{ bull: pt.netExposureUsd > 0, bear: pt.netExposureUsd < 0 }}>
-                                          Net {fmtSigned(pt.netExposureUsd)}
-                                        </span>
-                                        <span class="dim">(${formatTurnover(pt.totalExposureUsd)} gross)</span>
-                                      </span>
-                                    )}
-                                  </For>
-                                </div>
+                                <Show
+                                  when={p().exposureHistory.length >= 2}
+                                  fallback={
+                                    <div class="wi-bar num" style={{ 'font-size': '.62rem' }}>
+                                      <For each={p().exposureHistory}>
+                                        {(pt) => (
+                                          <span class="wi-pill" title={`Long $${formatTurnover(pt.longUsd)} · Short $${formatTurnover(pt.shortUsd)} · uPnL ${fmtSigned(pt.unrealizedPnl)}`}>
+                                            <span class="dim">{formatClock(pt.at)}</span>
+                                            <span classList={{ bull: pt.netExposureUsd > 0, bear: pt.netExposureUsd < 0 }}>
+                                              Net {fmtSigned(pt.netExposureUsd)}
+                                            </span>
+                                            <span class="dim">(${formatTurnover(pt.totalExposureUsd)} gross)</span>
+                                          </span>
+                                        )}
+                                      </For>
+                                    </div>
+                                  }
+                                >
+                                  <ExposureHistorySvg points={p().exposureHistory} />
+                                </Show>
                               </Show>
                             </>
                           )}
@@ -473,6 +781,7 @@ export default function SmartMoneyView(props: SmartMoneyViewProps) {
             }}
           </For>
         </div>
+      </Show>
       </Show>
     </div>
   );

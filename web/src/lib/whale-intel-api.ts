@@ -6,6 +6,7 @@ import { isMarket } from './markets';
 import type {
   LeaderboardSort,
   LeaderboardWindow,
+  MultiVenueLeaderboardSnapshot,
   ShadowStrategiesResponse,
   ShadowStrategySummary,
   ShadowTradeItem,
@@ -153,4 +154,19 @@ export function deleteShadowStrategy(id: number): Promise<{ id: number; removed:
 
 export function fetchShadowTrades(id: number): Promise<{ strategyId: number; trades: ShadowTradeItem[] }> {
   return apiJson<{ strategyId: number; trades: ShadowTradeItem[] }>(`/api/whales/shadow-strategies/${id}/trades`);
+}
+
+export function fetchMultiVenueLeaderboard(opts: {
+  hours?: number;
+  venue?: string;
+  limit?: number;
+  q?: string;
+} = {}): Promise<MultiVenueLeaderboardSnapshot> {
+  const p = new URLSearchParams();
+  if (opts.hours) p.set('hours', String(opts.hours));
+  if (opts.venue && opts.venue !== 'all') p.set('venue', opts.venue);
+  if (opts.limit) p.set('limit', String(opts.limit));
+  if (opts.q?.trim()) p.set('q', opts.q.trim());
+  const qs = p.toString();
+  return apiJson<MultiVenueLeaderboardSnapshot>(`/api/whales/leaderboard/multi${qs ? `?${qs}` : ''}`);
 }

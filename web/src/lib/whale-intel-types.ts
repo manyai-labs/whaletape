@@ -306,3 +306,36 @@ export interface ShadowTradeItem {
   exitReason: string | null;
   sourceWallets: string[];
 }
+
+export interface MultiVenueSummary {
+  venue: string;
+  wallets: number;
+  events: number;
+  totalUsd: number;
+}
+
+export interface MultiVenueWalletRow {
+  rank: number;
+  wallet: string;
+  displayName: string | null;
+  venue: string;
+  events: number;
+  totalUsd: number;
+  buyUsd: number;
+  sellUsd: number;
+  netFlowUsd: number;
+  avgSizeUsd: number;
+  topCoin: string | null;
+  coinsCount: number;
+  lastAt: number;
+  isEvm: boolean;
+  smartScore: number | null;
+}
+
+export interface MultiVenueLeaderboardSnapshot {
+  updatedAt: number;
+  hours: number;
+  venue: string | null;
+  venues: MultiVenueSummary[];
+  rows: MultiVenueWalletRow[];
+}

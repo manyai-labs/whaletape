@@ -259,6 +259,7 @@ pub fn router(state: AppState, data_dir: PathBuf, web_dir: Option<PathBuf>) -> R
         .route("/whales/visual/verify", axum::routing::post(decisions::post_visual_verify))
         .route("/whales/positions", get(whale_positions))
         .route("/whales/leaderboard", get(whale_leaderboard))
+        .route("/whales/leaderboard/multi", get(whale_leaderboard_multi))
         .route("/whales/wallets/{address}", get(whale_wallet_profile))
         .route("/whales/wallets/{address}/fills", get(whale_wallet_backtest::get_wallet_fills))
         .route("/whales/backtest", axum::routing::post(whale_wallet_backtest::post_wallet_backtest))
@@ -430,6 +431,212 @@ async fn whale_leaderboard(
     Ok(Json(hl.leaderboard_snapshot(window, sort, min_av, limit, q.q.as_deref())))
 }
 
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MultiLeaderboardQuery {
+    hours: Option<i64>,
+    venue: Option<String>,
+    limit: Option<usize>,
+    q: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+struct MultiVenueRawRow {
+    wallet: String,
+    venue: String,
+    events: i64,
+    total_usd: f64,
+    buy_usd: f64,
+    sell_usd: f64,
+    top_coin: String,
+    last_at: i64,
+    coins_count: i64,
+}
+
+fn sanitize_venue_filter(raw: Option<&str>) -> Option<String> {
+    let s = raw?.trim().to_ascii_lowercase();
+    if s.is_empty() || s == "all" || s.len() > 32 {
+        return None;
+    }
+    if s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_') {
+        Some(s)
+    } else {
+        None
+    }
+}
+
+fn format_multi_venue_rows(
+    raw_rows: Vec<MultiVenueRawRow>,
+    hl_meta: &std::collections::HashMap<String, (f64, Option<String>)>,
+    query: Option<&str>,
+    limit: usize,
+) -> Vec<serde_json::Value> {
+    let q_low = query.map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty());
+    let mut out = Vec::new();
+    for r in raw_rows {
+        if r.wallet.eq_ignore_ascii_case(whale_hyperliquid::HLP_VAULT_ADDRESS) {
+            continue;
+        }
+        let is_evm = whale_hyperliquid::normalize_wallet(&r.wallet).is_some();
+        let norm = if is_evm { r.wallet.to_ascii_lowercase() } else { r.wallet.clone() };
+        let (smart_score, display_name) = if is_evm {
+            hl_meta
+                .get(&norm)
+                .map(|(sc, lbl)| (Some(*sc), lbl.clone()))
+                .unwrap_or((None, None))
+        } else {
+            (None, None)
+        };
+        if let Some(needle) = &q_low {
+            let hit = norm.to_ascii_lowercase().contains(needle)
+                || r.venue.to_ascii_lowercase().contains(needle)
+                || r.top_coin.to_ascii_lowercase().contains(needle)
+                || display_name
+                    .as_deref()
+                    .is_some_and(|n| n.to_ascii_lowercase().contains(needle));
+            if !hit {
+                continue;
+            }
+        }
+        let events = r.events.max(1);
+        let avg_size_usd = r.total_usd / (events as f64);
+        let net_flow_usd = r.buy_usd - r.sell_usd;
+        out.push(json!({
+            "rank": out.len() + 1,
+            "wallet": norm,
+            "displayName": display_name,
+            "venue": r.venue,
+            "events": r.events,
+            "totalUsd": r.total_usd,
+            "buyUsd": r.buy_usd,
+            "sellUsd": r.sell_usd,
+            "netFlowUsd": net_flow_usd,
+            "avgSizeUsd": avg_size_usd,
+            "topCoin": (!r.top_coin.is_empty()).then_some(r.top_coin),
+            "coinsCount": r.coins_count,
+            "lastAt": r.last_at,
+            "isEvm": is_evm,
+            "smartScore": smart_score,
+        }));
+        if out.len() >= limit {
+            break;
+        }
+    }
+    out
+}
+
+/// `GET /api/whales/leaderboard/multi?hours=168&venue=&limit=50&q=`
+/// Cross-venue attributed whale leaderboard aggregating Postgres `whale_event` rows
+/// across Hyperliquid, Lighter, GMX v2, Drift (Solana), and on-chain flows.
+async fn whale_leaderboard_multi(
+    State(state): State<AppState>,
+    Query(q): Query<MultiLeaderboardQuery>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let hours = q.hours.unwrap_or(168).clamp(1, 24 * 30);
+    let venue_filter = sanitize_venue_filter(q.venue.as_deref());
+    let limit = q.limit.unwrap_or(50).clamp(1, 100);
+    let now = tradoor_store::now_ms();
+    let since = now - hours * 3_600_000;
+    let hlp = whale_hyperliquid::HLP_VAULT_ADDRESS;
+
+    let client = state.pool.get().await?;
+    let raw_pg = client
+        .query(
+            "WITH base AS (
+                 SELECT wallet, venue, coin, side, usd, at
+                 FROM whale_event
+                 WHERE wallet IS NOT NULL
+                   AND at >= $1
+                   AND LOWER(wallet) <> $3
+                   AND ($2::text IS NULL OR venue = $2)
+             ),
+             coin_totals AS (
+                 SELECT wallet, venue, coin, SUM(usd) AS coin_usd,
+                        ROW_NUMBER() OVER (PARTITION BY wallet, venue ORDER BY SUM(usd) DESC, coin ASC) AS rn
+                 FROM base
+                 GROUP BY wallet, venue, coin
+             ),
+             agg AS (
+                 SELECT
+                     wallet,
+                     venue,
+                     COUNT(*)::bigint AS events,
+                     COALESCE(SUM(usd), 0)::double precision AS total_usd,
+                     COALESCE(SUM(CASE WHEN side = 'buy' THEN usd ELSE 0 END), 0)::double precision AS buy_usd,
+                     COALESCE(SUM(CASE WHEN side = 'sell' THEN usd ELSE 0 END), 0)::double precision AS sell_usd,
+                     MAX(at) AS last_at,
+                     COUNT(DISTINCT coin)::bigint AS coins_count
+                 FROM base
+                 GROUP BY wallet, venue
+             )
+             SELECT
+                 a.wallet,
+                 a.venue,
+                 a.events,
+                 a.total_usd,
+                 a.buy_usd,
+                 a.sell_usd,
+                 COALESCE(ct.coin, '') AS top_coin,
+                 a.last_at,
+                 a.coins_count
+             FROM agg a
+             LEFT JOIN coin_totals ct ON ct.wallet = a.wallet AND ct.venue = a.venue AND ct.rn = 1
+             ORDER BY a.total_usd DESC, a.events DESC, a.wallet ASC
+             LIMIT 250",
+            &[&since, &venue_filter, &hlp],
+        )
+        .await?;
+    let venue_pg = client
+        .query(
+            "SELECT venue, COUNT(DISTINCT wallet)::bigint AS wallets, COUNT(*)::bigint AS events,
+                    COALESCE(SUM(usd), 0)::double precision AS total_usd
+             FROM whale_event
+             WHERE wallet IS NOT NULL AND at >= $1 AND LOWER(wallet) <> $2
+             GROUP BY venue
+             ORDER BY 4 DESC",
+            &[&since, &hlp],
+        )
+        .await?;
+    let raw_rows: Vec<MultiVenueRawRow> = raw_pg
+        .into_iter()
+        .map(|r| MultiVenueRawRow {
+            wallet: r.get(0),
+            venue: r.get(1),
+            events: r.get(2),
+            total_usd: r.get(3),
+            buy_usd: r.get(4),
+            sell_usd: r.get(5),
+            top_coin: r.get(6),
+            last_at: r.get(7),
+            coins_count: r.get(8),
+        })
+        .collect();
+    let venues: Vec<serde_json::Value> = venue_pg
+        .into_iter()
+        .map(|r| {
+            json!({
+                "venue": r.get::<_, String>(0),
+                "wallets": r.get::<_, i64>(1),
+                "events": r.get::<_, i64>(2),
+                "totalUsd": r.get::<_, f64>(3),
+            })
+        })
+        .collect();
+    let hl_meta = state
+        .hl_whales
+        .as_ref()
+        .map(|h| h.smart_meta_map())
+        .unwrap_or_default();
+    let rows = format_multi_venue_rows(raw_rows, &hl_meta, q.q.as_deref(), limit);
+    Ok(Json(json!({
+        "updatedAt": now,
+        "hours": hours,
+        "venue": venue_filter,
+        "venues": venues,
+        "rows": rows,
+    })))
+}
+
 async fn whale_wallet_profile(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -482,5 +689,66 @@ mod tests {
         assert!(valid_owner("e6a9ab8350808f3e8e1d6ae47f423b31") && !valid_owner("short") && !valid_owner("has spaces in it"));
         assert_eq!(short_owner("e6a9ab8350808f3e8e1d6ae47f423b31"), "e6a9ab83", "eight characters name it without handing it over");
         assert_eq!(short_owner("abc"), "abc", "and a malformed one is not cut mid-character");
+    }
+
+    #[test]
+    fn multi_venue_leaderboard_filters_hlp_enriches_evm_and_handles_non_evm_venues() {
+        let mut hl_meta = std::collections::HashMap::new();
+        let evm = "0x1111111111111111111111111111111111111111".to_string();
+        hl_meta.insert(evm.clone(), (82.5, Some("AlphaDesk".into())));
+
+        let raw = vec![
+            MultiVenueRawRow {
+                wallet: whale_hyperliquid::HLP_VAULT_ADDRESS.into(),
+                venue: "hyperliquid-perp".into(),
+                events: 99,
+                total_usd: 50_000_000.0,
+                buy_usd: 25_000_000.0,
+                sell_usd: 25_000_000.0,
+                top_coin: "BTC".into(),
+                last_at: 1_000,
+                coins_count: 5,
+            },
+            MultiVenueRawRow {
+                wallet: evm.to_ascii_uppercase(),
+                venue: "gmx-perp".into(),
+                events: 4,
+                total_usd: 2_000_000.0,
+                buy_usd: 1_600_000.0,
+                sell_usd: 400_000.0,
+                top_coin: "ETH".into(),
+                last_at: 2_000,
+                coins_count: 2,
+            },
+            MultiVenueRawRow {
+                wallet: "lighter#42891".into(),
+                venue: "lighter-perp".into(),
+                events: 10,
+                total_usd: 1_500_000.0,
+                buy_usd: 500_000.0,
+                sell_usd: 1_000_000.0,
+                top_coin: "SOL".into(),
+                last_at: 3_000,
+                coins_count: 1,
+            },
+        ];
+
+        let all = format_multi_venue_rows(raw.clone(), &hl_meta, None, 10);
+        assert_eq!(all.len(), 2, "HLP vault must be excluded");
+        assert_eq!(all[0]["wallet"], evm);
+        assert_eq!(all[0]["isEvm"], true);
+        assert_eq!(all[0]["displayName"], "AlphaDesk");
+        assert_eq!(all[0]["smartScore"], 82.5);
+        assert_eq!(all[0]["netFlowUsd"], 1_200_000.0);
+        assert_eq!(all[1]["wallet"], "lighter#42891");
+        assert_eq!(all[1]["isEvm"], false);
+        assert_eq!(all[1]["netFlowUsd"], -500_000.0);
+
+        let filtered = format_multi_venue_rows(raw, &hl_meta, Some("lighter"), 10);
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0]["rank"], 1);
+        assert_eq!(sanitize_venue_filter(Some("GMX-Perp")), Some("gmx-perp".into()));
+        assert_eq!(sanitize_venue_filter(Some("all")), None);
+        assert_eq!(sanitize_venue_filter(Some("bad;DROP TABLE")), None);
     }
 }
