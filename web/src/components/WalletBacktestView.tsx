@@ -1,0 +1,642 @@
+/** Wallet-Follow Copy-Trade Strategy Tester View (lazy-loaded).
+ *  Fetches historical Hyperliquid fills + candles once via `/api/whales/backtest`, then re-runs
+ *  `simulateWalletCopy` locally in <2ms on any parameter tweak (lag, SL/TP, leverage, sizing,
+ *  mirror/inverse, coin filter, multi-wallet consensus). */
+
+import { createEffect, createMemo, createSignal, For, onMount, Show } from 'solid-js';
+import { formatPrice, formatTurnover, priceDecimals } from '../lib/format';
+import { Icon } from '../lib/icons';
+import { toast } from '../lib/toasts';
+import { formatAlertTime } from '../lib/timezone';
+import { DEFAULT_WALLET_BT_CONFIG, simulateWalletCopy, tradesToCsv } from '../lib/wallet-backtest';
+import { fetchSmartLeaderboard, runWalletBacktest, shortWallet } from '../lib/whale-intel-api';
+import type {
+  CandleTuple,
+  CopyMode,
+  CopySizing,
+  EquityPoint,
+  SmartWalletRow,
+  WalletBacktestConfig,
+  WalletBacktestReport,
+  WalletFillSeries,
+} from '../lib/whale-intel-types';
+import './intel.css';
+
+export interface WalletBacktestViewProps {
+  initialWallets?: Array<{ wallet: string; label?: string }>;
+  onJumpChart?(coin: string, fromMs: number, toMs: number): void;
+  compact?: boolean;
+}
+
+const LOOKBACKS = [7, 14, 30, 90] as const;
+const LAG_OPTIONS = [
+  { label: '0m (Instant)', ms: 0 },
+  { label: '1m lag', ms: 60_000 },
+  { label: '5m lag', ms: 300_000 },
+  { label: '15m lag', ms: 900_000 },
+  { label: '1h lag', ms: 3_600_000 },
+] as const;
+
+const EVM_RE = /^0x[a-fA-F0-9]{40}$/;
+
+const fmtMoney = (v: number): string => `${v >= 0 ? '+' : '-'}$${formatTurnover(Math.abs(v))}`;
+const fmtPct = (v: number): string => `${v >= 0 ? '+' : ''}${v.toFixed(2)}%`;
+
+function fmtHold(ms: number): string {
+  if (!Number.isFinite(ms) || ms <= 0) return '—';
+  const min = ms / 60_000;
+  if (min < 60) return `${Math.round(min)}m`;
+  const h = min / 60;
+  if (h < 48) return `${h.toFixed(1)}h`;
+  return `${(h / 24).toFixed(1)}d`;
+}
+
+function EquityCurveSvg(props: { curve: readonly EquityPoint[]; initialCapital: number; benchmarkCoin: string | null }) {
+  const geom = createMemo(() => {
+    const pts = props.curve;
+    if (pts.length < 2) return null;
+    const W = 600;
+    const H = 150;
+    const padX = 8;
+    const padY = 12;
+    let minY = props.initialCapital;
+    let maxY = props.initialCapital;
+    for (const p of pts) {
+      if (p.equity < minY) minY = p.equity;
+      if (p.equity > maxY) maxY = p.equity;
+      if (p.benchmarkEquity !== null) {
+        if (p.benchmarkEquity < minY) minY = p.benchmarkEquity;
+        if (p.benchmarkEquity > maxY) maxY = p.benchmarkEquity;
+      }
+    }
+    const spanY = Math.max(1, maxY - minY);
+    const t0 = pts[0]!.t;
+    const t1 = Math.max(t0 + 1, pts[pts.length - 1]!.t);
+    const xOf = (t: number, idx: number) =>
+      t1 > t0 ? padX + ((t - t0) / (t1 - t0)) * (W - padX * 2) : padX + (idx / (pts.length - 1)) * (W - padX * 2);
+    const yOf = (v: number) => H - padY - ((v - minY) / spanY) * (H - padY * 2);
+
+    const eqLine = pts.map((p, i) => `${i === 0 ? 'M' : 'L'}${xOf(p.t, i).toFixed(1)},${yOf(p.equity).toFixed(1)}`).join(' ');
+    const baseY = yOf(props.initialCapital);
+    const area = `${eqLine} L${xOf(pts[pts.length - 1]!.t, pts.length - 1).toFixed(1)},${(H - padY).toFixed(1)} L${padX},${(H - padY).toFixed(1)} Z`;
+
+    const benchPts = pts.filter((p) => p.benchmarkEquity !== null);
+    const benchLine =
+      benchPts.length >= 2
+        ? benchPts
+            .map((p, i) => `${i === 0 ? 'M' : 'L'}${xOf(p.t, i).toFixed(1)},${yOf(p.benchmarkEquity!).toFixed(1)}`)
+            .join(' ')
+        : null;
+
+    const lastEq = pts[pts.length - 1]!.equity;
+    return { W, H, eqLine, area, benchLine, baseY, minY, maxY, bull: lastEq >= props.initialCapital };
+  });
+
+  return (
+    <Show when={geom()}>
+      {(g) => (
+        <div class="wbt-svg-wrap">
+          <div class="wbt-legend num">
+            <span>
+              <strong classList={{ bull: g().bull, bear: !g().bull }}>Strategy Equity</strong>
+              <Show when={g().benchLine && props.benchmarkCoin}>
+                {' · '}
+                <span class="dim">--- {props.benchmarkCoin} Buy &amp; Hold</span>
+              </Show>
+            </span>
+            <span>
+              Low ${formatTurnover(g().minY)} · High ${formatTurnover(g().maxY)}
+            </span>
+          </div>
+          <svg class="wbt-svg" viewBox={`0 0 ${g().W} ${g().H}`} preserveAspectRatio="none">
+            <line
+              x1="0"
+              x2={g().W}
+              y1={g().baseY}
+              y2={g().baseY}
+              stroke="var(--border)"
+              stroke-dasharray="3 3"
+              stroke-width="1"
+            />
+            <path d={g().area} fill={g().bull ? 'var(--bull)' : 'var(--bear)'} fill-opacity="0.10" />
+            <Show when={g().benchLine}>
+              {(bl) => <path d={bl()} fill="none" stroke="var(--dim)" stroke-width="1.3" stroke-dasharray="4 3" opacity="0.75" />}
+            </Show>
+            <path d={g().eqLine} fill="none" stroke={g().bull ? 'var(--bull)' : 'var(--bear)'} stroke-width="2" />
+          </svg>
+        </div>
+      )}
+    </Show>
+  );
+}
+
+export default function WalletBacktestView(props: WalletBacktestViewProps) {
+  const [basket, setBasket] = createSignal<Array<{ wallet: string; label?: string }>>([]);
+  const [manualAddr, setManualAddr] = createSignal('');
+  const [suggestions, setSuggestions] = createSignal<SmartWalletRow[]>([]);
+  const [days, setDays] = createSignal<number>(30);
+  const [cfg, setCfg] = createSignal<WalletBacktestConfig>({ ...DEFAULT_WALLET_BT_CONFIG });
+  const [coinText, setCoinText] = createSignal('');
+
+  const [loading, setLoading] = createSignal(false);
+  const [error, setError] = createSignal<string | null>(null);
+  const [rawSeries, setRawSeries] = createSignal<WalletFillSeries[] | null>(null);
+  const [rawCandles, setRawCandles] = createSignal<Record<string, CandleTuple[]>>({});
+  const [serverReport, setServerReport] = createSignal<WalletBacktestReport | null>(null);
+  const [totalFills, setTotalFills] = createSignal(0);
+
+  const patchCfg = (patch: Partial<WalletBacktestConfig>) => setCfg((prev) => ({ ...prev, ...patch }));
+
+  const addWallet = (wallet: string, label?: string) => {
+    const clean = wallet.trim().toLowerCase();
+    if (!EVM_RE.test(clean)) {
+      toast({ tone: 'warn', title: 'Invalid address', body: 'Enter a valid 42-character 0x Hyperliquid wallet address.' });
+      return;
+    }
+    setBasket((prev) => {
+      if (prev.some((w) => w.wallet === clean)) return prev;
+      if (prev.length >= 5) {
+        toast({ tone: 'warn', title: 'Basket full', body: 'You can compare up to 5 wallets per backtest.' });
+        return prev;
+      }
+      return [...prev, { wallet: clean, label }];
+    });
+  };
+
+  const removeWallet = (wallet: string) => {
+    setBasket((prev) => prev.filter((w) => w.wallet !== wallet));
+  };
+
+  const runFetch = async (walletsOverride?: string[]) => {
+    const targets = walletsOverride ?? basket().map((w) => w.wallet);
+    if (targets.length === 0) {
+      setError('Add at least one Hyperliquid 0x wallet from Smart Money or paste an address above.');
+      return;
+    }
+    setLoading(true);
+    setError(null);
+    try {
+      const resp = await runWalletBacktest({
+        wallets: targets,
+        days: days(),
+        config: cfg(),
+        includeRaw: true,
+      });
+      setTotalFills(resp.totalFills);
+      setRawSeries(resp.series ?? null);
+      setRawCandles(resp.candles ?? {});
+      setServerReport(resp.result);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Backtest request failed');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  onMount(async () => {
+    try {
+      const lb = await fetchSmartLeaderboard({ window: 'month', sort: 'score', limit: 15 });
+      setSuggestions(lb.rows);
+      if (basket().length === 0 && (!props.initialWallets || props.initialWallets.length === 0) && lb.rows[0]) {
+        const top = lb.rows[0];
+        setBasket([{ wallet: top.wallet, label: top.displayName ?? undefined }]);
+      }
+    } catch {
+      // Offline or warming up
+    }
+  });
+
+  // React to incoming `initialWallets` (e.g. clicking "Test" on a Smart Money row)
+  let lastInitKey = '';
+  createEffect(() => {
+    const incoming = props.initialWallets;
+    if (!incoming || incoming.length === 0) return;
+    const key = incoming.map((w) => w.wallet.toLowerCase()).join(',');
+    if (key === lastInitKey) return;
+    lastInitKey = key;
+    const normalized = incoming
+      .map((w) => ({ wallet: w.wallet.trim().toLowerCase(), label: w.label }))
+      .filter((w) => EVM_RE.test(w.wallet))
+      .slice(0, 5);
+    if (normalized.length > 0) {
+      setBasket(normalized);
+      void runFetch(normalized.map((w) => w.wallet));
+    }
+  });
+
+  // Instant local re-simulation whenever user tweaks strategy parameters on fetched fills/candles!
+  const report = createMemo<WalletBacktestReport | null>(() => {
+    const series = rawSeries();
+    if (series) {
+      return simulateWalletCopy(series, rawCandles(), cfg());
+    }
+    return serverReport();
+  });
+
+  const exportCsv = () => {
+    const rep = report();
+    if (!rep || rep.trades.length === 0) return;
+    const blob = new Blob([tradesToCsv(rep.trades)], { type: 'text/csv;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `whaletape-wallet-backtest-${days()}d.csv`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  return (
+    <div class="wbt-wrap" classList={{ compact: props.compact }}>
+      <div class="wi-card">
+        <div class="wi-card-head">
+          <span>Tracked Wallet Basket (1–5 Hyperliquid Wallets)</span>
+          <span class="wi-seg">
+            <For each={LOOKBACKS}>
+              {(d) => (
+                <button classList={{ on: days() === d }} onClick={() => setDays(d)}>
+                  {d}d
+                </button>
+              )}
+            </For>
+          </span>
+        </div>
+
+        <div class="wi-bar">
+          <For each={basket()} fallback={<span class="dim">Pick a Smart Money wallet or paste a 0x address.</span>}>
+            {(w) => (
+              <span class="wi-pill num" title={w.wallet}>
+                <span>{w.label ? `${w.label} (${shortWallet(w.wallet)})` : shortWallet(w.wallet)}</span>
+                <button aria-label="Remove wallet" onClick={() => removeWallet(w.wallet)}>
+                  <Icon name="close" size={10} />
+                </button>
+              </span>
+            )}
+          </For>
+        </div>
+
+        <div class="wi-bar">
+          <Show when={suggestions().length > 0}>
+            <select
+              class="wi-select"
+              value=""
+              onChange={(e) => {
+                const addr = e.currentTarget.value;
+                const hit = suggestions().find((s) => s.wallet === addr);
+                if (addr) addWallet(addr, hit?.displayName ?? undefined);
+                e.currentTarget.value = '';
+              }}
+            >
+              <option value="">+ Pick from Smart Money…</option>
+              <For each={suggestions()}>
+                {(s) => (
+                  <option value={s.wallet}>
+                    #{s.rank} {s.displayName || shortWallet(s.wallet)} (Score {s.smartScore.toFixed(0)})
+                  </option>
+                )}
+              </For>
+            </select>
+          </Show>
+          <input
+            class="wi-input"
+            style={{ flex: '1 1 160px', 'min-width': '120px' }}
+            placeholder="Paste 0x wallet address…"
+            value={manualAddr()}
+            onInput={(e) => setManualAddr(e.currentTarget.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' && manualAddr().trim()) {
+                addWallet(manualAddr());
+                setManualAddr('');
+              }
+            }}
+          />
+          <button
+            class="wi-btn"
+            onClick={() => {
+              if (!manualAddr().trim()) return;
+              addWallet(manualAddr());
+              setManualAddr('');
+            }}
+          >
+            <Icon name="plus" size={11} /> Add
+          </button>
+          <button class="wi-btn primary" onClick={() => void runFetch()} disabled={loading() || basket().length === 0}>
+            <Icon name="play" size={11} />
+            {loading() ? 'Fetching fills…' : 'Run Backtest'}
+          </button>
+        </div>
+
+        <div class="wbt-controls">
+          <div class="wbt-field">
+            <label>Direction</label>
+            <span class="wi-seg">
+              <button classList={{ on: cfg().mode === 'mirror' }} onClick={() => patchCfg({ mode: 'mirror' as CopyMode })}>
+                Mirror
+              </button>
+              <button classList={{ on: cfg().mode === 'inverse' }} onClick={() => patchCfg({ mode: 'inverse' as CopyMode })}>
+                Inverse
+              </button>
+            </span>
+          </div>
+          <div class="wbt-field">
+            <label>Capital ($)</label>
+            <input
+              class="wi-input num"
+              type="number"
+              min="100"
+              step="1000"
+              value={cfg().initialCapital}
+              onInput={(e) => patchCfg({ initialCapital: Number(e.currentTarget.value) || 10_000 })}
+            />
+          </div>
+          <div class="wbt-field">
+            <label>Position Sizing</label>
+            <select class="wi-select" value={cfg().sizing} onChange={(e) => patchCfg({ sizing: e.currentTarget.value as CopySizing })}>
+              <option value="fixed_pct">Fixed % Equity</option>
+              <option value="fixed_usd">Fixed $ Notional</option>
+              <option value="proportional">Proportional</option>
+            </select>
+          </div>
+          <div class="wbt-field">
+            <label>{cfg().sizing === 'fixed_pct' ? 'Size (% Eq)' : cfg().sizing === 'fixed_usd' ? 'Size ($)' : 'Scale (×)'}</label>
+            <input
+              class="wi-input num"
+              type="number"
+              min="0.1"
+              step={cfg().sizing === 'fixed_usd' ? '500' : cfg().sizing === 'proportional' ? '0.25' : '5'}
+              value={cfg().sizeValue}
+              onInput={(e) => patchCfg({ sizeValue: Number(e.currentTarget.value) || 20 })}
+            />
+          </div>
+          <div class="wbt-field">
+            <label>Leverage (×)</label>
+            <input
+              class="wi-input num"
+              type="number"
+              min="1"
+              max="20"
+              step="1"
+              value={cfg().leverage}
+              onInput={(e) => patchCfg({ leverage: Number(e.currentTarget.value) || 1 })}
+            />
+          </div>
+          <div class="wbt-field">
+            <label>Execution Lag</label>
+            <select class="wi-select" value={cfg().lagMs} onChange={(e) => patchCfg({ lagMs: Number(e.currentTarget.value) })}>
+              <For each={LAG_OPTIONS}>{(l) => <option value={l.ms}>{l.label}</option>}</For>
+            </select>
+          </div>
+          <div class="wbt-field">
+            <label>Slip / Fee (bps)</label>
+            <div style={{ display: 'flex', gap: '4px' }}>
+              <input
+                class="wi-input num"
+                style={{ width: '50%' }}
+                type="number"
+                min="0"
+                max="200"
+                step="1"
+                title="Slippage (bps)"
+                value={cfg().slippageBps}
+                onInput={(e) => patchCfg({ slippageBps: Number(e.currentTarget.value) || 0 })}
+              />
+              <input
+                class="wi-input num"
+                style={{ width: '50%' }}
+                type="number"
+                min="0"
+                max="100"
+                step="0.5"
+                title="Taker fee (bps)"
+                value={cfg().feeBps}
+                onInput={(e) => patchCfg({ feeBps: Number(e.currentTarget.value) || 0 })}
+              />
+            </div>
+          </div>
+          <div class="wbt-field">
+            <label>Stop-Loss / TP (%)</label>
+            <div style={{ display: 'flex', gap: '4px' }}>
+              <input
+                class="wi-input num"
+                style={{ width: '50%' }}
+                type="number"
+                min="0"
+                max="90"
+                step="0.5"
+                placeholder="SL%"
+                value={cfg().stopLossPct ?? ''}
+                onInput={(e) => {
+                  const v = e.currentTarget.value.trim();
+                  patchCfg({ stopLossPct: v ? Number(v) : null });
+                }}
+              />
+              <input
+                class="wi-input num"
+                style={{ width: '50%' }}
+                type="number"
+                min="0"
+                max="500"
+                step="1"
+                placeholder="TP%"
+                value={cfg().takeProfitPct ?? ''}
+                onInput={(e) => {
+                  const v = e.currentTarget.value.trim();
+                  patchCfg({ takeProfitPct: v ? Number(v) : null });
+                }}
+              />
+            </div>
+          </div>
+          <div class="wbt-field">
+            <label>Coins (optional)</label>
+            <input
+              class="wi-input"
+              placeholder="BTC, ETH, SOL"
+              value={coinText()}
+              onInput={(e) => {
+                const raw = e.currentTarget.value;
+                setCoinText(raw);
+                patchCfg({
+                  coins: raw
+                    .split(/[,\s]+/)
+                    .map((s) => s.trim().toUpperCase())
+                    .filter(Boolean),
+                });
+              }}
+            />
+          </div>
+          <Show when={basket().length >= 2}>
+            <div class="wbt-field">
+              <label>Min Consensus</label>
+              <select class="wi-select" value={cfg().minConsensus} onChange={(e) => patchCfg({ minConsensus: Number(e.currentTarget.value) })}>
+                <For each={Array.from({ length: basket().length }, (_, i) => i + 1)}>
+                  {(n) => <option value={n}>{n} of {basket().length} wallets</option>}
+                </For>
+              </select>
+            </div>
+          </Show>
+        </div>
+      </div>
+
+      <Show when={error()}>{(err) => <div class="wi-err">{err()}</div>}</Show>
+
+      <Show
+        when={report()}
+        fallback={
+          <div class="wi-empty">
+            {loading()
+              ? 'Loading Hyperliquid historical fills and candles…'
+              : 'Select 1–5 Hyperliquid wallets and click Run Backtest to simulate historical copy-trading performance.'}
+          </div>
+        }
+      >
+        {(rep) => {
+          const s = () => rep().summary;
+          return (
+            <>
+              <div class="wi-grid num">
+                <div class="wi-kpi">
+                  <span class="wi-kpi-lbl">Net Profit</span>
+                  <span class="wi-kpi-val" classList={{ bull: s().netProfitUsd > 0, bear: s().netProfitUsd < 0 }}>
+                    {fmtMoney(s().netProfitUsd)}
+                  </span>
+                  <span class="wi-kpi-sub" classList={{ bull: s().netProfitPct > 0, bear: s().netProfitPct < 0 }}>
+                    {fmtPct(s().netProfitPct)} · Eq ${formatTurnover(s().finalEquity)}
+                  </span>
+                </div>
+                <div class="wi-kpi">
+                  <span class="wi-kpi-lbl">Max Drawdown</span>
+                  <span class="wi-kpi-val bear">-{s().maxDrawdownPct.toFixed(2)}%</span>
+                  <span class="wi-kpi-sub">-${formatTurnover(s().maxDrawdownUsd)} peak-to-trough</span>
+                </div>
+                <div class="wi-kpi">
+                  <span class="wi-kpi-lbl">Win Rate</span>
+                  <span class="wi-kpi-val">{(s().winRate * 100).toFixed(1)}%</span>
+                  <span class="wi-kpi-sub">
+                    {s().winningTrades}W / {s().losingTrades}L ({s().totalTrades} trades)
+                  </span>
+                </div>
+                <div class="wi-kpi">
+                  <span class="wi-kpi-lbl">Profit Factor</span>
+                  <span class="wi-kpi-val" classList={{ bull: s().profitFactor >= 1.2, bear: s().profitFactor > 0 && s().profitFactor < 1 }}>
+                    {s().profitFactor.toFixed(2)}
+                  </span>
+                  <span class="wi-kpi-sub">Exp {fmtMoney(s().expectancyUsd)}/trade</span>
+                </div>
+                <div class="wi-kpi">
+                  <span class="wi-kpi-lbl">Sharpe / Sortino</span>
+                  <span class="wi-kpi-val">
+                    {s().sharpe.toFixed(2)} / {s().sortino.toFixed(2)}
+                  </span>
+                  <span class="wi-kpi-sub">Avg hold {fmtHold(s().avgHoldMs)}</span>
+                </div>
+                <div class="wi-kpi">
+                  <span class="wi-kpi-lbl">Costs &amp; Benchmark</span>
+                  <span class="wi-kpi-val">-${formatTurnover(s().totalFeesUsd + s().totalSlippageUsd)}</span>
+                  <span class="wi-kpi-sub">
+                    {s().benchmarkReturnPct !== null && s().benchmarkCoin
+                      ? `${s().benchmarkCoin} B&H ${fmtPct(s().benchmarkReturnPct!)}`
+                      : `${totalFills()} raw fills`}
+                  </span>
+                </div>
+              </div>
+
+              <EquityCurveSvg curve={rep().equityCurve} initialCapital={s().initialCapital} benchmarkCoin={s().benchmarkCoin} />
+
+              <Show when={rep().byCoin.length > 0}>
+                <div class="wi-card">
+                  <div class="wi-card-head">
+                    <span>Per-Coin Breakdown ({rep().byCoin.length})</span>
+                  </div>
+                  <div style={{ 'overflow-x': 'auto' }}>
+                    <table class="wi-table num">
+                      <thead>
+                        <tr>
+                          <th>Coin</th>
+                          <th class="r">Trades</th>
+                          <th class="r">Win %</th>
+                          <th class="r">Volume</th>
+                          <th class="r">Net PnL</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        <For each={rep().byCoin.slice(0, 12)}>
+                          {(c) => (
+                            <tr>
+                              <td style={{ 'font-weight': '600' }}>{c.coin}</td>
+                              <td class="r">{c.trades}</td>
+                              <td class="r">{(c.winRate * 100).toFixed(0)}%</td>
+                              <td class="r dim">${formatTurnover(c.grossVolumeUsd)}</td>
+                              <td class="r" classList={{ bull: c.netPnlUsd > 0, bear: c.netPnlUsd < 0 }}>
+                                {fmtMoney(c.netPnlUsd)}
+                              </td>
+                            </tr>
+                          )}
+                        </For>
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              </Show>
+
+              <div class="wi-card">
+                <div class="wi-card-head">
+                  <span>Simulated Trades ({rep().trades.length})</span>
+                  <button class="wi-btn xs" onClick={exportCsv} disabled={rep().trades.length === 0}>
+                    Export CSV
+                  </button>
+                </div>
+                <Show
+                  when={rep().trades.length > 0}
+                  fallback={<div class="wi-empty">No trades triggered with the current filters and consensus rules.</div>}
+                >
+                  <div style={{ 'overflow-x': 'auto', 'max-height': '260px', 'overflow-y': 'auto' }}>
+                    <table class="wi-table num">
+                      <thead>
+                        <tr>
+                          <th>#</th>
+                          <th>Coin</th>
+                          <th>Side</th>
+                          <th>Entry → Exit</th>
+                          <th class="r">Entry Px</th>
+                          <th class="r">Exit Px</th>
+                          <th class="r">Net PnL</th>
+                          <th>Reason</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        <For each={[...rep().trades].reverse().slice(0, 150)}>
+                          {(t) => {
+                            const dec = priceDecimals(t.entryPx);
+                            return (
+                              <tr
+                                class="clickable"
+                                title="Click to jump linked chart to this trade window"
+                                onClick={() => props.onJumpChart?.(t.coin, t.entryTime, t.exitTime)}
+                              >
+                                <td class="dim">{t.id}</td>
+                                <td style={{ 'font-weight': '600' }}>{t.coin}</td>
+                                <td classList={{ bull: t.side === 'long', bear: t.side === 'short' }}>{t.side.toUpperCase()}</td>
+                                <td class="dim">
+                                  {formatAlertTime(t.entryTime)} → {formatAlertTime(t.exitTime)}
+                                </td>
+                                <td class="r">{formatPrice(t.entryPx, dec)}</td>
+                                <td class="r">{formatPrice(t.exitPx, dec)}</td>
+                                <td class="r" classList={{ bull: t.netPnlUsd > 0, bear: t.netPnlUsd < 0 }}>
+                                  {fmtMoney(t.netPnlUsd)} ({fmtPct(t.returnPct)})
+                                </td>
+                                <td class="dim">{t.exitReason.replaceAll('_', ' ')}</td>
+                              </tr>
+                            );
+                          }}
+                        </For>
+                      </tbody>
+                    </table>
+                  </div>
+                </Show>
+              </div>
+            </>
+          );
+        }}
+      </Show>
+    </div>
+  );
+}

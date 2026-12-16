@@ -47,6 +47,8 @@ export interface TesterProps {
 
 /** Live trading of the strategy: in the order system, loaded only when opened. */
 const StrategyLive = lazy(() => import('../trade/StrategyLive').then((m) => ({ default: m.StrategyLive })));
+/** Wallet-Follow Copy-Trade Strategy Tester: loaded only when switched to wallet mode. */
+const WalletBacktestView = lazy(() => import('./WalletBacktestView'));
 
 const TABS: { id: string; label: string }[] = [
   { id: 'summary', label: 'Summary' },
@@ -64,6 +66,7 @@ const when = (ms: number) => (Number.isFinite(ms) ? formatAlertTime(ms) : '—')
 
 export function StrategyTester(props: TesterProps) {
   const [liveOpen, setLiveOpen] = createSignal(false);
+  const [walletMode, setWalletMode] = createSignal(false);
   const ok = (): Ok | null => (props.result?.ok ? props.result : null);
   const failed = () => (props.result && !props.result.ok ? props.result : null);
   const rows = createMemo(() => {
@@ -151,6 +154,14 @@ export function StrategyTester(props: TesterProps) {
         <button class="iconbtn" classList={{ on: props.state.alerts }} aria-label={tl('Notify on the strategy\'s orders')} data-tip={props.state.alerts ? 'A notice whenever a bar closes with an order, while WhaleTape is open · click to stop' : 'Tell me when a bar closes with an order, while WhaleTape is open'} onClick={() => void toggleAlerts(props)}>
           <Icon name="alarm" size={13} />
         </button>
+        <button
+          class="tb bt-live"
+          classList={{ on: walletMode() }}
+          data-tip="Measure historical results of copy-trading Hyperliquid whale wallets"
+          onClick={() => setWalletMode((v) => !v)}
+        >
+          Wallets
+        </button>
         <button class="tb bt-live" classList={{ on: liveOpen() }} data-tip="Trade this strategy on an account as its bars close" onClick={() => setLiveOpen(!liveOpen())}>
           Live
         </button>
@@ -169,49 +180,65 @@ export function StrategyTester(props: TesterProps) {
       <Show when={liveOpen()}>
         <StrategyLive market={props.market} timeframe={props.timeframe} onOn={() => !props.state.alerts && props.onChange({ alerts: true })} />
       </Show>
-      <Tabs class="bt-tabs" items={TABS.map((t) => ({ id: t.id, label: tl(t.label) }))} value={props.state.tab} onChange={(tab) => props.onChange({ tab })} />
-      <div class="bt-body">
-        <Switch>
-          <Match when={props.state.tab === 'strategy'}>
-            <BacktestSetup {...props} />
-          </Match>
-          <Match when={props.state.tab === 'optimize' || props.state.tab === 'markets'}>
-            <BacktestLab {...props} tab={props.state.tab} />
-          </Match>
-          <Match when={!props.run}>
-            <p class="bt-empty">
-              {tl('Nothing to test yet:')} {props.state.source === 'script' ? tl('choose one of the library’s strategies') : props.state.source === 'code' ? tl('write a strategy, or start from an example') : tl('add a condition to enter on')}.{' '}
-              <button class="linkbtn" onClick={() => props.onChange({ tab: 'strategy' })}>
-                {tl('Open the strategy')}
-              </button>
-            </p>
-          </Match>
-          <Match when={!ok()}>
-            <p class="bt-empty">
-              <Show when={failed()} fallback={props.result === null ? 'Working it out on the chart’s bars…' : 'No result yet.'}>
-                {(f) => (
-                  <>
-                    {tl('The strategy does not run:')} {f().line > 0 ? tlf('line {0}, column {1}: ', f().line, f().col) : ''}
-                    {f().message}.{' '}
-                    <button class="linkbtn" onClick={() => props.onChange({ tab: 'strategy' })}>
-                      {tl('Open the strategy')}
-                    </button>
-                  </>
-                )}
-              </Show>
-            </p>
-          </Match>
-          <Match when={props.state.tab === 'trades'}>
-            <Trades rows={rows()} result={ok()!} precision={props.precision} market={props.market} onShow={props.onShowSpan} />
-          </Match>
-          <Match when={props.state.tab === 'charts'}>
-            <BacktestCharts result={ok()!} rows={rows()} stats={stats()} state={props.state} />
-          </Match>
-          <Match when={true}>
-            <Summary {...props} result={ok()!} rows={rows()} stats={stats()} />
-          </Match>
-        </Switch>
-      </div>
+      <Show
+        when={!walletMode()}
+        fallback={
+          <div class="bt-body">
+            <WalletBacktestView
+              compact
+              onJumpChart={(coin, fromMs, toMs) => {
+                props.onOpenMarket(`binance-perp:${coin}USDT`);
+                const pad = Math.max((toMs - fromMs) * 0.25, 30 * 60_000);
+                props.onShowSpan(fromMs - pad, toMs + pad);
+              }}
+            />
+          </div>
+        }
+      >
+        <Tabs class="bt-tabs" items={TABS.map((t) => ({ id: t.id, label: tl(t.label) }))} value={props.state.tab} onChange={(tab) => props.onChange({ tab })} />
+        <div class="bt-body">
+          <Switch>
+            <Match when={props.state.tab === 'strategy'}>
+              <BacktestSetup {...props} />
+            </Match>
+            <Match when={props.state.tab === 'optimize' || props.state.tab === 'markets'}>
+              <BacktestLab {...props} tab={props.state.tab} />
+            </Match>
+            <Match when={!props.run}>
+              <p class="bt-empty">
+                {tl('Nothing to test yet:')} {props.state.source === 'script' ? tl('choose one of the library’s strategies') : props.state.source === 'code' ? tl('write a strategy, or start from an example') : tl('add a condition to enter on')}.{' '}
+                <button class="linkbtn" onClick={() => props.onChange({ tab: 'strategy' })}>
+                  {tl('Open the strategy')}
+                </button>
+              </p>
+            </Match>
+            <Match when={!ok()}>
+              <p class="bt-empty">
+                <Show when={failed()} fallback={props.result === null ? 'Working it out on the chart’s bars…' : 'No result yet.'}>
+                  {(f) => (
+                    <>
+                      {tl('The strategy does not run:')} {f().line > 0 ? tlf('line {0}, column {1}: ', f().line, f().col) : ''}
+                      {f().message}.{' '}
+                      <button class="linkbtn" onClick={() => props.onChange({ tab: 'strategy' })}>
+                        {tl('Open the strategy')}
+                      </button>
+                    </>
+                  )}
+                </Show>
+              </p>
+            </Match>
+            <Match when={props.state.tab === 'trades'}>
+              <Trades rows={rows()} result={ok()!} precision={props.precision} market={props.market} onShow={props.onShowSpan} />
+            </Match>
+            <Match when={props.state.tab === 'charts'}>
+              <BacktestCharts result={ok()!} rows={rows()} stats={stats()} state={props.state} />
+            </Match>
+            <Match when={true}>
+              <Summary {...props} result={ok()!} rows={rows()} stats={stats()} />
+            </Match>
+          </Switch>
+        </div>
+      </Show>
     </section>
   );
 }

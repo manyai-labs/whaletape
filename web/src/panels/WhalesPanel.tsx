@@ -7,6 +7,7 @@
  *    1-click plot-on-chart toggle, and click-to-jump-to-chart (`showSpan`).
  */
 import { createEffect, createMemo, createSignal, For, onCleanup, Show } from 'solid-js';
+import { lazy } from '../lib/lazy';
 import { chartControllers } from '../app/ui';
 import { catalog } from '../lib/api';
 import { useDismiss } from '../lib/dismiss';
@@ -18,6 +19,8 @@ import { Icon } from '../lib/icons';
 import { isMarket, parseMarket, symbolOf, venueLabel } from '../lib/markets';
 import { tfMs } from '../lib/timeframes';
 import { formatClock } from '../lib/timezone';
+import { toast } from '../lib/toasts';
+import { deleteWalletWatch, fetchWalletWatches, saveWalletWatch } from '../lib/whale-intel-api';
 import { hlOrderTag } from '../lib/whale-detector';
 import {
   askWhaleAi,
@@ -81,6 +84,8 @@ const CTX_WINDOWS = [15, 60, 240] as const;
 const EVAL_HOURS = [24, 72, 168] as const;
 const DECISION_MODES: readonly DecisionMode[] = ['shadow', 'gate', 'jev', 'openai', 'off'];
 const MAX_ROWS = 200;
+const SmartMoneyView = lazy(() => import('../components/SmartMoneyView'));
+const WalletBacktestView = lazy(() => import('../components/WalletBacktestView'));
 
 function fmtArchetype(raw: string | null | undefined): string {
   if (!raw) return '—';
@@ -154,7 +159,9 @@ export default function WhalesPanel(props: { panel: WhalesPanelState }) {
   const [paused, setPaused] = createSignal(false);
   const [frozen, setFrozen] = createSignal<WhaleEvent[]>([]);
   const [hlSnap, setHlSnap] = createSignal<HlWhaleSnapshot | null>(null);
-  const [drawerView, setDrawerView] = createSignal<'feed' | 'hl' | 'ctx' | 'ai'>('feed');
+  const [drawerView, setDrawerView] = createSignal<'feed' | 'hl' | 'ctx' | 'ai' | 'sm' | 'bt'>('feed');
+  const [btWallets, setBtWallets] = createSignal<Array<{ wallet: string; label?: string }>>([]);
+  const [followedWallets, setFollowedWallets] = createSignal<Set<string>>(new Set());
   const [barMode, setBarMode] = createSignal<'vol' | 'avg'>('vol');
   const [ctxWin, setCtxWin] = createSignal<15 | 60 | 240>(15);
   const [ctxSnap, setCtxSnap] = createSignal<WhaleBriefSnapshot | null>(null);
@@ -190,6 +197,68 @@ export default function WhalesPanel(props: { panel: WhalesPanelState }) {
   const hlView = () => drawerView() === 'hl';
   const ctxView = () => drawerView() === 'ctx';
   const aiView = () => drawerView() === 'ai';
+  const smView = () => drawerView() === 'sm';
+  const btView = () => drawerView() === 'bt';
+
+  createEffect(() => {
+    if (!hlView()) return;
+    let alive = true;
+    void fetchWalletWatches()
+      .then((res) => {
+        if (!alive) return;
+        setFollowedWallets(new Set(res.watches.filter((w) => w.notify).map((w) => w.wallet.toLowerCase())));
+      })
+      .catch(() => {});
+    onCleanup(() => {
+      alive = false;
+    });
+  });
+
+  const toggleFollowHlWallet = async (wallet: string, label: string, ev: MouseEvent) => {
+    ev.stopPropagation();
+    const key = wallet.toLowerCase();
+    try {
+      if (followedWallets().has(key)) {
+        await deleteWalletWatch(wallet);
+        setFollowedWallets((prev) => {
+          const next = new Set(prev);
+          next.delete(key);
+          return next;
+        });
+        toast({ tone: 'info', title: 'Unfollowed wallet', body: label });
+      } else {
+        await saveWalletWatch(wallet, { label, minUsd: 50_000, notify: true });
+        setFollowedWallets((prev) => {
+          const next = new Set(prev);
+          next.add(key);
+          return next;
+        });
+        toast({ tone: 'info', title: 'Following wallet', body: `${label} pinned for Telegram alerts (≥$50K).` });
+      }
+    } catch (e) {
+      toast({ tone: 'warn', title: 'Watch update failed', body: e instanceof Error ? e.message : String(e) });
+    }
+  };
+
+  const openWalletBacktest = (wallet: string, label?: string) => {
+    setBtWallets([{ wallet, label }]);
+    setDrawerView('bt');
+  };
+
+  const jumpToCoin = (targetCoin: string, fromMs?: number, toMs?: number) => {
+    const chart = linkedChart();
+    if (!chart) return;
+    const hlMkt = `hyperliquid-perp:${targetCoin}USD`;
+    const binMkt = `binance-perp:${targetCoin}USDT`;
+    const nextMkt = isMarket(binMkt) ? binMkt : isMarket(hlMkt) ? hlMkt : null;
+    if (nextMkt && whaleCoinOf(marketOf(chart)) !== targetCoin) {
+      setPanelMarket(chart.id, nextMkt);
+    }
+    if (fromMs !== undefined && toMs !== undefined) {
+      const pad = Math.max((toMs - fromMs) * 0.25, 30 * 60_000);
+      chartControllers.get(chart.id)?.showSpan(fromMs - pad, toMs + pad);
+    }
+  };
   const [tgState, setTgState] = createSignal<{
     configured: boolean;
     linked: boolean;
@@ -773,6 +842,22 @@ export default function WhalesPanel(props: { panel: WhalesPanelState }) {
         >
           AI
         </button>
+        <button
+          class="wh-hl-tab"
+          classList={{ on: smView() }}
+          data-tip="Hyperliquid Smart Money Leaderboard ranked by score, PnL & ROI"
+          onClick={() => setDrawerView((v) => (v === 'sm' ? 'feed' : 'sm'))}
+        >
+          SM
+        </button>
+        <button
+          class="wh-hl-tab"
+          classList={{ on: btView() }}
+          data-tip="Wallet-Follow Strategy Tester: backtest copy-trading top wallets"
+          onClick={() => setDrawerView((v) => (v === 'bt' ? 'feed' : 'bt'))}
+        >
+          BT
+        </button>
         <Show when={hlPositions().length > 0 || hlOrders().length > 0}>
           <button
             class="wh-hl-tab"
@@ -909,6 +994,12 @@ export default function WhalesPanel(props: { panel: WhalesPanelState }) {
       </Show>
 
       <div class="wh-body">
+        <Show
+          when={smView()}
+          fallback={
+        <Show
+          when={btView()}
+          fallback={
         <Show
           when={aiView()}
           fallback={
@@ -1064,6 +1155,26 @@ export default function WhalesPanel(props: { panel: WhalesPanelState }) {
                             <span class="wh-hl-pnl" classList={{ bull: pnlPos, bear: !pnlPos }}>
                               {pnlPos ? '+' : '-'}${formatTurnover(Math.abs(p.unrealizedPnl))}
                             </span>
+                            <button
+                              class="wh-hl-tab"
+                              classList={{ on: followedWallets().has(p.wallet.toLowerCase()) }}
+                              style={{ padding: '0 4px', 'font-size': '.58rem' }}
+                              data-tip={followedWallets().has(p.wallet.toLowerCase()) ? 'Following wallet alerts' : 'Follow wallet via Telegram alerts'}
+                              onClick={(e) => void toggleFollowHlWallet(p.wallet, name, e)}
+                            >
+                              {followedWallets().has(p.wallet.toLowerCase()) ? '★' : '☆'}
+                            </button>
+                            <button
+                              class="wh-hl-tab"
+                              style={{ padding: '0 4px', 'font-size': '.58rem' }}
+                              data-tip="Backtest copy-trading this wallet"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                openWalletBacktest(p.wallet, name);
+                              }}
+                            >
+                              BT
+                            </button>
                           </div>
                         </div>
                       );
@@ -1949,6 +2060,22 @@ export default function WhalesPanel(props: { panel: WhalesPanelState }) {
             </form>
             </Show>
           </div>
+        </Show>
+          }
+        >
+          <WalletBacktestView
+            compact
+            initialWallets={btWallets()}
+            onJumpChart={(c, fromMs, toMs) => jumpToCoin(c, fromMs, toMs)}
+          />
+        </Show>
+          }
+        >
+          <SmartMoneyView
+            compact
+            onJumpCoin={(c) => jumpToCoin(c)}
+            onBacktestWallet={(w, lbl) => openWalletBacktest(w, lbl)}
+          />
         </Show>
         <Show when={paused() && drawerView() === 'feed'}>
           <div class="wh-paused">
