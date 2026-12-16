@@ -13,7 +13,7 @@ use tower_http::services::{ServeDir, ServeFile};
 use tower_http::trace::TraceLayer;
 use tradoor_store::DataDir;
 
-use crate::{account, alerts, catalog::Catalog, decisions, discord, drawings, econ, favourites, flow, footprint, footprint_history, funding, heatmap, heatmap_vision, indices, journal, limits, liquidations, llm, long_short, notify, open_interest, paper_trades, push, relay, seconds, session, signals, telegram, training, whale_alerts, whale_brief, whale_hyperliquid, whale_wallet_backtest, whale_wallet_watch, whales, workspaces};
+use crate::{account, alerts, catalog::Catalog, decisions, discord, drawings, econ, favourites, flow, footprint, footprint_history, funding, heatmap, heatmap_vision, indices, journal, limits, liquidations, llm, long_short, notify, open_interest, paper_trades, push, relay, seconds, session, signals, telegram, training, whale_alerts, whale_brief, whale_hyperliquid, whale_wallet_backtest, whale_wallet_shadow, whale_wallet_watch, whales, workspaces};
 
 #[derive(Clone)]
 pub struct AppState {
@@ -262,6 +262,9 @@ pub fn router(state: AppState, data_dir: PathBuf, web_dir: Option<PathBuf>) -> R
         .route("/whales/wallets/{address}", get(whale_wallet_profile))
         .route("/whales/wallets/{address}/fills", get(whale_wallet_backtest::get_wallet_fills))
         .route("/whales/backtest", axum::routing::post(whale_wallet_backtest::post_wallet_backtest))
+        .route("/whales/shadow-strategies", get(whale_wallet_shadow::list_shadow_strategies).post(whale_wallet_shadow::create_shadow_strategy))
+        .route("/whales/shadow-strategies/{id}", axum::routing::patch(whale_wallet_shadow::patch_shadow_strategy).delete(whale_wallet_shadow::delete_shadow_strategy))
+        .route("/whales/shadow-strategies/{id}/trades", get(whale_wallet_shadow::list_shadow_trades))
         .route("/mcp", get(whale_brief::mcp_info).post(whale_brief::mcp_rpc))
         .route("/whales/watch", get(whales::get_watches))
         .route("/whales/watch/{coin}", axum::routing::put(whales::set_watch))

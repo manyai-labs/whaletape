@@ -251,3 +251,58 @@ export interface WalletBacktestApiResponse {
   series?: WalletFillSeries[];
   candles?: Record<string, CandleTuple[]>;
 }
+
+export interface ShadowStrategySummary {
+  id: number;
+  name: string;
+  wallets: string[];
+  mode: CopyMode;
+  sizing: 'fixed_pct' | 'fixed_usd';
+  sizeValue: number;
+  leverage: number;
+  slippageBps: number;
+  feeBps: number;
+  stopLossPct: number | null;
+  takeProfitPct: number | null;
+  coins: string[];
+  minConsensus: number;
+  initialCapital: number;
+  equity: number;
+  mtmEquity: number;
+  realizedPnlUsd: number;
+  unrealizedPnlUsd: number;
+  returnPct: number;
+  totalR: number;
+  openTrades: number;
+  closedTrades: number;
+  winRate: number;
+  active: boolean;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface ShadowStrategiesResponse {
+  maxStrategies: number;
+  strategies: ShadowStrategySummary[];
+}
+
+export interface ShadowTradeItem {
+  id: number;
+  strategyId: number;
+  coin: string;
+  side: 'long' | 'short';
+  status: 'open' | 'closed';
+  openedAt: number;
+  closedAt: number | null;
+  entryPx: number;
+  exitPx: number | null;
+  notionalUsd: number;
+  marginUsd: number;
+  feesUsd: number;
+  slippageUsd: number;
+  netPnlUsd: number;
+  returnPct: number;
+  rMultiple: number | null;
+  exitReason: string | null;
+  sourceWallets: string[];
+}

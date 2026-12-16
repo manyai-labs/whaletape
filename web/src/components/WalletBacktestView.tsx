@@ -9,12 +9,23 @@ import { Icon } from '../lib/icons';
 import { toast } from '../lib/toasts';
 import { formatAlertTime } from '../lib/timezone';
 import { DEFAULT_WALLET_BT_CONFIG, simulateWalletCopy, tradesToCsv } from '../lib/wallet-backtest';
-import { fetchSmartLeaderboard, runWalletBacktest, shortWallet } from '../lib/whale-intel-api';
+import {
+  createShadowStrategy,
+  deleteShadowStrategy,
+  fetchShadowStrategies,
+  fetchShadowTrades,
+  fetchSmartLeaderboard,
+  patchShadowStrategy,
+  runWalletBacktest,
+  shortWallet,
+} from '../lib/whale-intel-api';
 import type {
   CandleTuple,
   CopyMode,
   CopySizing,
   EquityPoint,
+  ShadowStrategySummary,
+  ShadowTradeItem,
   SmartWalletRow,
   WalletBacktestConfig,
   WalletBacktestReport,
@@ -148,11 +159,116 @@ export default function WalletBacktestView(props: WalletBacktestViewProps) {
   const [fetchedSig, setFetchedSig] = createSignal('');
   const [fetchedDays, setFetchedDays] = createSignal(30);
 
+  // Live Forward Shadow Strategies state
+  const [shadows, setShadows] = createSignal<ShadowStrategySummary[]>([]);
+  const [shadowBusy, setShadowBusy] = createSignal(false);
+  const [expandedShadow, setExpandedShadow] = createSignal<number | null>(null);
+  const [shadowTrades, setShadowTrades] = createSignal<Record<number, ShadowTradeItem[]>>({});
+  const [shadowTradesLoading, setShadowTradesLoading] = createSignal<number | null>(null);
+
   let disposed = false;
   let fetchSeq = 0;
   onCleanup(() => {
     disposed = true;
   });
+
+  const loadShadows = async () => {
+    try {
+      const resp = await fetchShadowStrategies();
+      if (!disposed) setShadows(resp.strategies);
+    } catch {
+      // Offline or uninitialized
+    }
+  };
+
+  const saveAsShadow = async () => {
+    const items = basket();
+    if (items.length === 0 || shadowBusy()) return;
+    setShadowBusy(true);
+    try {
+      const c = cfg();
+      const firstLbl = items[0]?.label || shortWallet(items[0]!.wallet);
+      const name =
+        items.length === 1
+          ? `${c.mode === 'inverse' ? 'Inverse ' : ''}${firstLbl}`
+          : `${c.mode === 'inverse' ? 'Inverse ' : ''}${firstLbl} +${items.length - 1}`;
+      const sizing: 'fixed_pct' | 'fixed_usd' = c.sizing === 'fixed_usd' ? 'fixed_usd' : 'fixed_pct';
+      const sizeValue = c.sizing === 'proportional' ? 20 : c.sizeValue;
+      const created = await createShadowStrategy({
+        name,
+        wallets: items.map((w) => w.wallet),
+        mode: c.mode,
+        sizing,
+        sizeValue,
+        leverage: c.leverage,
+        slippageBps: c.slippageBps,
+        feeBps: c.feeBps,
+        stopLossPct: c.stopLossPct,
+        takeProfitPct: c.takeProfitPct,
+        coins: c.coins,
+        minConsensus: Math.min(c.minConsensus, items.length),
+        initialCapital: c.initialCapital,
+      });
+      if (disposed) return;
+      setShadows((prev) => [created, ...prev.filter((s) => s.id !== created.id)]);
+      toast({
+        tone: 'info',
+        title: 'Live shadow strategy started',
+        body:
+          c.sizing === 'proportional'
+            ? `${created.name} is now forward paper-trading (using 20% fixed equity sizing).`
+            : `${created.name} is now forward paper-trading live Hyperliquid moves every 30s.`,
+      });
+    } catch (e) {
+      if (!disposed) {
+        toast({ tone: 'warn', title: 'Could not save shadow strategy', body: e instanceof Error ? e.message : 'Request failed' });
+      }
+    } finally {
+      if (!disposed) setShadowBusy(false);
+    }
+  };
+
+  const toggleShadowActive = async (strat: ShadowStrategySummary) => {
+    try {
+      await patchShadowStrategy(strat.id, { active: !strat.active });
+      if (disposed) return;
+      setShadows((prev) => prev.map((s) => (s.id === strat.id ? { ...s, active: !strat.active } : s)));
+    } catch (e) {
+      if (!disposed) {
+        toast({ tone: 'warn', title: 'Update failed', body: e instanceof Error ? e.message : 'Could not update strategy' });
+      }
+    }
+  };
+
+  const removeShadow = async (id: number) => {
+    try {
+      await deleteShadowStrategy(id);
+      if (disposed) return;
+      setShadows((prev) => prev.filter((s) => s.id !== id));
+      if (expandedShadow() === id) setExpandedShadow(null);
+    } catch (e) {
+      if (!disposed) {
+        toast({ tone: 'warn', title: 'Delete failed', body: e instanceof Error ? e.message : 'Could not delete strategy' });
+      }
+    }
+  };
+
+  const toggleExpandShadow = async (id: number) => {
+    if (expandedShadow() === id) {
+      setExpandedShadow(null);
+      return;
+    }
+    setExpandedShadow(id);
+    setShadowTradesLoading(id);
+    try {
+      const resp = await fetchShadowTrades(id);
+      if (!disposed) setShadowTrades((prev) => ({ ...prev, [id]: resp.trades }));
+    } catch {
+      // ignore
+    } finally {
+      if (!disposed && shadowTradesLoading() === id) setShadowTradesLoading(null);
+    }
+  };
 
   const currentSig = createMemo(() => `${days()}|${basket().map((w) => w.wallet).join(',')}`);
   const isStale = createMemo(() => Boolean(fetchedSig()) && fetchedSig() !== currentSig());
@@ -216,18 +332,23 @@ export default function WalletBacktestView(props: WalletBacktestViewProps) {
     }
   };
 
-  onMount(async () => {
-    try {
-      const lb = await fetchSmartLeaderboard({ window: 'month', sort: 'score', limit: 15 });
-      if (disposed) return;
-      setSuggestions(lb.rows);
-      if (basket().length === 0 && (!props.initialWallets || props.initialWallets.length === 0) && lb.rows[0]) {
-        const top = lb.rows[0];
-        setBasket([{ wallet: top.wallet.toLowerCase(), label: top.displayName ?? undefined }]);
+  onMount(() => {
+    void loadShadows();
+    const shadowTimer = setInterval(() => void loadShadows(), 30_000);
+    onCleanup(() => clearInterval(shadowTimer));
+    void (async () => {
+      try {
+        const lb = await fetchSmartLeaderboard({ window: 'month', sort: 'score', limit: 15 });
+        if (disposed) return;
+        setSuggestions(lb.rows);
+        if (basket().length === 0 && (!props.initialWallets || props.initialWallets.length === 0) && lb.rows[0]) {
+          const top = lb.rows[0];
+          setBasket([{ wallet: top.wallet.toLowerCase(), label: top.displayName ?? undefined }]);
+        }
+      } catch {
+        // Offline or warming up
       }
-    } catch {
-      // Offline or warming up
-    }
+    })();
   });
 
   // React to incoming `initialWallets` (e.g. clicking "Test" on a Smart Money row)
@@ -346,6 +467,15 @@ export default function WalletBacktestView(props: WalletBacktestViewProps) {
           <button class="wi-btn primary" onClick={() => void runFetch()} disabled={loading() || basket().length === 0}>
             <Icon name="play" size={11} />
             {loading() ? 'Fetching fills…' : 'Run Backtest'}
+          </button>
+          <button
+            class="wi-btn"
+            title="Start forward paper-trading this wallet basket on live Hyperliquid moves"
+            onClick={() => void saveAsShadow()}
+            disabled={shadowBusy() || basket().length === 0}
+          >
+            <Icon name="alarm" size={11} />
+            {shadowBusy() ? 'Saving…' : 'Save Live Shadow'}
           </button>
         </div>
 
@@ -698,6 +828,150 @@ export default function WalletBacktestView(props: WalletBacktestViewProps) {
             </>
           );
         }}
+      </Show>
+
+      <Show when={shadows().length > 0}>
+        <div class="wi-card">
+          <div class="wi-card-head">
+            <span>Live Forward Shadow Paper-Trading ({shadows().length})</span>
+            <button class="wi-btn xs" onClick={() => void loadShadows()}>
+              Refresh
+            </button>
+          </div>
+          <div style={{ 'overflow-x': 'auto' }}>
+            <table class="wi-table num">
+              <thead>
+                <tr>
+                  <th>Strategy</th>
+                  <th>Status</th>
+                  <th class="r">MTM Equity</th>
+                  <th class="r">Return</th>
+                  <th class="r">Real / Unrl</th>
+                  <th class="r">Total R</th>
+                  <th class="r">Trades</th>
+                  <th class="r">Actions</th>
+                </tr>
+              </thead>
+              <tbody>
+                <For each={shadows()}>
+                  {(st) => {
+                    const isOpen = () => expandedShadow() === st.id;
+                    const trades = () => shadowTrades()[st.id] ?? [];
+                    return (
+                      <>
+                        <tr class="clickable" onClick={() => void toggleExpandShadow(st.id)}>
+                          <td>
+                            <div style={{ 'font-weight': '600' }}>{st.name}</div>
+                            <div class="dim" style={{ 'font-size': '.6rem' }}>
+                              {st.mode.toUpperCase()} · {st.wallets.length}w · {st.leverage}×
+                              {st.stopLossPct ? ` · SL ${st.stopLossPct}%` : ''}
+                              {st.takeProfitPct ? ` · TP ${st.takeProfitPct}%` : ''}
+                            </div>
+                          </td>
+                          <td>
+                            <span class="wi-badge" classList={{ bull: st.active, dim: !st.active }}>
+                              {st.active ? 'LIVE' : 'PAUSED'}
+                            </span>
+                          </td>
+                          <td class="r">${formatTurnover(st.mtmEquity)}</td>
+                          <td class="r" classList={{ bull: st.returnPct > 0, bear: st.returnPct < 0 }}>
+                            {fmtPct(st.returnPct)}
+                          </td>
+                          <td class="r">
+                            <span classList={{ bull: st.realizedPnlUsd > 0, bear: st.realizedPnlUsd < 0 }}>
+                              {fmtMoney(st.realizedPnlUsd)}
+                            </span>
+                            <span class="dim"> / </span>
+                            <span classList={{ bull: st.unrealizedPnlUsd > 0, bear: st.unrealizedPnlUsd < 0 }}>
+                              {fmtMoney(st.unrealizedPnlUsd)}
+                            </span>
+                          </td>
+                          <td class="r" classList={{ bull: st.totalR > 0, bear: st.totalR < 0 }}>
+                            {st.totalR >= 0 ? '+' : ''}
+                            {st.totalR.toFixed(2)}R
+                          </td>
+                          <td class="r">
+                            {st.openTrades} open · {st.closedTrades} cl
+                            {st.closedTrades > 0 ? ` (${(st.winRate * 100).toFixed(0)}%)` : ''}
+                          </td>
+                          <td class="r" onClick={(e) => e.stopPropagation()}>
+                            <span style={{ display: 'inline-flex', gap: '4px' }}>
+                              <button class="wi-btn xs" onClick={() => void toggleShadowActive(st)}>
+                                {st.active ? 'Pause' : 'Resume'}
+                              </button>
+                              <button class="wi-btn xs" onClick={() => void removeShadow(st.id)} aria-label="Delete shadow strategy">
+                                <Icon name="close" size={10} />
+                              </button>
+                            </span>
+                          </td>
+                        </tr>
+                        <Show when={isOpen()}>
+                          <tr>
+                            <td colSpan={8} style={{ padding: '6px 8px', background: 'var(--bg)' }}>
+                              <Show
+                                when={shadowTradesLoading() !== st.id}
+                                fallback={<div class="dim">Loading shadow trades…</div>}
+                              >
+                                <Show
+                                  when={trades().length > 0}
+                                  fallback={
+                                    <div class="dim">
+                                      Waiting for live Hyperliquid basket signals ({st.wallets.map(shortWallet).join(', ')}) — evaluated every 30s.
+                                    </div>
+                                  }
+                                >
+                                  <table class="wi-table num" style={{ 'font-size': '.65rem' }}>
+                                    <thead>
+                                      <tr>
+                                        <th>Coin</th>
+                                        <th>Side</th>
+                                        <th>Status</th>
+                                        <th>Opened</th>
+                                        <th class="r">Entry</th>
+                                        <th class="r">Exit</th>
+                                        <th class="r">Net PnL</th>
+                                        <th>Reason</th>
+                                      </tr>
+                                    </thead>
+                                    <tbody>
+                                      <For each={trades().slice(0, 40)}>
+                                        {(tr) => {
+                                          const dec = priceDecimals(tr.entryPx);
+                                          return (
+                                            <tr>
+                                              <td style={{ 'font-weight': '600' }}>{tr.coin}</td>
+                                              <td classList={{ bull: tr.side === 'long', bear: tr.side === 'short' }}>
+                                                {tr.side.toUpperCase()}
+                                              </td>
+                                              <td class="dim">{tr.status.toUpperCase()}</td>
+                                              <td class="dim">{fmtWhen(tr.openedAt)}</td>
+                                              <td class="r">{formatPrice(tr.entryPx, dec)}</td>
+                                              <td class="r">{tr.exitPx ? formatPrice(tr.exitPx, dec) : '—'}</td>
+                                              <td class="r" classList={{ bull: tr.netPnlUsd > 0, bear: tr.netPnlUsd < 0 }}>
+                                                {tr.status === 'closed'
+                                                  ? `${fmtMoney(tr.netPnlUsd)} (${tr.rMultiple !== null ? `${tr.rMultiple >= 0 ? '+' : ''}${tr.rMultiple.toFixed(2)}R` : fmtPct(tr.returnPct)})`
+                                                  : 'Live'}
+                                              </td>
+                                              <td class="dim">{tr.exitReason ? tr.exitReason.replaceAll('_', ' ') : '—'}</td>
+                                            </tr>
+                                          );
+                                        }}
+                                      </For>
+                                    </tbody>
+                                  </table>
+                                </Show>
+                              </Show>
+                            </td>
+                          </tr>
+                        </Show>
+                      </>
+                    );
+                  }}
+                </For>
+              </tbody>
+            </table>
+          </div>
+        </div>
       </Show>
     </div>
   );

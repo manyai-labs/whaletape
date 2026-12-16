@@ -1342,6 +1342,14 @@ pub fn mcp_tools_schema() -> Value {
                     "address": { "type": "string", "description": "42-character 0x EVM wallet address on Hyperliquid." }
                 }
             }
+        },
+        {
+            "name": "get_wallet_shadow_strategies",
+            "description": "Get live forward shadow paper-trading scorecards for saved wallet-follow strategy baskets (equity, MTM equity, realized/unrealized PnL, win rate, total R, open/closed trade counts).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {}
+            }
         }
     ])
 }
@@ -1615,6 +1623,10 @@ async fn call_mcp_tool(state: &AppState, name: &str, args: &Value) -> Result<(St
                 .map_err(|(_, msg)| msg)?;
             Ok((serde_json::to_string_pretty(&res).unwrap_or_default(), res))
         }
+        "get_wallet_shadow_strategies" => {
+            let res = crate::whale_wallet_shadow::mcp_shadow_summary(state).await;
+            Ok((serde_json::to_string_pretty(&res).unwrap_or_default(), res))
+        }
         other => Err(format!("unknown MCP tool: {other}")),
     }
 }
@@ -1662,7 +1674,7 @@ pub async fn mcp_rpc(
                     "name": SERVER_NAME,
                     "version": env!("CARGO_PKG_VERSION"),
                 },
-                "instructions": "Read-only crypto orderflow, smart money, news, and quant desk intelligence from WhaleTape: Whale Watcher microstructure (get_market_brief, scan_confluence, list_active_slicers, get_whale_levels, get_oi_nlns, get_funding_and_liq_map, get_recent_whale_events), Hyperliquid Smart Money (get_smart_money_leaderboard, get_wallet_profile), News Radar & Polymarket shocks (get_news_radar), directional paper trades (get_paper_trades), AI paper trader (get_ai_trader), paper market making (get_market_maker), and the full daily digest (get_daily_report)."
+                "instructions": "Read-only crypto orderflow, smart money, news, and quant desk intelligence from WhaleTape: Whale Watcher microstructure (get_market_brief, scan_confluence, list_active_slicers, get_whale_levels, get_oi_nlns, get_funding_and_liq_map, get_recent_whale_events), Hyperliquid Smart Money & live wallet shadow baskets (get_smart_money_leaderboard, get_wallet_profile, get_wallet_shadow_strategies), News Radar & Polymarket shocks (get_news_radar), directional paper trades (get_paper_trades), AI paper trader (get_ai_trader), paper market making (get_market_maker), and the full daily digest (get_daily_report)."
             }),
         ),
         "ping" => rpc_ok(id, json!({})),
@@ -1832,13 +1844,14 @@ mod tests {
     fn brief_markdown_and_mcp_tool_schema_are_well_formed() {
         let tools = mcp_tools_schema();
         let arr = tools.as_array().expect("tools schema array");
-        assert_eq!(arr.len(), 14);
+        assert_eq!(arr.len(), 15);
         for name in [
             "get_market_brief",
             "scan_confluence",
             "get_funding_and_liq_map",
             "get_smart_money_leaderboard",
             "get_wallet_profile",
+            "get_wallet_shadow_strategies",
             "get_news_radar",
             "get_paper_trades",
             "get_ai_trader",

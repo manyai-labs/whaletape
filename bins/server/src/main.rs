@@ -75,6 +75,7 @@ mod whale_hyperliquid;
 mod whale_onchain;
 mod whale_signals;
 mod whale_wallet_backtest;
+mod whale_wallet_shadow;
 mod whale_wallet_watch;
 mod whales;
 mod workspaces;
@@ -591,6 +592,7 @@ async fn main() -> anyhow::Result<()> {
                 tg.attach_app(state.clone());
             }
             whale_alerts::start(state.clone());
+            whale_wallet_shadow::spawn(state.clone());
             news::spawn(state.clone());
             ai_trader::spawn(state.clone());
             daily_report::spawn(state.clone(), daily_report::parse_schedule(&cli.daily_report, cli.daily_report_hour_utc));

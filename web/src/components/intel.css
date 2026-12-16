@@ -576,3 +576,21 @@
   grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
   gap: 8px;
 }
+
+.wi-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 9px;
+  font-size: .58rem;
+  font-weight: 700;
+  letter-spacing: .04em;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+}
+
+.wi-badge.bull {
+  border-color: color-mix(in oklab, var(--bull) 55%, var(--border));
+  background: color-mix(in oklab, var(--bull) 14%, var(--surface));
+  color: var(--bull);
+}

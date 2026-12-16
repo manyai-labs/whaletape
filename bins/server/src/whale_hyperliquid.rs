@@ -690,6 +690,7 @@ struct TrackedWallet {
     seeded: bool,
     pinned: bool,
     watched: bool,
+    shadow_pinned: bool,
     account_value: f64,
     last_seen_ms: i64,
     last_seen_seq: u64,
@@ -749,6 +750,7 @@ impl TrackerState {
                 seeded: true,
                 pinned: true,
                 watched: false,
+                shadow_pinned: false,
                 account_value: 0.0,
                 last_seen_ms: now,
                 last_seen_seq: state.seq,
@@ -801,6 +803,7 @@ impl TrackerState {
                     seeded: true,
                     pinned: false,
                     watched: false,
+                    shadow_pinned: false,
                     account_value: entry.account_value,
                     last_seen_ms: now,
                     last_seen_seq: seq,
@@ -857,6 +860,7 @@ impl TrackerState {
                     seeded: false,
                     pinned: false,
                     watched: true,
+                    shadow_pinned: false,
                     account_value: av,
                     last_seen_ms: now,
                     last_seen_seq: seq,
@@ -870,6 +874,92 @@ impl TrackerState {
             );
         }
         self.enforce_cap();
+    }
+
+    /// Pin/unpin active shadow-strategy basket wallets independently of user alert watches.
+    fn set_shadow_wallets(&mut self, raw_wallets: Vec<String>, now: i64) {
+        let mut next: Vec<String> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        for raw in raw_wallets {
+            if let Some(addr) = normalize_wallet(&raw) {
+                if seen.insert(addr.clone()) {
+                    next.push(addr);
+                    if next.len() >= MAX_WATCHED_WALLETS {
+                        break;
+                    }
+                }
+            }
+        }
+        for w in self.wallets.values_mut() {
+            w.shadow_pinned = seen.contains(&w.address);
+        }
+        let lb_names: HashMap<&str, (&Option<String>, f64)> = self
+            .leaderboard
+            .iter()
+            .map(|e| (e.address.as_str(), (&e.display_name, e.account_value)))
+            .collect();
+        for addr in next {
+            if let Some(existing) = self.wallets.get_mut(&addr) {
+                existing.shadow_pinned = true;
+                existing.last_seen_ms = existing.last_seen_ms.max(now);
+                continue;
+            }
+            self.seq += 1;
+            let seq = self.seq;
+            let (label, av) = lb_names
+                .get(addr.as_str())
+                .map(|(n, a)| ((*n).clone(), *a))
+                .unwrap_or((None, 0.0));
+            self.wallets.insert(
+                addr.clone(),
+                TrackedWallet {
+                    address: addr,
+                    custom_label: label,
+                    seeded: false,
+                    pinned: false,
+                    watched: false,
+                    shadow_pinned: true,
+                    account_value: av,
+                    last_seen_ms: now,
+                    last_seen_seq: seq,
+                    last_polled_ms: 0,
+                    last_orders_ms: 0,
+                    last_db_snap_ms: 0,
+                    has_baseline: false,
+                    positions: HashMap::new(),
+                    orders: Vec::new(),
+                },
+            );
+        }
+        self.enforce_cap();
+    }
+
+    /// Return baselined active positions for the requested wallets:
+    /// `wallet -> coin -> (dir: +1|-1, mark_px, notional_usd)`.
+    /// Wallets without a completed baseline poll are omitted from the outer map so callers can
+    /// distinguish "flat after poll" (present with empty map) from "not polled yet" (absent).
+    fn active_positions_by_wallet(
+        &self,
+        wallets: &[String],
+    ) -> HashMap<String, HashMap<String, (i8, f64, f64)>> {
+        let mut out = HashMap::new();
+        for raw in wallets {
+            let Some(addr) = normalize_wallet(raw) else { continue };
+            let Some(w) = self.wallets.get(&addr) else { continue };
+            if !w.has_baseline {
+                continue;
+            }
+            let mut pos_map = HashMap::new();
+            for (coin, p) in &w.positions {
+                if p.szi == 0.0 || !(p.mark_px.is_finite() && p.mark_px > 0.0) || p.notional_usd < 100.0 {
+                    continue;
+                }
+                let dir = if p.szi > 0.0 { 1i8 } else { -1i8 };
+                pos_map.insert(coin.clone(), (dir, p.mark_px, p.notional_usd));
+            }
+            out.insert(addr, pos_map);
+        }
+        out
     }
 
     fn observe_wallet(&mut self, raw_addr: &str, at: i64) {
@@ -889,6 +979,7 @@ impl TrackerState {
                 seeded: false,
                 pinned: false,
                 watched: false,
+                shadow_pinned: false,
                 account_value: 0.0,
                 last_seen_ms: at,
                 last_seen_seq: seq,
@@ -904,12 +995,18 @@ impl TrackerState {
     }
 
     fn enforce_cap(&mut self) {
-        let cap = MAX_TRACKED_WALLETS + self.wallets.values().filter(|w| w.watched && !w.seeded && !w.pinned).count().min(MAX_WATCHED_WALLETS);
+        let protected_extra = self
+            .wallets
+            .values()
+            .filter(|w| (w.watched || w.shadow_pinned) && !w.seeded && !w.pinned)
+            .count()
+            .min(MAX_WATCHED_WALLETS);
+        let cap = MAX_TRACKED_WALLETS + protected_extra;
         while self.wallets.len() > cap {
             let victim = self
                 .wallets
                 .values()
-                .filter(|w| !w.seeded && !w.pinned && !w.watched)
+                .filter(|w| !w.seeded && !w.pinned && !w.watched && !w.shadow_pinned)
                 .min_by(|a, b| {
                     a.last_seen_ms
                         .cmp(&b.last_seen_ms)
@@ -1679,6 +1776,36 @@ impl HyperliquidWhales {
         if let Ok(mut state) = self.state.lock() {
             state.set_watched_wallets(wallets, now_ms());
         }
+    }
+
+    /// Register/pin active shadow-strategy basket wallets into active clearinghouse polling.
+    pub fn set_shadow_wallets(&self, wallets: Vec<String>) {
+        if let Ok(mut state) = self.state.lock() {
+            state.set_shadow_wallets(wallets, now_ms());
+        }
+    }
+
+    /// Return baselined live positions for the requested shadow-basket wallets.
+    pub fn active_positions_by_wallet(
+        &self,
+        wallets: &[String],
+    ) -> HashMap<String, HashMap<String, (i8, f64, f64)>> {
+        self.state
+            .lock()
+            .map(|s| s.active_positions_by_wallet(wallets))
+            .unwrap_or_default()
+    }
+
+    /// Best-effort latest Hyperliquid mark price for `coin` across tracked positions.
+    pub fn latest_mark_px(&self, raw_coin: &str) -> Option<f64> {
+        let coin = canonical_coin(raw_coin);
+        let state = self.state.lock().ok()?;
+        state
+            .wallets
+            .values()
+            .filter_map(|w| w.positions.get(&coin))
+            .map(|p| p.mark_px)
+            .find(|px| px.is_finite() && *px > 0.0)
     }
 
     /// Smart Money directional consensus & recent flips on `coin` (Pillar 10 of confluence scorer).
@@ -3177,5 +3304,56 @@ mod tests {
         assert!((sm.skew - 1.0).abs() < 1e-6);
         assert_eq!(sm.recent_flips_long, 1);
         assert!((sm.avg_smart_score - 78.0).abs() < 0.1);
+    }
+
+    #[test]
+    fn shadow_wallets_pin_independently_and_report_only_baselined_positions() {
+        let mut state = TrackerState::new(1_000);
+        let w_watch = wallet_addr(501);
+        let w_shadow = wallet_addr(502);
+        state.set_watched_wallets(vec![w_watch.clone()], 2_000);
+        state.set_shadow_wallets(vec![w_shadow.clone()], 2_100);
+
+        // Before baseline poll, w_shadow is omitted from active_positions_by_wallet.
+        let before = state.active_positions_by_wallet(std::slice::from_ref(&w_shadow));
+        assert!(!before.contains_key(&w_shadow));
+
+        // Clearing watched wallets leaves shadow_pinned intact and vice versa.
+        state.set_watched_wallets(Vec::new(), 2_500);
+        assert!(state.wallets.get(&w_shadow).is_some_and(|w| w.shadow_pinned && !w.watched));
+
+        // After baseline clearinghouse snapshot, positions appear with accurate direction & mark.
+        state.apply_clearinghouse_state(
+            &w_shadow,
+            ClearinghouseSnapshot {
+                account_value: 250_000.0,
+                total_ntl_pos: 500_000.0,
+                positions: HashMap::from([
+                    (
+                        "BTC".into(),
+                        WhalePosition {
+                            coin: "BTC".into(),
+                            szi: -5.0,
+                            notional_usd: 500_000.0,
+                            entry_px: 100_000.0,
+                            mark_px: 99_500.0,
+                            liquidation_px: None,
+                            leverage: Some(5.0),
+                            unrealized_pnl: 2_500.0,
+                        },
+                    ),
+                ]),
+            },
+            3_000,
+        );
+        let after = state.active_positions_by_wallet(std::slice::from_ref(&w_shadow));
+        assert_eq!(after.len(), 1);
+        assert_eq!(after[&w_shadow]["BTC"], (-1, 99_500.0, 500_000.0));
+
+        // Clearing shadow wallets unpins shadow_pinned without disturbing watched wallets.
+        state.set_watched_wallets(vec![w_watch.clone()], 3_500);
+        state.set_shadow_wallets(Vec::new(), 3_600);
+        assert!(state.wallets.get(&w_watch).is_some_and(|w| w.watched));
+        assert!(state.wallets.get(&w_shadow).is_some_and(|w| !w.shadow_pinned));
     }
 }

@@ -6,6 +6,9 @@ import { isMarket } from './markets';
 import type {
   LeaderboardSort,
   LeaderboardWindow,
+  ShadowStrategiesResponse,
+  ShadowStrategySummary,
+  ShadowTradeItem,
   SmartLeaderboardSnapshot,
   WalletBacktestApiResponse,
   WalletBacktestConfig,
@@ -105,4 +108,49 @@ export function runWalletBacktest(req: {
     method: 'POST',
     body: { ...req, includeRaw: req.includeRaw ?? true },
   });
+}
+
+export function fetchShadowStrategies(): Promise<ShadowStrategiesResponse> {
+  return apiJson<ShadowStrategiesResponse>('/api/whales/shadow-strategies');
+}
+
+export function createShadowStrategy(body: {
+  name?: string;
+  wallets: string[];
+  mode: 'mirror' | 'inverse';
+  sizing: 'fixed_pct' | 'fixed_usd';
+  sizeValue: number;
+  leverage: number;
+  slippageBps: number;
+  feeBps: number;
+  stopLossPct: number | null;
+  takeProfitPct: number | null;
+  coins: string[];
+  minConsensus: number;
+  initialCapital: number;
+}): Promise<ShadowStrategySummary> {
+  return apiJson<ShadowStrategySummary>('/api/whales/shadow-strategies', {
+    method: 'POST',
+    body,
+  });
+}
+
+export function patchShadowStrategy(
+  id: number,
+  body: { active?: boolean; name?: string },
+): Promise<{ id: number; updated: boolean }> {
+  return apiJson<{ id: number; updated: boolean }>(`/api/whales/shadow-strategies/${id}`, {
+    method: 'PATCH',
+    body,
+  });
+}
+
+export function deleteShadowStrategy(id: number): Promise<{ id: number; removed: boolean }> {
+  return apiJson<{ id: number; removed: boolean }>(`/api/whales/shadow-strategies/${id}`, {
+    method: 'DELETE',
+  });
+}
+
+export function fetchShadowTrades(id: number): Promise<{ strategyId: number; trades: ShadowTradeItem[] }> {
+  return apiJson<{ strategyId: number; trades: ShadowTradeItem[] }>(`/api/whales/shadow-strategies/${id}/trades`);
 }
