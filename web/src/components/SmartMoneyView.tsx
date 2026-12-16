@@ -6,6 +6,11 @@ import { Icon } from '../lib/icons';
 import { toast } from '../lib/toasts';
 import { formatClock } from '../lib/timezone';
 import {
+  buildWalletProfileOverlay,
+  setWalletChartOverlay,
+  type WalletChartOverlay,
+} from '../lib/wallet-overlay';
+import {
   deleteWalletWatch,
   fetchMultiVenueLeaderboard,
   fetchSmartLeaderboard,
@@ -28,6 +33,7 @@ import './intel.css';
 export interface SmartMoneyViewProps {
   onJumpCoin?(coin: string): void;
   onBacktestWallet?(wallet: string, label?: string): void;
+  onPinWallet?(overlay: WalletChartOverlay): void;
   compact?: boolean;
 }
 
@@ -639,6 +645,27 @@ export default function SmartMoneyView(props: SmartMoneyViewProps) {
                           {row.wallet}
                         </span>
                         <div class="sm-acts">
+                          <Show when={profile() && profile()!.positions.length > 0}>
+                            <button
+                              class="wi-btn xs primary"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                const p = profile();
+                                if (!p || p.positions.length === 0) return;
+                                const ov = buildWalletProfileOverlay(row.wallet, row.displayName, p.positions);
+                                setWalletChartOverlay(ov);
+                                if (props.onPinWallet) props.onPinWallet(ov);
+                                else if (ov.focusCoin) props.onJumpCoin?.(ov.focusCoin);
+                                toast({
+                                  tone: 'info',
+                                  title: 'Pinned wallet to chart',
+                                  body: `${ov.title} (${ov.levels.length} entry/liq levels${ov.focusCoin ? ` · ${ov.focusCoin}` : ''}).`,
+                                });
+                              }}
+                            >
+                              <Icon name="candles" size={10} /> Pin to Chart
+                            </button>
+                          </Show>
                           <button class="wi-btn xs" onClick={(e) => void copyText(row.wallet, 'Wallet copied', e)}>
                             <Icon name="copy" size={10} /> Copy
                           </button>

@@ -201,6 +201,38 @@
   font-weight: 600;
 }
 .wh-lvl-pill.on .wh-lvl-val { color: var(--text); }
+.wh-wov-chip {
+  position: absolute;
+  top: 6px;
+  left: 8px;
+  z-index: 3;
+  pointer-events: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 20px;
+  padding: 0 6px;
+  border-radius: 3px;
+  border: 1px solid color-mix(in oklab, var(--primary) 55%, var(--border));
+  background: color-mix(in oklab, var(--surface) 92%, transparent);
+  backdrop-filter: blur(3px);
+  font-size: .61rem;
+  color: var(--text);
+  box-shadow: 0 1px 6px #0006;
+}
+.wh-wov-star { color: var(--primary); font-weight: 700; }
+.wh-wov-title { font-weight: 700; max-width: 150px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.wh-wov-clear {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 0;
+  background: transparent;
+  color: var(--dim);
+  cursor: pointer;
+  padding: 0 1px;
+}
+.wh-wov-clear:hover { color: var(--bear); }
 .wh-seg {
   display: inline-flex;
   border: 1px solid var(--border);

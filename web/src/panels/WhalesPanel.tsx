@@ -20,6 +20,7 @@ import { isMarket, parseMarket, symbolOf, venueLabel } from '../lib/markets';
 import { tfMs } from '../lib/timeframes';
 import { formatClock } from '../lib/timezone';
 import { toast } from '../lib/toasts';
+import type { WalletChartOverlay } from '../lib/wallet-overlay';
 import { deleteWalletWatch, fetchWalletWatches, resolveCoinMarket, saveWalletWatch } from '../lib/whale-intel-api';
 import { hlOrderTag } from '../lib/whale-detector';
 import {
@@ -252,6 +253,17 @@ export default function WhalesPanel(props: { panel: WhalesPanelState }) {
   const openWalletBacktest = (wallet: string, label?: string) => {
     setBtWallets([{ wallet, label }]);
     setDrawerView('bt');
+  };
+
+  const pinOverlayToChart = (ov: WalletChartOverlay) => {
+    const chart = linkedChart();
+    if (chart && !chart.whales) {
+      patchPanel(chart.id, { whales: true });
+    }
+    if (ov.focusCoin) {
+      if (ov.focusSpan) jumpToCoin(ov.focusCoin, ov.focusSpan[0], ov.focusSpan[1]);
+      else jumpToCoin(ov.focusCoin);
+    }
   };
 
   const jumpToCoin = (targetCoin: string, fromMs?: number, toMs?: number) => {
@@ -2076,6 +2088,7 @@ export default function WhalesPanel(props: { panel: WhalesPanelState }) {
             compact
             initialWallets={btWallets()}
             onJumpChart={(c, fromMs, toMs) => jumpToCoin(c, fromMs, toMs)}
+            onPlotOverlay={(ov) => pinOverlayToChart(ov)}
           />
         </Show>
           }
@@ -2084,6 +2097,7 @@ export default function WhalesPanel(props: { panel: WhalesPanelState }) {
             compact
             onJumpCoin={(c) => jumpToCoin(c)}
             onBacktestWallet={(w, lbl) => openWalletBacktest(w, lbl)}
+            onPinWallet={(ov) => pinOverlayToChart(ov)}
           />
         </Show>
         <Show when={paused() && drawerView() === 'feed'}>

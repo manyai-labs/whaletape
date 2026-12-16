@@ -10,6 +10,13 @@ import { toast } from '../lib/toasts';
 import { formatAlertTime } from '../lib/timezone';
 import { DEFAULT_WALLET_BT_CONFIG, simulateWalletCopy, tradesToCsv } from '../lib/wallet-backtest';
 import {
+  buildBacktestOverlay,
+  clearWalletChartOverlay,
+  setWalletChartOverlay,
+  walletChartOverlay,
+  type WalletChartOverlay,
+} from '../lib/wallet-overlay';
+import {
   createShadowStrategy,
   deleteShadowStrategy,
   fetchShadowStrategies,
@@ -36,6 +43,7 @@ import './intel.css';
 export interface WalletBacktestViewProps {
   initialWallets?: Array<{ wallet: string; label?: string }>;
   onJumpChart?(coin: string, fromMs: number, toMs: number): void;
+  onPlotOverlay?(overlay: WalletChartOverlay): void;
   compact?: boolean;
 }
 
@@ -388,6 +396,27 @@ export default function WalletBacktestView(props: WalletBacktestViewProps) {
     a.download = `whaletape-wallet-backtest-${fetchedDays()}d.csv`;
     a.click();
     setTimeout(() => URL.revokeObjectURL(url), 1000);
+  };
+
+  const plotOnChart = () => {
+    const rep = report();
+    if (!rep || rep.trades.length === 0) return;
+    const items = basket();
+    const firstLbl = items[0]?.label || (items[0] ? shortWallet(items[0].wallet) : 'Wallet');
+    const title =
+      items.length > 1 ? `${firstLbl} +${items.length - 1} (${cfg().mode})` : `${firstLbl} (${cfg().mode})`;
+    const ov = buildBacktestOverlay(title, rep.trades);
+    setWalletChartOverlay(ov);
+    if (props.onPlotOverlay) {
+      props.onPlotOverlay(ov);
+    } else if (ov.focusCoin && ov.focusSpan) {
+      props.onJumpChart?.(ov.focusCoin, ov.focusSpan[0], ov.focusSpan[1]);
+    }
+    toast({
+      tone: 'info',
+      title: 'Plotted trades on chart',
+      body: `Showing ${ov.trades.length} simulated trades${ov.focusCoin ? ` (focused on ${ov.focusCoin})` : ''}.`,
+    });
   };
 
   return (
@@ -772,9 +801,23 @@ export default function WalletBacktestView(props: WalletBacktestViewProps) {
               <div class="wi-card">
                 <div class="wi-card-head">
                   <span>Simulated Trades ({rep().trades.length})</span>
-                  <button class="wi-btn xs" onClick={exportCsv} disabled={rep().trades.length === 0}>
-                    Export CSV
-                  </button>
+                  <span style={{ display: 'inline-flex', gap: '4px' }}>
+                    <button
+                      class="wi-btn xs"
+                      classList={{ on: Boolean(walletChartOverlay()?.id.startsWith('bt:')) }}
+                      onClick={() => {
+                        if (walletChartOverlay()?.id.startsWith('bt:')) clearWalletChartOverlay();
+                        else plotOnChart();
+                      }}
+                      disabled={rep().trades.length === 0}
+                    >
+                      <Icon name="candles" size={10} />
+                      {walletChartOverlay()?.id.startsWith('bt:') ? 'Clear Chart' : 'Plot on Chart'}
+                    </button>
+                    <button class="wi-btn xs" onClick={exportCsv} disabled={rep().trades.length === 0}>
+                      Export CSV
+                    </button>
+                  </span>
                 </div>
                 <Show
                   when={rep().trades.length > 0}

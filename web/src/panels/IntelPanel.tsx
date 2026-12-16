@@ -20,6 +20,11 @@ import { isMarket } from '../lib/markets';
 import { tfMs } from '../lib/timeframes';
 import { formatClock } from '../lib/timezone';
 import { toast } from '../lib/toasts';
+import {
+  buildWalletProfileOverlay,
+  setWalletChartOverlay,
+  type WalletChartOverlay,
+} from '../lib/wallet-overlay';
 import { hlOrderTag } from '../lib/whale-detector';
 import {
   deleteWalletWatch,
@@ -222,6 +227,17 @@ export default function IntelPanel(props: { panel: IntelPanelState }) {
   const launchBacktest = (wallet: string, label?: string) => {
     setBtSeed([{ wallet, label }]);
     setTab('tester');
+  };
+
+  const pinOverlayToChart = (ov: WalletChartOverlay) => {
+    const ch = linkedChart();
+    if (ch && !ch.whales) {
+      patchPanel(ch.id, { whales: true });
+    }
+    if (ov.focusCoin) {
+      if (ov.focusSpan) jumpToCoin(ov.focusCoin, ov.focusSpan[0], ov.focusSpan[1]);
+      else jumpToCoin(ov.focusCoin);
+    }
   };
 
   const followedSet = createMemo(() => {
@@ -536,7 +552,11 @@ export default function IntelPanel(props: { panel: IntelPanelState }) {
           </Match>
 
           <Match when={activeTab() === 'smart'}>
-            <SmartMoneyView onJumpCoin={(c) => jumpToCoin(c)} onBacktestWallet={(w, lbl) => launchBacktest(w, lbl)} />
+            <SmartMoneyView
+              onJumpCoin={(c) => jumpToCoin(c)}
+              onBacktestWallet={(w, lbl) => launchBacktest(w, lbl)}
+              onPinWallet={(ov) => pinOverlayToChart(ov)}
+            />
           </Match>
 
           <Match when={activeTab() === 'positions'}>
@@ -649,15 +669,36 @@ export default function IntelPanel(props: { panel: IntelPanelState }) {
                                   >
                                     {isFollowed() ? '★' : '☆'}
                                   </button>
-                                  <button
-                                    class="wi-btn xs"
-                                    onClick={(e) => {
-                                      e.stopPropagation();
-                                      launchBacktest(p.wallet, p.label || undefined);
-                                    }}
-                                  >
-                                    Test
-                                  </button>
+                                    <button
+                                      class="wi-btn xs"
+                                      title="Pin this wallet's live entry & liquidation levels on the linked chart"
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        const allPos = (hlSnap()?.positions ?? []).filter(
+                                          (x) => x.wallet.toLowerCase() === p.wallet.toLowerCase(),
+                                        );
+                                        const ov = buildWalletProfileOverlay(p.wallet, p.label, allPos.length > 0 ? allPos : [p]);
+                                        ov.focusCoin = p.coin;
+                                        setWalletChartOverlay(ov);
+                                        pinOverlayToChart(ov);
+                                        toast({
+                                          tone: 'info',
+                                          title: 'Pinned wallet to chart',
+                                          body: `${ov.title} · ${p.coin} entry & liq lines active on chart.`,
+                                        });
+                                      }}
+                                    >
+                                      Pin
+                                    </button>
+                                    <button
+                                      class="wi-btn xs"
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        launchBacktest(p.wallet, p.label || undefined);
+                                      }}
+                                    >
+                                      Test
+                                    </button>
                                 </span>
                               </td>
                             </tr>
@@ -794,7 +835,11 @@ export default function IntelPanel(props: { panel: IntelPanelState }) {
           </Match>
 
           <Match when={activeTab() === 'tester'}>
-            <WalletBacktestView initialWallets={btSeed()} onJumpChart={(c, fromMs, toMs) => jumpToCoin(c, fromMs, toMs)} />
+            <WalletBacktestView
+              initialWallets={btSeed()}
+              onJumpChart={(c, fromMs, toMs) => jumpToCoin(c, fromMs, toMs)}
+              onPlotOverlay={(ov) => pinOverlayToChart(ov)}
+            />
           </Match>
 
           <Match when={activeTab() === 'alerts'}>

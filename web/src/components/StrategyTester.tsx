@@ -9,6 +9,7 @@
 import { createMemo, createSignal, For, Match, onCleanup, Show, Switch } from 'solid-js';
 import { lazy } from '../lib/lazy';
 import { resolveCoinMarket } from '../lib/whale-intel-api';
+import { patchPanel, targetChart } from '../workspace/store';
 import type { PoolData } from '../engine/backtest-worker';
 import type { BacktestResult, StrategyRun } from '../engine/protocol';
 import { barOf, money, pct, ratio, REASONS, shareOf, span, statsOf, tradesCsv, tradesOf, venueFees, type Stats, type TradeRow } from '../lib/backtest';
@@ -199,6 +200,25 @@ export function StrategyTester(props: TesterProps) {
                   if (switched) setTimeout(go, 450);
                   else go();
                 });
+              }}
+              onPlotOverlay={(ov) => {
+                const ch = targetChart();
+                if (ch && ch.type === 'chart' && !ch.whales) {
+                  patchPanel(ch.id, { whales: true });
+                }
+                if (ov.focusCoin) {
+                  void resolveCoinMarket(ov.focusCoin).then((mkt) => {
+                    const switched = Boolean(mkt && mkt !== props.market);
+                    if (switched && mkt) props.onOpenMarket(mkt);
+                    if (ov.focusSpan) {
+                      const [fromMs, toMs] = ov.focusSpan;
+                      const pad = Math.max((toMs - fromMs) * 0.25, 30 * 60_000);
+                      const go = () => props.onShowSpan(fromMs - pad, toMs + pad);
+                      if (switched) setTimeout(go, 450);
+                      else go();
+                    }
+                  });
+                }
               }}
             />
           </div>

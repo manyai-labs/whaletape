@@ -62,6 +62,12 @@ import {
   type WhaleContextSnapshot,
   type WhaleKind,
 } from '../lib/whale-types';
+import {
+  clearWalletChartOverlay,
+  filterWalletOverlayForCoin,
+  projectOverlayTrades,
+  walletChartOverlay,
+} from '../lib/wallet-overlay';
 import type { ChartPanelState } from '../workspace/model';
 import { marketOf, patchPanel, timeframeOf } from '../workspace/store';
 import './whales.css';
@@ -446,6 +452,36 @@ export default function WhaleChart(props: WhaleChartProps) {
     return layoutChartLevels(lvls, (p) => priceToY(p, r.p0!, r.p500!, r.p1000!), pb.top, pb.bottom, 18);
   });
 
+  const activeWalletOverlay = createMemo(() => filterWalletOverlayForCoin(walletChartOverlay(), coin()));
+
+  const walletOverlayLevels = createMemo(() => {
+    if (!props.marks) return [];
+    const ov = activeWalletOverlay();
+    if (!ov || ov.levels.length === 0) return [];
+    const r = props.range;
+    if (!r || r.p0 === undefined || r.p500 === undefined || r.p1000 === undefined) return [];
+    const pb = plotBounds();
+    const out: Array<{ level: (typeof ov.levels)[number]; y: number }> = [];
+    for (const level of ov.levels) {
+      const gy = priceToY(level.price, r.p0, r.p500, r.p1000);
+      if (gy === null || gy < pb.top - 10 || gy > pb.bottom + 10) continue;
+      out.push({ level, y: gy - pb.top });
+    }
+    return out;
+  });
+
+  const walletOverlayTrades = createMemo(() => {
+    if (!props.marks) return [];
+    const ov = activeWalletOverlay();
+    if (!ov || ov.trades.length === 0) return [];
+    const r = props.range;
+    if (!r || !(r.to > r.from) || r.p0 === undefined || r.p500 === undefined || r.p1000 === undefined) return [];
+    const pb = plotBounds();
+    const pw = Math.max(0, pb.right - pb.left);
+    const ph = Math.max(0, pb.bottom - pb.top);
+    return projectOverlayTrades(ov.trades, r.from, r.to, pw, ph, pb.top, (p) => priceToY(p, r.p0!, r.p500!, r.p1000!));
+  });
+
   // LMF-style area-scaled passive absorption squares pinned to exact (time, price) coordinates.
   const absSquares = createMemo(() => {
     if (!props.marks) return [];
@@ -563,7 +599,7 @@ export default function WhaleChart(props: WhaleChartProps) {
 
   return (
     <>
-      <Show when={props.marks && (placedLevels().length > 0 || absSquares().length > 0) && plotBounds().right - plotBounds().left > 40 && plotBounds().bottom - plotBounds().top > 20}>
+      <Show when={props.marks && (placedLevels().length > 0 || absSquares().length > 0 || newsPins().length > 0 || Boolean(activeWalletOverlay())) && plotBounds().right - plotBounds().left > 40 && plotBounds().bottom - plotBounds().top > 20}>
         {(() => {
           const pb = () => plotBounds();
           const pw = () => Math.max(0, pb().right - pb().left);
@@ -656,7 +692,128 @@ export default function WhaleChart(props: WhaleChartProps) {
                     );
                   }}
                 </For>
+                <For each={walletOverlayLevels()}>
+                  {({ level, y }) => {
+                    const isLiq = level.kind === 'liq';
+                    const col = isLiq ? 'var(--alert, #eab308)' : level.side === 'long' ? 'var(--bull)' : 'var(--bear)';
+                    return (
+                      <g>
+                        <line
+                          x1={0}
+                          x2={pw()}
+                          y1={y}
+                          y2={y}
+                          stroke={col}
+                          stroke-width={isLiq ? '1.5' : '1.75'}
+                          stroke-dasharray={isLiq ? '5 3' : undefined}
+                          opacity="0.92"
+                        />
+                        <rect
+                          x={pb().axisLeft ? 6 : Math.max(4, pw() - 154)}
+                          y={Math.max(2, y - 9)}
+                          width={148}
+                          height={16}
+                          rx={2}
+                          fill="var(--surface)"
+                          fill-opacity="0.92"
+                          stroke={col}
+                          stroke-width="1"
+                        >
+                          <title>
+                            {`Pinned Wallet · ${level.label} · $${formatTurnover(level.notionalUsd)} @ ${formatPrice(level.price, digits(level.price))}`}
+                          </title>
+                        </rect>
+                        <text
+                          x={pb().axisLeft ? 12 : Math.max(10, pw() - 148)}
+                          y={Math.max(13, y + 2.5)}
+                          font-size="9"
+                          font-weight="700"
+                          fill={col}
+                        >
+                          {`★ ${level.label.slice(0, 14)} $${formatTurnover(level.notionalUsd)}`}
+                        </text>
+                      </g>
+                    );
+                  }}
+                </For>
+                <For each={walletOverlayTrades()}>
+                  {(pt) => {
+                    const t = pt.trade;
+                    const win = t.netPnlUsd >= 0;
+                    const col = win ? 'var(--bull)' : 'var(--bear)';
+                    const entryCol = t.side === 'long' ? 'var(--bull)' : 'var(--bear)';
+                    const dec = digits(t.entryPx);
+                    const pnlTxt = `${win ? '+' : '-'}$${formatTurnover(Math.abs(t.netPnlUsd))}`;
+                    const tip = `#${t.id} ${t.side.toUpperCase()} ${t.coin} · Entry ${formatPrice(t.entryPx, dec)} → Exit ${formatPrice(t.exitPx, dec)} · ${pnlTxt} (${t.returnPct >= 0 ? '+' : ''}${t.returnPct.toFixed(1)}%) · ${t.exitReason.replaceAll('_', ' ')}`;
+                    const tri =
+                      t.side === 'long'
+                        ? `${pt.x1},${pt.y1 - 5.5} ${pt.x1 - 4.5},${pt.y1 + 3.5} ${pt.x1 + 4.5},${pt.y1 + 3.5}`
+                        : `${pt.x1},${pt.y1 + 5.5} ${pt.x1 - 4.5},${pt.y1 - 3.5} ${pt.x1 + 4.5},${pt.y1 - 3.5}`;
+                    return (
+                      <g>
+                        <line
+                          x1={pt.x1}
+                          y1={pt.y1}
+                          x2={pt.x2}
+                          y2={pt.y2}
+                          stroke={col}
+                          stroke-width="1.5"
+                          stroke-dasharray="4 2"
+                          opacity="0.88"
+                        >
+                          <title>{tip}</title>
+                        </line>
+                        <Show when={pt.entryVisible}>
+                          <polygon points={tri} fill={entryCol} stroke="var(--bg)" stroke-width="1">
+                            <title>{tip}</title>
+                          </polygon>
+                        </Show>
+                        <Show when={pt.exitVisible}>
+                          <circle cx={pt.x2} cy={pt.y2} r="3.5" fill={col} stroke="var(--bg)" stroke-width="1">
+                            <title>{tip}</title>
+                          </circle>
+                          <text
+                            x={pt.x2 + 5}
+                            y={pt.y2 + 3}
+                            font-size="9"
+                            font-weight="700"
+                            fill={col}
+                            stroke="var(--bg)"
+                            stroke-width="2.5"
+                            paint-order="stroke"
+                          >
+                            {pnlTxt}
+                          </text>
+                        </Show>
+                      </g>
+                    );
+                  }}
+                </For>
               </svg>
+              <Show when={activeWalletOverlay()}>
+                {(ov) => (
+                  <div class="wh-wov-chip num" onPointerDown={(e) => e.stopPropagation()}>
+                    <span class="wh-wov-star">★</span>
+                    <span class="wh-wov-title">{ov().title}</span>
+                    <span class="dim">
+                      <Show
+                        when={ov().hasAnyOnCoin}
+                        fallback={`(${ov().focusCoin ? `on ${ov().focusCoin}` : 'no levels on coin'})`}
+                      >
+                        {ov().trades.length > 0 ? `${ov().trades.length} trades` : `${ov().levels.length} levels`}
+                      </Show>
+                    </span>
+                    <button
+                      class="wh-wov-clear"
+                      title="Clear wallet chart overlay"
+                      aria-label="Clear wallet chart overlay"
+                      onClick={() => clearWalletChartOverlay()}
+                    >
+                      <Icon name="close" size={10} />
+                    </button>
+                  </div>
+                )}
+              </Show>
               <For each={placedLevels()}>
                 {(lvl) => {
                   const on = () => hoveredLevel()?.level.id === lvl.id;
