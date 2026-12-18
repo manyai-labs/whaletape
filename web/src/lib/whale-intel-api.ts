@@ -6,10 +6,12 @@ import { isMarket } from './markets';
 import { authHeaders, SIGNED_OUT, startOver } from './owner';
 import { canonicalCoin } from './whale-coin';
 import type {
+  BacktestVenue,
   ConsensusFlipRecord,
   DexWalletProfileSnapshot,
   LeaderboardSort,
   LeaderboardWindow,
+  LiquidityMagnetMap,
   MultiVenueLeaderboardSnapshot,
   ShadowPromotionStatus,
   ShadowStrategiesResponse,
@@ -118,6 +120,7 @@ export function fetchWalletFills(
 
 export function runWalletBacktest(req: {
   wallets: string[];
+  venue?: BacktestVenue;
   cohort?: string;
   cohortCoin?: string;
   days: number;
@@ -251,4 +254,9 @@ export function fetchMultiVenueLeaderboard(opts: {
 export function fetchConsensusFlips(hours = 24, limit = 20): Promise<{ hours: number; flips: ConsensusFlipRecord[] }> {
   const p = new URLSearchParams({ hours: String(hours), limit: String(limit) });
   return apiJson<{ hours: number; flips: ConsensusFlipRecord[] }>(`/api/whales/consensus-flips?${p.toString()}`);
+}
+
+export function fetchLiquidityMagnetMap(coin: string): Promise<LiquidityMagnetMap> {
+  const p = new URLSearchParams({ coin: coin.trim().toUpperCase() });
+  return apiJson<LiquidityMagnetMap>(`/api/whales/liquidity-map?${p.toString()}`);
 }

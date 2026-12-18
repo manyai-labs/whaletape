@@ -132,7 +132,8 @@ jobs:
             account::tests \
             alert_watch::tests \
             telegram::tests \
-            liquidations::tests
+            liquidations::tests \
+            whale_wallet_shadow::tests
 
   lint-audit:
     name: Clippy & security audit

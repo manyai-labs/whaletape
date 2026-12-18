@@ -46,12 +46,11 @@ pub fn spawn(state: AppState, hour_utc: Option<u32>) {
                 continue;
             }
             last_day = Some(day);
-            let text = build(&state).await;
             let owners = recipients(&state).await;
             if let Some(notify) = &state.notify {
                 for own in &owners {
-                    let t = text.clone();
-                    notify.send_to_owner(own, move |_| t.clone()).await;
+                    let text = build_for_owner(&state, Some(own)).await;
+                    notify.send_to_owner(own, move |_| text.clone()).await;
                 }
             }
             tracing::info!(owners = owners.len(), "daily report sent");
@@ -359,18 +358,65 @@ async fn alerts_section(state: &AppState) -> Vec<String> {
     )]
 }
 
-/// The whole report as plain text.
+/// Smart Money Consensus Flips (24h) and Live Forward Shadow basket scorecard (scoped by owner when set).
+async fn smart_money_shadow_section(state: &AppState, owner_filter: Option<&str>) -> Vec<String> {
+    let since = now_ms() - DAY;
+    let mut out = Vec::new();
+    let flips = crate::whale_alerts::query_consensus_flips(&state.pool, since, None, 10)
+        .await
+        .unwrap_or_default();
+    if flips.is_empty() {
+        out.push("🔄 Smart Money flips 24h: 0".into());
+    } else {
+        let top: Vec<String> = flips
+            .iter()
+            .take(4)
+            .map(|f| {
+                format!(
+                    "{} {} ({}w)",
+                    f["coin"].as_str().unwrap_or("?"),
+                    f["direction"].as_str().unwrap_or("long").to_ascii_uppercase(),
+                    f["walletCount"].as_i64().unwrap_or(0)
+                )
+            })
+            .collect();
+        out.push(format!("🔄 Smart Money flips 24h: {} ({})", flips.len(), top.join(", ")));
+    }
+    out.extend(crate::whale_wallet_shadow::daily_digest_summary(state, owner_filter).await);
+    out
+}
+
+/// The whole report as plain text (operator/admin global view).
 pub async fn build(state: &AppState) -> String {
+    build_for_owner(state, None).await
+}
+
+/// Tenant-isolated daily report: scopes private shadow strategy metrics to `owner_filter` when provided.
+pub async fn build_for_owner(state: &AppState, owner_filter: Option<&str>) -> String {
     let mut lines = vec!["☀️ Tradoor daily report".to_string()];
     lines.extend(news_section(state).await);
     lines.push(String::new());
     lines.extend(alerts_section(state).await);
     lines.push(String::new());
+    lines.extend(smart_money_shadow_section(state, owner_filter).await);
+    lines.push(String::new());
     lines.extend(ai_section(state).await);
     lines.push(String::new());
     lines.extend(market_maker_section(state).await);
     lines.push(String::new());
-    lines.push("Paper only. No real orders.".into());
+    let mode = state.live_exec.mode();
+    let footer = match mode {
+        crate::live_exec::ExecMode::Off | crate::live_exec::ExecMode::DryRun => {
+            "Paper only. No real orders.".to_string()
+        }
+        crate::live_exec::ExecMode::Testnet => {
+            "Live execution mode: TESTNET (micro-capital caps & kill switch armed).".to_string()
+        }
+        crate::live_exec::ExecMode::Live => {
+            "Live execution mode: LIVE (opt-in micro-capital caps & kill switch active).".to_string()
+        }
+    };
+    lines.push(footer);
     lines.join("\n")
 }
 

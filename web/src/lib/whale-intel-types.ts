@@ -1,7 +1,8 @@
 /** Types for Whale Intelligence: Smart Money Leaderboard, Wallet Profiles, Per-Wallet Watches, and Copy-Trade Backtester. */
 
 export type LeaderboardWindow = 'day' | 'week' | 'month' | 'allTime';
-export type LeaderboardSort = 'score' | 'pnl' | 'roi' | 'volume' | 'accountValue';
+export type LeaderboardSort = 'score' | 'copyability' | 'pnl' | 'roi' | 'volume' | 'accountValue';
+export type BacktestVenue = 'hyperliquid-perp' | 'gmx-perp' | 'drift-perp';
 
 export interface WindowPerf {
   pnl: number;
@@ -23,6 +24,8 @@ export interface SmartWalletRow {
   accountValue: number;
   smartScore: number;
   consistency: number;
+  copyabilityScore?: number;
+  traderStyle?: 'swing' | 'active' | 'hft_mm' | 'unprofitable';
   windowPnl: number;
   windowRoi: number;
   windowVolume: number;
@@ -240,7 +243,19 @@ export interface WalletBacktestReport {
   trades: WalletCopyTrade[];
 }
 
+export interface LeadLagCopyability {
+  score: number;
+  label: string;
+  netPct0m: number;
+  netPct1m: number;
+  netPct5m: number;
+  retention5mPct: number;
+  avgHoldMs: number;
+  hftWarning: boolean;
+}
+
 export interface WalletBacktestApiResponse {
+  venue?: BacktestVenue;
   wallets: string[];
   cohort?: string | null;
   cohortName?: string | null;
@@ -250,6 +265,7 @@ export interface WalletBacktestApiResponse {
   totalFills: number;
   config: WalletBacktestConfig;
   result: WalletBacktestReport;
+  copyability?: LeadLagCopyability;
   series?: WalletFillSeries[];
   candles?: Record<string, CandleTuple[]>;
 }
@@ -305,6 +321,7 @@ export interface ShadowStrategySummary {
   openTrades: number;
   closedTrades: number;
   winRate: number;
+  maxDrawdownPct?: number;
   active: boolean;
   notifyTelegram: boolean;
   cohort?: string | null;
@@ -312,6 +329,7 @@ export interface ShadowStrategySummary {
   rebalanceHours?: number;
   lastRebalancedAt?: number;
   liveEnabled?: boolean;
+  liveMode?: string | null;
   liveMaxNotionalUsd?: number;
   liveDailyLossCapUsd?: number;
   promotedAt?: number | null;
@@ -335,6 +353,7 @@ export interface ShadowPromotionStatus {
   liveDailyLossCapUsd: number;
   promotedAt: number | null;
   serverLiveMode: 'off' | 'dry_run' | 'testnet' | 'live';
+  serverLiveVenue?: string;
   serverArmed: boolean;
   serverKilled: boolean;
   serverMaxOrderUsd: number;
@@ -366,6 +385,10 @@ export interface ShadowTradeItem {
   rMultiple: number | null;
   exitReason: string | null;
   sourceWallets: string[];
+  liveSubmitted?: boolean;
+  liveNotionalUsd?: number;
+  liveQty?: string;
+  liveStopOrderId?: string;
 }
 
 export interface MultiVenueSummary {
@@ -442,4 +465,27 @@ export interface ConsensusFlipRecord {
   totalUsd: number;
   avgSmartScore: number;
   wallets: string[];
+}
+
+export interface LiquidityMagnetLevel {
+  side: 'bid' | 'ask';
+  price: number;
+  distancePct: number;
+  totalUsd: number;
+  venues: string[];
+  sources: number;
+  topNote: string;
+}
+
+export interface LiquidityMagnetMap {
+  now: number;
+  coin: string;
+  midPrice: number | null;
+  bidTotalUsd: number;
+  askTotalUsd: number;
+  imbalancePct: number;
+  nearestAskMagnet: LiquidityMagnetLevel | null;
+  nearestBidMagnet: LiquidityMagnetLevel | null;
+  asks: LiquidityMagnetLevel[];
+  bids: LiquidityMagnetLevel[];
 }

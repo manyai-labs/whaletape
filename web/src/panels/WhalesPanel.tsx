@@ -6,7 +6,7 @@
  *  - Hover-to-pause feed, link-group sync, audio/desktop alerts (`alert-ring.ts`),
  *    1-click plot-on-chart toggle, and click-to-jump-to-chart (`showSpan`).
  */
-import { createEffect, createMemo, createSignal, For, onCleanup, Show } from 'solid-js';
+import { batch, createEffect, createMemo, createSignal, For, onCleanup, Show } from 'solid-js';
 import { lazy } from '../lib/lazy';
 import { chartControllers } from '../app/ui';
 import { catalog } from '../lib/api';
@@ -22,6 +22,7 @@ import { formatClock } from '../lib/timezone';
 import { toast } from '../lib/toasts';
 import type { WalletChartOverlay } from '../lib/wallet-overlay';
 import { deleteWalletWatch, fetchWalletWatches, resolveCoinMarket, saveWalletWatch } from '../lib/whale-intel-api';
+import type { BacktestVenue } from '../lib/whale-intel-types';
 import { hlOrderTag } from '../lib/whale-detector';
 import {
   askWhaleAi,
@@ -162,6 +163,7 @@ export default function WhalesPanel(props: { panel: WhalesPanelState }) {
   const [hlSnap, setHlSnap] = createSignal<HlWhaleSnapshot | null>(null);
   const [drawerView, setDrawerView] = createSignal<'feed' | 'hl' | 'ctx' | 'ai' | 'sm' | 'bt'>('feed');
   const [btWallets, setBtWallets] = createSignal<Array<{ wallet: string; label?: string }>>([]);
+  const [btVenue, setBtVenue] = createSignal<BacktestVenue>('hyperliquid-perp');
   const [followedWallets, setFollowedWallets] = createSignal<Set<string>>(new Set());
   const [followBusy, setFollowBusy] = createSignal<Set<string>>(new Set());
   const [barMode, setBarMode] = createSignal<'vol' | 'avg'>('vol');
@@ -250,9 +252,12 @@ export default function WhalesPanel(props: { panel: WhalesPanelState }) {
     }
   };
 
-  const openWalletBacktest = (wallet: string, label?: string) => {
-    setBtWallets([{ wallet, label }]);
-    setDrawerView('bt');
+  const openWalletBacktest = (wallet: string, label?: string, venue: BacktestVenue = 'hyperliquid-perp') => {
+    batch(() => {
+      setBtVenue(venue);
+      setBtWallets([{ wallet, label }]);
+      setDrawerView('bt');
+    });
   };
 
   const pinOverlayToChart = (ov: WalletChartOverlay) => {
@@ -2099,6 +2104,7 @@ export default function WhalesPanel(props: { panel: WhalesPanelState }) {
           <WalletBacktestView
             compact
             initialWallets={btWallets()}
+            initialVenue={btVenue()}
             onJumpChart={(c, fromMs, toMs) => jumpToCoin(c, fromMs, toMs)}
             onPlotOverlay={(ov) => pinOverlayToChart(ov)}
           />
@@ -2108,7 +2114,7 @@ export default function WhalesPanel(props: { panel: WhalesPanelState }) {
           <SmartMoneyView
             compact
             onJumpCoin={(c) => jumpToCoin(c)}
-            onBacktestWallet={(w, lbl) => openWalletBacktest(w, lbl)}
+            onBacktestWallet={(w, lbl, v) => openWalletBacktest(w, lbl, v)}
             onPinWallet={(ov) => pinOverlayToChart(ov)}
           />
         </Show>

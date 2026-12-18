@@ -602,6 +602,7 @@ button.wi-kpi:focus-visible {
 .wi-badge {
   display: inline-flex;
   align-items: center;
+  flex-shrink: 0;
   padding: 1px 6px;
   border-radius: 9px;
   font-size: .58rem;
@@ -686,4 +687,89 @@ button.wi-kpi:focus-visible {
   display: block;
   width: 100%;
   height: 96px;
+}
+
+.liq-ladder {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  container-type: inline-size;
+}
+
+.liq-row {
+  position: relative;
+  isolation: isolate;
+  width: 100%;
+  display: grid;
+  grid-template-columns: 42px 84px 56px 72px minmax(0, 1fr);
+  align-items: center;
+  gap: 6px;
+  padding: 4px 6px;
+  border: 1px solid color-mix(in oklab, var(--border) 60%, transparent);
+  border-radius: 3px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-size: .64rem;
+  text-align: left;
+  cursor: pointer;
+  overflow: hidden;
+}
+
+.liq-row:hover {
+  border-color: color-mix(in oklab, var(--primary) 55%, var(--border));
+  background: var(--surface-2);
+}
+
+.liq-row:focus-visible {
+  outline: 1px solid var(--primary);
+  outline-offset: 1px;
+}
+
+.liq-row > :not(.liq-row-bar) {
+  position: relative;
+  z-index: 1;
+}
+
+.liq-row-note {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.liq-row-bar {
+  position: absolute;
+  inset: 0 auto 0 0;
+  z-index: 0;
+  pointer-events: none;
+  opacity: .16;
+}
+
+.liq-row.bid .liq-row-bar {
+  background: var(--bull);
+}
+
+.liq-row.ask .liq-row-bar {
+  background: var(--bear);
+}
+
+@container (max-width: 420px) {
+  .liq-row {
+    grid-template-columns: 36px minmax(64px, 1fr) 50px minmax(58px, auto);
+  }
+  .liq-row-note {
+    display: none;
+  }
+}
+
+.liq-mid {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 3px 8px;
+  border-radius: 3px;
+  background: var(--surface-2);
+  border: 1px dashed var(--border);
+  font-size: .63rem;
+  font-weight: 700;
 }

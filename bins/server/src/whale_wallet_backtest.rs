@@ -18,6 +18,10 @@ use tradoor_store::now_ms;
 use crate::api::{ApiError, ApiResult, AppState};
 use crate::dns::Doh;
 use crate::limits;
+use crate::whale_dex_intel::{
+    decode_json_bytes, eip55_checksum, gmx_known_pool, parse_f64 as dex_parse_f64, parse_scaled_f64,
+    valid_solana_pubkey, DRIFT_REST, GMX_ARB_URL, GMX_AVAX_URL,
+};
 use crate::whale_hyperliquid::{canonical_cohort_id, canonical_coin, normalize_wallet};
 
 const HL_INFO_URL: &str = "https://api.hyperliquid.xyz/info";
@@ -401,11 +405,31 @@ fn resolve_price(
     if idx < series.len() && series[idx].t == at_ms {
         return series[idx].o;
     }
-    if idx > 0 {
-        // Use the open price of the enclosing candle so we never leak future close prices.
-        return series[idx - 1].o;
+    if idx == 0 {
+        return series[0].o;
     }
-    series[0].o
+    let c = &series[idx - 1];
+    let bar_ms = infer_bar_ms(series);
+    let bar_end = if idx < series.len() {
+        series[idx].t
+    } else {
+        c.t.saturating_add(bar_ms)
+    };
+    if at_ms >= bar_end {
+        return c.c;
+    }
+    let end_px = if idx < series.len() { series[idx].o } else { c.c };
+    let fill_t = at_ms.saturating_sub(lag_ms);
+    // If fill occurred inside the same enclosing candle, interpolate forward from `fallback_px`
+    // toward `end_px` so +1m/+5m lag never steps backward in time to an earlier candle open.
+    if fill_t >= c.t && fill_t < bar_end {
+        let span = (bar_end - fill_t).max(1) as f64;
+        let frac = ((at_ms - fill_t) as f64 / span).clamp(0.0, 1.0);
+        return fallback_px + frac * (end_px - fallback_px);
+    }
+    let span = (bar_end - c.t).max(1) as f64;
+    let frac = ((at_ms - c.t) as f64 / span).clamp(0.0, 1.0);
+    c.o + frac * (end_px - c.o)
 }
 
 fn resolve_benchmark_price(series: &[CandlePoint], at_ms: i64) -> Option<f64> {
@@ -1204,6 +1228,132 @@ impl WalletBacktestService {
         Ok(collected)
     }
 
+    fn insert_fills_cache(&self, key: (String, u32), collected: Vec<WalletFill>) {
+        if let Ok(mut cache) = self.fills_cache.lock() {
+            if cache.len() >= MAX_CACHE_ENTRIES {
+                cache.retain(|_, (at, _)| at.elapsed() < CACHE_TTL);
+                if cache.len() >= MAX_CACHE_ENTRIES
+                    && let Some(oldest) = cache
+                        .iter()
+                        .min_by_key(|(_, (at, _))| *at)
+                        .map(|(k, _)| k.clone())
+                {
+                    cache.remove(&oldest);
+                }
+            }
+            cache.insert(key, (Instant::now(), collected));
+        }
+    }
+
+    /// Fetch historical GMX v2 Arbitrum + Avalanche `tradeActions` (`PositionIncrease` / `PositionDecrease`)
+    /// and normalize them into chronological `WalletFill` entries for the Strategy Tester.
+    pub async fn fetch_gmx_wallet_fills(&self, raw_addr: &str, days: u32) -> anyhow::Result<Vec<WalletFill>> {
+        let addr = normalize_wallet(raw_addr).ok_or_else(|| anyhow::anyhow!("invalid 0x wallet address"))?;
+        let days = days.clamp(1, 90);
+        let key = (format!("gmx:{addr}"), days);
+        if let Ok(cache) = self.fills_cache.lock()
+            && let Some((at, rows)) = cache.get(&key)
+            && at.elapsed() < CACHE_TTL
+        {
+            return Ok(rows.clone());
+        }
+        let gate = Self::inflight_lock(&self.fills_inflight, &key);
+        let _singleflight = gate.lock().await;
+        if let Ok(cache) = self.fills_cache.lock()
+            && let Some((at, rows)) = cache.get(&key)
+            && at.elapsed() < CACHE_TTL
+        {
+            return Ok(rows.clone());
+        }
+        let to_ms = now_ms();
+        let from_ms = to_ms - i64::from(days) * DAY_MS;
+        let from_sec = (from_ms / 1_000).max(0);
+        let checksummed = eip55_checksum(&addr);
+        let q = format!(
+            "{{ tradeActions(limit: 400, orderBy: timestamp_DESC, where: {{ account_in: [\"{checksummed}\", \"{addr}\"], timestamp_gte: {from_sec}, eventName_in: [\"PositionIncrease\", \"PositionDecrease\"] }}) {{ eventName marketAddress isLong sizeDeltaUsd executionPrice basePnlUsd timestamp }} }}"
+        );
+        let body = json!({ "query": q }).to_string();
+        let post_gql = |url: &'static str, payload: String| async move {
+            let resp = self
+                .http
+                .post(url)
+                .header("content-type", "application/json")
+                .header("accept-encoding", "gzip")
+                .body(payload)
+                .send()
+                .await?;
+            if !resp.status().is_success() {
+                anyhow::bail!("GMX Subsquid HTTP {}", resp.status());
+            }
+            if resp.content_length().is_some_and(|n| n > 4 * 1024 * 1024) {
+                anyhow::bail!("GMX Subsquid payload exceeds 4 MiB cap");
+            }
+            let bytes = resp.bytes().await?;
+            decode_json_bytes(&bytes)
+        };
+        let (arb, avax) = tokio::join!(post_gql(GMX_ARB_URL, body.clone()), post_gql(GMX_AVAX_URL, body));
+        if arb.is_err() && avax.is_err() {
+            let err_msg = arb.err().map(|e| e.to_string()).unwrap_or_else(|| "upstream failed".into());
+            anyhow::bail!("GMX Subsquid unavailable on both Arbitrum and Avalanche: {err_msg}");
+        }
+        let mut collected = Vec::new();
+        if let Ok(res) = arb {
+            collected.extend(parse_gmx_trade_actions(&res, from_ms, 0));
+        }
+        if let Ok(res) = avax {
+            collected.extend(parse_gmx_trade_actions(&res, from_ms, 500_000));
+        }
+        sort_and_dedup_fills(&mut collected);
+        self.insert_fills_cache(key, collected.clone());
+        Ok(collected)
+    }
+
+    /// Fetch historical Drift perpetual trades (`/user/{pubkey}/trades`) and normalize them into
+    /// chronological `WalletFill` entries for the Strategy Tester.
+    pub async fn fetch_drift_wallet_fills(&self, raw_pubkey: &str, days: u32) -> anyhow::Result<Vec<WalletFill>> {
+        let pubkey = raw_pubkey.trim();
+        if !valid_solana_pubkey(pubkey) {
+            anyhow::bail!("invalid Solana base58 pubkey for Drift");
+        }
+        let days = days.clamp(1, 90);
+        let key = (format!("drift:{pubkey}"), days);
+        if let Ok(cache) = self.fills_cache.lock()
+            && let Some((at, rows)) = cache.get(&key)
+            && at.elapsed() < CACHE_TTL
+        {
+            return Ok(rows.clone());
+        }
+        let gate = Self::inflight_lock(&self.fills_inflight, &key);
+        let _singleflight = gate.lock().await;
+        if let Ok(cache) = self.fills_cache.lock()
+            && let Some((at, rows)) = cache.get(&key)
+            && at.elapsed() < CACHE_TTL
+        {
+            return Ok(rows.clone());
+        }
+        let to_ms = now_ms();
+        let from_ms = to_ms - i64::from(days) * DAY_MS;
+        let url = format!("{DRIFT_REST}/user/{pubkey}/trades?limit=200");
+        let resp = self
+            .http
+            .get(&url)
+            .header("accept-encoding", "gzip")
+            .send()
+            .await?;
+        if !resp.status().is_success() {
+            anyhow::bail!("Drift trades HTTP {}", resp.status());
+        }
+        if resp.content_length().is_some_and(|n| n > 4 * 1024 * 1024) {
+            anyhow::bail!("Drift trades payload exceeds 4 MiB cap");
+        }
+        let bytes = resp.bytes().await?;
+        let val = decode_json_bytes(&bytes)?;
+        let mut collected = parse_drift_user_trades_to_fills(&val, pubkey, from_ms);
+        sort_and_dedup_fills(&mut collected);
+        self.insert_fills_cache(key, collected.clone());
+        Ok(collected)
+    }
+
     pub async fn fetch_candles(&self, coin: &str, days: u32) -> anyhow::Result<Vec<CandlePoint>> {
         let canon = canonical_coin(coin);
         let days = days.clamp(1, 90);
@@ -1315,6 +1465,9 @@ pub async fn get_wallet_fills(
 pub struct BacktestRequest {
     #[serde(default)]
     pub wallets: Vec<String>,
+    /// Execution venue for fill retrieval: `"hyperliquid-perp"` (default), `"gmx-perp"`, or `"drift-perp"`.
+    #[serde(default)]
+    pub venue: Option<String>,
     #[serde(default)]
     pub cohort: Option<String>,
     #[serde(default)]
@@ -1326,6 +1479,253 @@ pub struct BacktestRequest {
     /// tweak SL/TP/lag/leverage/consensus instantaneously without re-hitting Hyperliquid.
     #[serde(default = "default_include_raw")]
     pub include_raw: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LeadLagCopyability {
+    pub score: f64,
+    pub label: &'static str,
+    pub net_pct_0m: f64,
+    pub net_pct_1m: f64,
+    pub net_pct_5m: f64,
+    pub retention_5m_pct: f64,
+    pub avg_hold_ms: i64,
+    pub hft_warning: bool,
+}
+
+/// Evaluates how well a basket's historical edge survives +1m and +5m execution lag using the
+/// already-fetched candle series (zero extra network requests).
+pub fn evaluate_lead_lag_copyability(
+    series: &[WalletFillSeries],
+    candles: &HashMap<String, Vec<CandlePoint>>,
+    base_cfg: &BacktestConfig,
+) -> LeadLagCopyability {
+    let run_at_lag = |lag_ms: i64| -> WalletBacktestResult {
+        let mut c = base_cfg.clone();
+        c.lag_ms = lag_ms;
+        simulate_wallet_copy(series, candles, &c)
+    };
+    let r0 = run_at_lag(0);
+    let r1 = run_at_lag(60_000);
+    let r5 = run_at_lag(300_000);
+    let p0 = r0.summary.net_profit_pct;
+    let p1 = r1.summary.net_profit_pct;
+    let p5 = r5.summary.net_profit_pct;
+    let avg_hold_ms = r0.summary.avg_hold_ms;
+
+    if r0.summary.total_trades == 0 {
+        return LeadLagCopyability {
+            score: 0.0,
+            label: "No trades",
+            net_pct_0m: 0.0,
+            net_pct_1m: 0.0,
+            net_pct_5m: 0.0,
+            retention_5m_pct: 0.0,
+            avg_hold_ms: 0,
+            hft_warning: false,
+        };
+    }
+
+    let retention = if p0 > 0.5 && p5 > 0.0 {
+        ((p5 / p0) * 100.0).clamp(0.0, 150.0)
+    } else if p0 > 0.5 {
+        0.0
+    } else if p5 > 0.5 {
+        100.0
+    } else {
+        0.0
+    };
+    let hold_min = (avg_hold_ms as f64) / 60_000.0;
+    let hft_warning = hold_min < 15.0 || (p0 > 1.0 && retention < 35.0);
+
+    // Score: blend of 5m edge retention (55%), hold duration comfort (25%), and positive 5m return (20%).
+    let ret_pts = (retention.clamp(0.0, 100.0) / 100.0) * 55.0;
+    let hold_pts = ((hold_min / 120.0).clamp(0.0, 1.0)) * 25.0;
+    let prof_pts = if p5 > 0.0 {
+        ((p5 / (p5 + 5.0)) * 20.0).clamp(0.0, 20.0)
+    } else {
+        0.0
+    };
+    let score = ((ret_pts + hold_pts + prof_pts).clamp(0.0, 100.0) * 10.0).round() / 10.0;
+    let label = if hft_warning || score < 40.0 {
+        "Low (Lag-Sensitive)"
+    } else if score >= 70.0 && p5 > 0.5 {
+        "High (Copyable)"
+    } else {
+        "Moderate"
+    };
+    LeadLagCopyability {
+        score,
+        label,
+        net_pct_0m: finite(p0),
+        net_pct_1m: finite(p1),
+        net_pct_5m: finite(p5),
+        retention_5m_pct: (retention * 10.0).round() / 10.0,
+        avg_hold_ms,
+        hft_warning,
+    }
+}
+
+/// Parse GMX v2 Subsquid `tradeActions` JSON into chronological `WalletFill` entries.
+pub fn parse_gmx_trade_actions(body: &Value, from_ms: i64, chain_offset: u64) -> Vec<WalletFill> {
+    let Some(actions) = body.pointer("/data/tradeActions").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    // Subsquid returns `timestamp_DESC`, so reverse before stable sorting to preserve within-second execution order.
+    let mut ordered: Vec<&Value> = actions.iter().rev().collect();
+    ordered.sort_by_key(|a| a.get("timestamp").and_then(val_i64).unwrap_or(0));
+
+    // GMX v2 tracks position size in constant entry-basis USD (`sizeInUsd`), so opening $500K and
+    // later closing $500K at a higher/lower execution price closes 100% of the position cleanly.
+    let mut pos_usd_by_coin: HashMap<String, f64> = HashMap::new();
+    let mut out = Vec::new();
+    for (idx, a) in ordered.into_iter().enumerate() {
+        let ts_sec = a.get("timestamp").and_then(val_i64).unwrap_or(0);
+        let time = ts_sec.saturating_mul(1_000);
+        if time < from_ms {
+            continue;
+        }
+        let Some(market) = a.get("marketAddress").and_then(Value::as_str) else { continue };
+        // Skip pools with unknown token decimals so executionPrice is never mis-scaled by 10^10+.
+        let Some((coin, tok_dec)) = gmx_known_pool(market) else { continue };
+        let is_long = a.get("isLong").and_then(Value::as_bool).unwrap_or(true);
+        let ev_name = a.get("eventName").and_then(Value::as_str).unwrap_or("");
+        let is_inc = ev_name == "PositionIncrease";
+        let is_dec = ev_name == "PositionDecrease";
+        if !is_inc && !is_dec {
+            continue;
+        }
+        let usd = a.get("sizeDeltaUsd").and_then(|v| parse_scaled_f64(v, 30)).map(f64::abs).unwrap_or(0.0);
+        let px = a
+            .get("executionPrice")
+            .and_then(|v| parse_scaled_f64(v, 30 - tok_dec))
+            .unwrap_or(0.0);
+        if !(usd > 10.0 && px > 0.0 && px.is_finite()) {
+            continue;
+        }
+        let start_usd = *pos_usd_by_coin.get(&coin).unwrap_or(&0.0);
+        let delta_usd = match (is_long, is_inc) {
+            (true, true) => usd,
+            (true, false) => -usd,
+            (false, true) => -usd,
+            (false, false) => usd,
+        };
+        let end_usd_raw = start_usd + delta_usd;
+        // A PositionDecrease closing a pre-window open (start_usd == 0.0) or crossing zero clamps to 0.0 (flat),
+        // never inventing a phantom opposite-side position.
+        let end_usd = if end_usd_raw.abs() < 10.0
+            || (is_dec && (start_usd == 0.0 || end_usd_raw.signum() != start_usd.signum()))
+        {
+            0.0
+        } else {
+            end_usd_raw
+        };
+        pos_usd_by_coin.insert(coin.clone(), end_usd);
+        let sz = usd / px;
+        let start_pos = start_usd / px;
+        let end_pos = end_usd / px;
+        let side = if delta_usd >= 0.0 { "buy" } else { "sell" };
+        let dir = match (is_long, is_inc) {
+            (true, true) => "Open Long",
+            (true, false) => "Close Long",
+            (false, true) => "Open Short",
+            (false, false) => "Close Short",
+        };
+        let closed_pnl = a.get("basePnlUsd").and_then(|v| parse_scaled_f64(v, 30)).unwrap_or(0.0);
+        out.push(WalletFill {
+            time,
+            coin,
+            side: side.to_string(),
+            dir: dir.to_string(),
+            px,
+            sz,
+            usd,
+            start_position: start_pos,
+            end_position: end_pos,
+            closed_pnl,
+            fee: usd * 0.0007,
+            tid: Some((ts_sec.max(0) as u64).saturating_mul(1_000_000) + chain_offset + idx as u64),
+        });
+    }
+    out
+}
+
+/// Parse Drift Velocity `/user/{pubkey}/trades` response into chronological `WalletFill` entries.
+pub fn parse_drift_user_trades_to_fills(body: &Value, wallet: &str, from_ms: i64) -> Vec<WalletFill> {
+    let Some(records) = body.get("records").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    // Drift returns newest-first records; reverse before stable sorting so same-second fills stay chronological.
+    let mut ordered: Vec<&Value> = records.iter().rev().collect();
+    ordered.sort_by_key(|r| r.get("ts").and_then(val_i64).unwrap_or(0));
+
+    let mut out = Vec::new();
+    for (idx, r) in ordered.into_iter().enumerate() {
+        let ts_sec = r.get("ts").and_then(val_i64).unwrap_or(0);
+        let time = ts_sec.saturating_mul(1_000);
+        if time < from_ms {
+            continue;
+        }
+        let Some(sym) = r.get("symbol").and_then(Value::as_str) else { continue };
+        let coin_raw = sym.trim().to_ascii_uppercase();
+        let coin = coin_raw.strip_suffix("-PERP").unwrap_or(&coin_raw).to_string();
+        let is_taker = r.get("taker").and_then(Value::as_str) == Some(wallet);
+        let is_maker = r.get("maker").and_then(Value::as_str) == Some(wallet);
+        let (start_pos, dir_str) = if is_taker {
+            (
+                r.get("takerExistingBaseAssetAmount").and_then(dex_parse_f64).unwrap_or(0.0),
+                r.get("takerOrderDirection").and_then(Value::as_str).unwrap_or(""),
+            )
+        } else if is_maker {
+            (
+                r.get("makerExistingBaseAssetAmount").and_then(dex_parse_f64).unwrap_or(0.0),
+                r.get("makerOrderDirection").and_then(Value::as_str).unwrap_or(""),
+            )
+        } else {
+            continue;
+        };
+        let is_buy = if dir_str.eq_ignore_ascii_case("long") {
+            true
+        } else if dir_str.eq_ignore_ascii_case("short") {
+            false
+        } else {
+            continue;
+        };
+        let sz = r.get("baseAssetAmountFilled").and_then(dex_parse_f64).map(f64::abs).unwrap_or(0.0);
+        let usd = r.get("quoteAssetAmountFilled").and_then(dex_parse_f64).map(f64::abs).unwrap_or(0.0);
+        let oracle = r.get("oraclePrice").and_then(dex_parse_f64).unwrap_or(0.0);
+        let px = if sz > 1e-10 && usd > 0.0 { usd / sz } else { oracle };
+        if !(sz > 1e-10 && px > 0.0 && px.is_finite()) {
+            continue;
+        }
+        let eff_usd = if usd > 0.0 { usd } else { sz * px };
+        let signed = if is_buy { sz } else { -sz };
+        let end_raw = start_pos + signed;
+        let end_pos = if end_raw.abs() < 1e-8 { 0.0 } else { end_raw };
+        let dir = if is_buy {
+            if start_pos < -1e-8 { "Close Short" } else { "Open Long" }
+        } else if start_pos > 1e-8 {
+            "Close Long"
+        } else {
+            "Open Short"
+        };
+        out.push(WalletFill {
+            time,
+            coin,
+            side: if is_buy { "buy" } else { "sell" }.to_string(),
+            dir: dir.to_string(),
+            px,
+            sz,
+            usd: eff_usd,
+            start_position: start_pos,
+            end_position: end_pos,
+            closed_pnl: 0.0,
+            fee: eff_usd * 0.0005,
+            tid: Some((ts_sec.max(0) as u64).saturating_mul(1_000_000) + idx as u64),
+        });
+    }
+    out
 }
 
 fn default_include_raw() -> bool { true }
@@ -1382,11 +1782,36 @@ pub async fn post_wallet_backtest(
             "provide between 1 and {MAX_WALLETS_PER_BACKTEST} wallet addresses (or a valid cohort preset)"
         )));
     }
+    let venue = match req
+        .venue
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .as_deref()
+        .unwrap_or("hyperliquid-perp")
+    {
+        "hyperliquid" | "hyperliquid-perp" | "hl" => "hyperliquid-perp",
+        "gmx" | "gmx-perp" => "gmx-perp",
+        "drift" | "drift-perp" => "drift-perp",
+        other => {
+            return Err(ApiError::bad_request(format!(
+                "unsupported backtest venue '{other}' (expected hyperliquid-perp, gmx-perp, or drift-perp)"
+            )));
+        }
+    };
     let mut normalized: Vec<String> = Vec::new();
     let mut seen = HashSet::new();
     for raw in &raw_wallets {
-        let Some(addr) = normalize_wallet(raw) else {
-            return Err(ApiError::bad_request(format!("invalid 0x wallet address: {raw}")));
+        let addr = if venue == "drift-perp" {
+            let trimmed = raw.trim();
+            if !valid_solana_pubkey(trimmed) {
+                return Err(ApiError::bad_request(format!("invalid Solana pubkey for Drift: {raw}")));
+            }
+            trimmed.to_string()
+        } else {
+            let Some(a) = normalize_wallet(raw) else {
+                return Err(ApiError::bad_request(format!("invalid 0x wallet address: {raw}")));
+            };
+            a
         };
         if seen.insert(addr.clone()) {
             normalized.push(addr);
@@ -1402,25 +1827,34 @@ pub async fn post_wallet_backtest(
         if idx > 0 {
             sleep(Duration::from_millis(120)).await;
         }
-        let fills = state.wallet_backtest.fetch_wallet_fills(addr, days).await?;
+        let fills = match venue {
+            "gmx-perp" => state.wallet_backtest.fetch_gmx_wallet_fills(addr, days).await?,
+            "drift-perp" => state.wallet_backtest.fetch_drift_wallet_fills(addr, days).await?,
+            _ => state.wallet_backtest.fetch_wallet_fills(addr, days).await?,
+        };
         for f in &fills {
             *coin_volumes.entry(f.coin.clone()).or_insert(0.0) += f.usd;
         }
-        let label = state
-            .hl_whales
-            .as_ref()
-            .and_then(|hl| hl.display_name_for(addr));
-        let account_value = state
-            .hl_whales
-            .as_ref()
-            .and_then(|hl| {
-                let lb = hl.leaderboard_snapshot("month", "score", 0.0, 1, Some(addr));
-                lb["rows"]
-                    .as_array()
-                    .and_then(|r| r.first())
-                    .and_then(|row| row["accountValue"].as_f64())
-            })
-            .unwrap_or(0.0);
+        let label = if venue == "hyperliquid-perp" {
+            state.hl_whales.as_ref().and_then(|hl| hl.display_name_for(addr))
+        } else {
+            None
+        };
+        let account_value = if venue == "hyperliquid-perp" {
+            state
+                .hl_whales
+                .as_ref()
+                .and_then(|hl| {
+                    let lb = hl.leaderboard_snapshot("month", "score", 0.0, 1, Some(addr));
+                    lb["rows"]
+                        .as_array()
+                        .and_then(|r| r.first())
+                        .and_then(|row| row["accountValue"].as_f64())
+                })
+                .unwrap_or(0.0)
+        } else {
+            0.0
+        };
         series.push(WalletFillSeries {
             wallet: addr.clone(),
             label,
@@ -1459,9 +1893,11 @@ pub async fn post_wallet_backtest(
     }
 
     let result = simulate_wallet_copy(&series, &candles, &req.config);
+    let copyability = evaluate_lead_lag_copyability(&series, &candles, &req.config);
     let total_fills: usize = series.iter().map(|s| s.fills.len()).sum();
 
     let mut payload = json!({
+        "venue": venue,
         "wallets": normalized,
         "cohort": resolved_cohort_id,
         "cohortName": resolved_cohort_name,
@@ -1471,6 +1907,7 @@ pub async fn post_wallet_backtest(
         "totalFills": total_fills,
         "config": req.config,
         "result": result,
+        "copyability": copyability,
     });
     if req.include_raw {
         // Compact candle tuples [t, o, h, l, c] keep JSON payload small for instant browser re-sims.
@@ -1829,5 +2266,130 @@ mod tests {
         )]);
         let res = simulate_wallet_copy(&series, &candles, &BacktestConfig::default());
         assert_eq!(res.trades.len(), 2);
+    }
+
+    #[test]
+    fn parses_gmx_trade_actions_and_drift_trades_for_cross_dex_backtesting() {
+        let gmx_json = json!({
+            "data": {
+                "tradeActions": [
+                    {
+                        "eventName": "PositionIncrease",
+                        "marketAddress": "0x47c031236e19d024b42f8AE6780E44A573170703",
+                        "isLong": true,
+                        "sizeDeltaUsd": "500000000000000000000000000000000000",
+                        "executionPrice": "1000000000000000000000000000",
+                        "basePnlUsd": "0",
+                        "timestamp": 1_750_000_000
+                    },
+                    {
+                        "eventName": "PositionDecrease",
+                        "marketAddress": "0x47c031236e19d024b42f8AE6780E44A573170703",
+                        "isLong": true,
+                        "sizeDeltaUsd": "500000000000000000000000000000000000",
+                        "executionPrice": "1050000000000000000000000000",
+                        "basePnlUsd": "25000000000000000000000000000000000",
+                        "timestamp": 1_750_010_000
+                    }
+                ]
+            }
+        });
+        let gmx_fills = parse_gmx_trade_actions(&gmx_json, 1_749_990_000_000, 0);
+        assert_eq!(gmx_fills.len(), 2);
+        assert_eq!(gmx_fills[0].coin, "BTC");
+        assert_eq!(gmx_fills[0].dir, "Open Long");
+        assert!((gmx_fills[0].px - 100_000.0).abs() < 1.0);
+        assert_eq!(gmx_fills[1].dir, "Close Long");
+        assert_eq!(gmx_fills[1].end_position, 0.0);
+
+        // Pre-window open followed by in-window PositionDecrease MUST clamp to 0.0 (never invent a short!).
+        // Unknown pool addresses MUST be skipped.
+        let gmx_edge = json!({
+            "data": {
+                "tradeActions": [
+                    {
+                        "eventName": "PositionDecrease",
+                        "marketAddress": "0x47c031236e19d024b42f8AE6780E44A573170703",
+                        "isLong": true,
+                        "sizeDeltaUsd": "200000000000000000000000000000000000",
+                        "executionPrice": "1010000000000000000000000000",
+                        "basePnlUsd": "0",
+                        "timestamp": 1_750_000_100
+                    },
+                    {
+                        "eventName": "PositionIncrease",
+                        "marketAddress": "0xdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef",
+                        "isLong": true,
+                        "sizeDeltaUsd": "200000000000000000000000000000000000",
+                        "executionPrice": "1000000000000000000000000000",
+                        "basePnlUsd": "0",
+                        "timestamp": 1_750_000_200
+                    }
+                ]
+            }
+        });
+        let gmx_edge_fills = parse_gmx_trade_actions(&gmx_edge, 1_749_990_000_000, 500_000);
+        assert_eq!(gmx_edge_fills.len(), 1, "unknown GMX pool must be skipped");
+        assert_eq!(gmx_edge_fills[0].end_position, 0.0, "pre-window close must stay flat");
+
+        let w = "FMwsA6peMyCjngxFHDDjxWT1k4SkqCkCWcEttgn5M9MC";
+        // Drift Velocity API returns records newest-first; verify same-second reversal & string ts support.
+        let drift_json = json!({
+            "records": [
+                {
+                    "ts": "1750020000",
+                    "symbol": "SOL-PERP",
+                    "taker": w,
+                    "takerExistingBaseAssetAmount": "100",
+                    "takerOrderDirection": "short",
+                    "baseAssetAmountFilled": "100",
+                    "quoteAssetAmountFilled": "16500",
+                    "oraclePrice": "165"
+                },
+                {
+                    "ts": 1_750_000_000,
+                    "symbol": "SOL-PERP",
+                    "taker": w,
+                    "takerExistingBaseAssetAmount": "0",
+                    "takerOrderDirection": "long",
+                    "baseAssetAmountFilled": "100",
+                    "quoteAssetAmountFilled": "15000",
+                    "oraclePrice": "150"
+                }
+            ]
+        });
+        let drift_fills = parse_drift_user_trades_to_fills(&drift_json, w, 1_749_990_000_000);
+        assert_eq!(drift_fills.len(), 2);
+        assert_eq!(drift_fills[0].coin, "SOL");
+        assert_eq!(drift_fills[0].dir, "Open Long");
+        assert_eq!(drift_fills[1].dir, "Close Long");
+        assert_eq!(drift_fills[1].end_position, 0.0);
+
+        // Lead-lag copyability evaluator measures 0m/1m/5m return retention cleanly on swing trades.
+        let series = vec![WalletFillSeries {
+            wallet: w.into(),
+            label: Some("Drift Swing".into()),
+            account_value: 50_000.0,
+            fills: drift_fills,
+        }];
+        let copy = evaluate_lead_lag_copyability(&series, &HashMap::new(), &BacktestConfig::default());
+        assert!(copy.net_pct_0m > 0.0);
+        assert!(copy.score >= 70.0, "swing trade should be highly copyable, got {}", copy.score);
+        assert_eq!(copy.label, "High (Copyable)");
+        assert!(!copy.hft_warning);
+
+        // Losing strategy (0m = -4%, 5m = -4%) must NOT get High copyability!
+        let losing_series = vec![WalletFillSeries {
+            wallet: w.into(),
+            label: None,
+            account_value: 50_000.0,
+            fills: vec![
+                fill(1_750_000_000_000, "SOL", "buy", "Open Long", 150.0, 100.0, 0.0),
+                fill(1_750_020_000_000, "SOL", "sell", "Close Long", 135.0, 100.0, 100.0),
+            ],
+        }];
+        let losing_copy = evaluate_lead_lag_copyability(&losing_series, &HashMap::new(), &BacktestConfig::default());
+        assert_eq!(losing_copy.retention_5m_pct, 0.0);
+        assert_ne!(losing_copy.label, "High (Copyable)");
     }
 }

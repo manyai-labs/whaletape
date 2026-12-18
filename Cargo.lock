@@ -2864,6 +2864,7 @@ dependencies = [
  "tradoor-core",
  "tradoor-frost-script",
  "tradoor-store",
+ "tradoor-trade",
  "tradoor-venues",
  "zip",
 ]
