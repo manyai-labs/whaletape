@@ -501,7 +501,7 @@ export function buildShadowTradesOverlay(
 export function shadowTradesToCsv(trades: readonly ShadowTradeItem[]): string {
   const safe = (raw: string): string => {
     const t = /^[\s\t\r\n]*[=+\-@|]|^[\t\r\n]/.test(raw) ? `'${raw}` : raw;
-    return /[",\n\r]/.test(t) ? `"${t.replaceAll('"', '""')}"` : t;
+    return /[",\n\r\t]/.test(t) ? `"${t.replaceAll('"', '""')}"` : t;
   };
   const safeIso = (ms: number | null | undefined): string => {
     if (typeof ms !== 'number' || !Number.isFinite(ms)) return '';
