@@ -93,10 +93,7 @@ jobs:
 
       - name: Go signer vet
         working-directory: signers/lighter
-        env:
-          GOOS: js
-          GOARCH: wasm
-        run: go vet ./...
+        run: GOOS=js GOARCH=wasm go vet ./...
 
   postgres-migrations:
     name: Postgres migrations & integration tests

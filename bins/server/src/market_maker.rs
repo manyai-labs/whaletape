@@ -566,6 +566,25 @@ pub struct Bot {
     risk_state: RiskState,
 }
 
+/// Preserves full reservation-price asymmetry even when `h` sits near `floor`:
+/// the inventory-reducing side is clamped at `floor` in normal mode while the
+/// inventory-accumulating side retreats by the full `raw_shift` (up to `MAX_HALF_SPREAD_BPS`).
+fn asymmetric_skew_distances(h: f64, floor: f64, raw_shift: f64, reduce_only: bool) -> (f64, f64) {
+    if reduce_only {
+        let shift = raw_shift.clamp(-h, h);
+        return (h + shift, h - shift);
+    }
+    if raw_shift >= 0.0 {
+        let bd = (h + raw_shift).clamp(floor, MAX_HALF_SPREAD_BPS);
+        let ad = (h - raw_shift).max(floor);
+        (bd, ad)
+    } else {
+        let bd = (h + raw_shift).max(floor);
+        let ad = (h - raw_shift).clamp(floor, MAX_HALF_SPREAD_BPS);
+        (bd, ad)
+    }
+}
+
 impl Bot {
     pub fn new(p: Params) -> Self {
         Self {
@@ -839,32 +858,22 @@ impl Bot {
             Model::Fixed => {
                 let h = (self.p.half_spread_bps * spread_mult).max(floor);
                 let raw_shift = self.p.skew * inv * h;
-                let max_shift = if coin_reduce_only { h } else { (h - floor).max(0.0) };
-                let shift = raw_shift.clamp(-max_shift, max_shift);
-                let mut bd = h + shift;
-                let mut ad = h - shift;
-                if !coin_reduce_only {
-                    bd = bd.max(floor);
-                    ad = ad.max(floor);
-                }
+                let (bd, ad) = asymmetric_skew_distances(h, floor, raw_shift, coin_reduce_only);
                 (bd, ad, h, false, false, 1.0, 1.0)
             }
             Model::Stoikov { gamma, kappa, horizon_s } => {
                 let Some((inv_shift, h)) = self.stoikov_core(gamma, kappa, horizon_s, inv, spread_mult) else {
                     return (None, None, 0.0, 0.0);
                 };
-                // Cross-coin reservation skew from portfolio beta-delta.
+                // Cross-coin reservation skew from portfolio beta-delta, plus a minimum
+                // inventory retreat floor (`0.55 * inv * h`) so low-vol regimes never let
+                // `stoikov` accumulate directional inventory symmetrically at `floor`.
                 let beta_ratio = (ctx.beta_delta_usd / cfg.beta_hard_usd).clamp(-1.0, 1.0);
-                let port_skew = symbol_beta(self.p.symbol) * beta_ratio * 0.35 * h;
-                let raw_shift = inv_shift + port_skew;
-                let max_shift = if coin_reduce_only { h } else { (h - floor).max(0.0) };
-                let shift = raw_shift.clamp(-max_shift, max_shift);
-                let mut bd = h + shift;
-                let mut ad = h - shift;
-                if !coin_reduce_only {
-                    bd = bd.max(floor);
-                    ad = ad.max(floor);
-                }
+                let port_skew = symbol_beta(self.p.symbol) * beta_ratio * 0.45 * h;
+                let min_inv_skew = inv * 0.55 * h;
+                let eff_inv_shift = if inv >= 0.0 { inv_shift.max(min_inv_skew) } else { inv_shift.min(min_inv_skew) };
+                let raw_shift = eff_inv_shift + port_skew;
+                let (bd, ad) = asymmetric_skew_distances(h, floor, raw_shift, coin_reduce_only);
                 (bd, ad, h, false, false, 1.0, 1.0)
             }
             Model::Flow { gamma, kappa, horizon_s, lean, widen } => {
@@ -882,11 +891,7 @@ impl Bot {
 
                 // Defensive-only flow/whale model: never tighten quotes into short-term micro-bursts
                 // (live 60s markouts showed chasing flow caused -3.7 to -5.4 bp adverse selection).
-                let max_shift = if coin_reduce_only { h } else { (h - floor).max(0.0) };
-                let shift = inv_shift.clamp(-max_shift, max_shift);
-
-                let mut bd = h + shift;
-                let mut ad = h - shift;
+                let (mut bd, mut ad) = asymmetric_skew_distances(h, floor, inv_shift, coin_reduce_only);
 
                 // Never allow flow, microprice, or whale signals to tighten either side below `h`.
                 if f > 0.0 || w > 0.0 || btc_w > 0.0 {
@@ -1807,10 +1812,14 @@ impl MarketMaker {
             mm.load(&pool, &tx).await;
             let (mut attempt, mut at) = (0usize, 0usize);
             loop {
+                let started = Instant::now();
                 match mm.session(STREAMS[at % STREAMS.len()], &doh, &tx).await {
                     Ok(()) => attempt = 0,
                     Err(e) => {
-                        tracing::warn!(error = %e, "market maker stream lost");
+                        if started.elapsed() >= Duration::from_secs(60) {
+                            attempt = 0;
+                        }
+                        tracing::warn!(error = %e, uptime_s = started.elapsed().as_secs(), "market maker stream lost");
                         sleep(Duration::from_secs(RETRY_SECS[attempt.min(RETRY_SECS.len() - 1)])).await;
                         (attempt, at) = (attempt + 1, at + 1);
                     }
@@ -1944,8 +1953,9 @@ impl MarketMaker {
         let (mut heard_t, mut heard_b) = (Instant::now(), Instant::now());
         let mut risk_tick = tokio::time::interval(Duration::from_secs(1));
         risk_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let mut ping_tick = tokio::time::interval(Duration::from_secs(25));
+        let mut ping_tick = tokio::time::interval(Duration::from_secs(60));
         ping_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        ping_tick.tick().await; // skip immediate t=0 tick before subscribe ACKs arrive
         loop {
             tokio::select! {
                 frame = tws.next() => {
@@ -1977,8 +1987,8 @@ impl MarketMaker {
                     self.on_frame(&text, tx)?;
                 }
                 _ = ping_tick.tick() => {
-                    let _ = tws.send(Message::Ping(Vec::new().into())).await;
-                    let _ = bws.send(Message::Ping(Vec::new().into())).await;
+                    tws.send(Message::Ping(Vec::new().into())).await?;
+                    bws.send(Message::Ping(Vec::new().into())).await?;
                 }
                 _ = risk_tick.tick() => {
                     self.on_tick(tx)?;
@@ -2741,7 +2751,9 @@ mod tests {
         assert_eq!(eng.risk["fixed"].state, RiskState::SoftThrottle);
         eng.on_book("BTCUSDT", book, day1 + 2_000);
         let fb = eng.bots.iter().find(|b| b.p.strategy == "fixed" && b.p.symbol == "BTCUSDT").unwrap();
-        assert!((fb.half_bps - 15.0).abs() < 0.2, "SoftThrottle widens fixed spread 1.5x (10 -> 15 bp), got {}", fb.half_bps);
+        // SoftThrottle widens fixed base spread 1.5x (10 -> 15 bp); with 67% long inventory,
+        // asymmetric retreat pushes bid to 25 bp while ask holds 6 bp floor -> 15.5 bp effective half.
+        assert!(fb.half_bps >= 14.9 && fb.half_bps <= 16.0, "SoftThrottle widens fixed spread >= 15 bp, got {}", fb.half_bps);
 
         // Push daily loss to -$410 (-4.1% > Hard -4%): enters UnwindPassive with reduce-only BBO ask.
         {
@@ -3138,5 +3150,31 @@ mod tests {
         f.on_book(book, t + 8_000);
         assert!(f.ask.unwrap().price > base_ask, "flow must widen endangered ask");
         assert!(f.bid.unwrap().price <= base_bid + 0.01, "flow must NOT tighten bid into micro-top: {} vs {}", f.bid.unwrap().price, base_bid);
+    }
+
+    #[test]
+    fn inventory_skew_retreats_accumulating_side_even_when_half_equals_floor() {
+        // When h == floor (6 bp), long inventory (raw_shift = +4 bp) must keep ask at 6 bp
+        // and retreat bid to 10 bp instead of throwing away the skew.
+        let (bd, ad) = asymmetric_skew_distances(6.0, 6.0, 4.0, false);
+        assert!((bd - 10.0).abs() < 1e-9);
+        assert!((ad - 6.0).abs() < 1e-9);
+
+        // Short inventory (raw_shift = -5 bp) keeps bid at 6 bp and retreats ask to 11 bp.
+        let (bd_s, ad_s) = asymmetric_skew_distances(6.0, 6.0, -5.0, false);
+        assert!((bd_s - 6.0).abs() < 1e-9);
+        assert!((ad_s - 11.0).abs() < 1e-9);
+
+        // Live stoikov bot holding 50% long inventory in a calm market (h ≈ floor) retreats bid > ask.
+        let mut s = bot_for("stoikov", "BTCUSDT");
+        let t = warm(&mut s, 40, 0.5, 1_000);
+        let book = bk(100_000.0, 100_000.1);
+        s.pos = 0.0125; // +$1,250 long (~50% of $2,500 cap)
+        s.on_book(book, t + 5_000);
+        let mid = book.mid();
+        let bid_dist_bp = (mid - s.bid.unwrap().price) / mid * 1e4;
+        let ask_dist_bp = (s.ask.unwrap().price - mid) / mid * 1e4;
+        assert!(ask_dist_bp >= 6.0 - 0.05, "ask must honor floor: {ask_dist_bp}");
+        assert!(bid_dist_bp > ask_dist_bp + 1.5, "long stoikov must retreat bid: bid={bid_dist_bp:.2}bp vs ask={ask_dist_bp:.2}bp");
     }
 }

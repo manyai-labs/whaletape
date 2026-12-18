@@ -539,6 +539,10 @@ async fn session(venue: &Venue, url: &str, collector: &Collector, tx: &Tx) -> an
                         Ok(raw) => String::from_utf8_lossy(&raw).into_owned(),
                         Err(_) => continue,
                     },
+                    Message::Ping(p) => {
+                        ws.send(Message::Pong(p)).await?;
+                        continue;
+                    }
                     Message::Close(_) => return Ok(true),
                     _ => continue,
                 };
