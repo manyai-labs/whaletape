@@ -12,7 +12,7 @@
 //!   and 60s per-(owner, coin) cooldown.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use axum::extract::{Path, Query, State};
@@ -821,6 +821,7 @@ pub struct Whales {
     watched_coins: Mutex<Vec<String>>,
     tg_gate: Mutex<TelegramGate>,
     tg_tx: Option<mpsc::Sender<WhaleEventRow>>,
+    wallet_watches: OnceLock<Arc<crate::whale_wallet_watch::WalletWatches>>,
     pub live: broadcast::Sender<WhaleEventRow>,
     answers: Mutex<HashMap<String, Answer>>,
     inflight: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
@@ -867,6 +868,7 @@ impl Whales {
             watched_coins: Mutex::new(DEFAULT_COINS.iter().map(|s| (*s).to_string()).collect()),
             tg_gate: Mutex::new(TelegramGate::default()),
             tg_tx,
+            wallet_watches: OnceLock::new(),
             live: broadcast::channel(1_024).0,
             answers: Mutex::new(HashMap::new()),
             inflight: Mutex::new(HashMap::new()),
@@ -914,10 +916,17 @@ impl Whales {
         it
     }
 
+    pub fn attach_wallet_watches(&self, ww: Arc<crate::whale_wallet_watch::WalletWatches>) {
+        let _ = self.wallet_watches.set(ww);
+    }
+
     fn emit(&self, ev: WhaleEventRow) {
         let _ = self.live.send(ev.clone());
         if let Some(tx) = &self.tg_tx {
             let _ = tx.try_send(ev.clone());
+        }
+        if let Some(ww) = self.wallet_watches.get() {
+            ww.on_event(&ev);
         }
         if let Ok(mut q) = self.pending.lock() {
             if q.len() < MAX_PENDING_ROWS {

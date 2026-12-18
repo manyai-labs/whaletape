@@ -71,6 +71,7 @@ pub struct PruneSummary {
     pub whale_alerts: u64,
     pub closed_paper_trades: u64,
     pub mm_fills: u64,
+    pub position_snapshots: u64,
 }
 
 impl PruneSummary {
@@ -83,6 +84,7 @@ impl PruneSummary {
             + self.whale_alerts
             + self.closed_paper_trades
             + self.mm_fills
+            + self.position_snapshots
     }
 }
 
@@ -135,6 +137,9 @@ pub async fn prune_once(
     s.mm_fills = client
         .execute("DELETE FROM mm_fill WHERE at < $1", &[&mm_cut])
         .await?;
+    s.position_snapshots = client
+        .execute("DELETE FROM whale_position_snapshot WHERE at < $1", &[&news_cut])
+        .await?;
     Ok(s)
 }
 
@@ -164,6 +169,7 @@ pub fn spawn(pool: deadpool_postgres::Pool, mm_epoch_ms: i64) {
                         whale_alerts = summary.whale_alerts,
                         closed_paper_trades = summary.closed_paper_trades,
                         mm_fills = summary.mm_fills,
+                        position_snapshots = summary.position_snapshots,
                         "db retention pruned old rows"
                     );
                 }
@@ -199,5 +205,12 @@ mod tests {
         assert_eq!(cfg.eval_days, 90);
         assert_eq!(cfg.news_days, 30);
         assert_eq!(cfg.mm_days, 60);
+    }
+
+    #[test]
+    fn prune_summary_includes_position_snapshots() {
+        let mut s = PruneSummary::default();
+        s.position_snapshots = 42;
+        assert_eq!(s.total(), 42);
     }
 }

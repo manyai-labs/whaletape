@@ -470,7 +470,7 @@ class Slot {
   }
 
   private postBars(k: FormulaBars): void {
-    const c = copyBars(k);
+    const c = copyBars(this.whaleFlow ? { ...k, whaleFlow: this.whaleFlow } : k);
     scope.postMessage({ t: 'bars', id: this.id, value: { market: this.market, timeframe: this.timeframe, barMs: info(this.timeframe).barMs, decimals: this.engine.precision(), ...c } }, Object.values(c).map((a) => a.buffer));
   }
 
@@ -578,7 +578,11 @@ class Slot {
 
   setWhales(flat?: Float64Array, flow?: Float64Array): void {
     if (flat) this.engine.set_whales(flat);
-    if (flow) (this.whaleFlow = flow.length ? flow : null, this.formulasDue());
+    if (flow) {
+      this.whaleFlow = flow.length ? flow : null;
+      this.formulasDue();
+      if (this.watching && this.formulaBars) this.postBars(this.formulaBars);
+    }
   }
 
   /** The forming bar moved: formulas run over it again, but no more often than they can afford. */
@@ -1441,7 +1445,7 @@ async function hold(market: string, timeframe: string, bars: number): Promise<{ 
 
 const lastBars = (c: Cols, n: number): Cols => sliceCols(c, Math.max(0, c.time.length - n));
 /** Bars to hand the page: copies, whose buffers can be given away. */
-const copyBars = (k: FormulaBars) => ({ time: k.time.slice(), open: k.open.slice(), high: k.high.slice(), low: k.low.slice(), close: k.close.slice(), volume: k.volume.slice(), ...(k.buy ? { buy: k.buy.slice() } : {}) });
+const copyBars = (k: FormulaBars) => ({ time: k.time.slice(), open: k.open.slice(), high: k.high.slice(), low: k.low.slice(), close: k.close.slice(), volume: k.volume.slice(), ...(k.buy ? { buy: k.buy.slice() } : {}), ...(k.whaleFlow ? { whaleFlow: k.whaleFlow.slice() } : {}) });
 
 /** Source bars in one profile session. */
 const SESSION_BARS: Record<string, number> = { '1d': 24, '1w': 7, '1M': 31 };

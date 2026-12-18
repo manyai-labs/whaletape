@@ -13,7 +13,7 @@ use tower_http::services::{ServeDir, ServeFile};
 use tower_http::trace::TraceLayer;
 use tradoor_store::DataDir;
 
-use crate::{account, alerts, catalog::Catalog, decisions, discord, drawings, econ, favourites, flow, footprint, footprint_history, funding, heatmap, heatmap_vision, indices, journal, limits, liquidations, llm, long_short, notify, open_interest, paper_trades, push, relay, seconds, session, signals, telegram, training, whale_alerts, whale_brief, whale_hyperliquid, whales, workspaces};
+use crate::{account, alerts, catalog::Catalog, decisions, discord, drawings, econ, favourites, flow, footprint, footprint_history, funding, heatmap, heatmap_vision, indices, journal, limits, liquidations, llm, long_short, notify, open_interest, paper_trades, push, relay, seconds, session, signals, telegram, training, whale_alerts, whale_brief, whale_dex_intel, whale_hyperliquid, whale_wallet_backtest, whale_wallet_shadow, whale_wallet_watch, whales, workspaces};
 
 #[derive(Clone)]
 pub struct AppState {
@@ -39,6 +39,12 @@ pub struct AppState {
     pub whales: Option<Arc<whales::Whales>>,
     /// Keyless Hyperliquid tracked whale positions & resting orders.
     pub hl_whales: Option<Arc<whale_hyperliquid::HyperliquidWhales>>,
+    /// Cross-DEX positions & realized PnL intel (GMX v2, Lighter, Drift).
+    pub dex_intel: Arc<whale_dex_intel::DexIntelService>,
+    /// Per-wallet whale alert subscriptions & Hyperliquid watched-wallet pinning.
+    pub wallet_watches: Arc<whale_wallet_watch::WalletWatches>,
+    /// Cached Hyperliquid wallet fills/candles fetcher & copy-trade backtester.
+    pub wallet_backtest: Arc<whale_wallet_backtest::WalletBacktestService>,
     /// Multi-venue Top-Trader Long/Short Account Ratio aggregator.
     pub long_short: Arc<long_short::LongShort>,
     /// Multi-venue 8h-normalized perpetual funding rate & premium aggregator.
@@ -237,6 +243,7 @@ pub fn router(state: AppState, data_dir: PathBuf, web_dir: Option<PathBuf>) -> R
         .route("/whales/ai/ask", axum::routing::post(whale_alerts::post_ai_ask))
         .route("/whales/confluence-alerts", get(whale_alerts::get_confluence_alerts))
         .route("/whales/confluence-alerts/test", axum::routing::post(whale_alerts::post_test_confluence_alert))
+        .route("/whales/consensus-flips", get(whale_alerts::get_consensus_flips))
         .route("/whales/decisions/eval", get(decisions::get_eval))
         .route("/whales/decisions/test", axum::routing::post(decisions::post_test))
         .route("/whales/decisions/mode", axum::routing::patch(decisions::patch_mode))
@@ -254,9 +261,24 @@ pub fn router(state: AppState, data_dir: PathBuf, web_dir: Option<PathBuf>) -> R
         .route("/whales/visual/heatmap.png", get(heatmap_vision::get_heatmap_png))
         .route("/whales/visual/verify", axum::routing::post(decisions::post_visual_verify))
         .route("/whales/positions", get(whale_positions))
+        .route("/whales/leaderboard", get(whale_leaderboard))
+        .route("/whales/leaderboard/multi", get(whale_leaderboard_multi))
+        .route("/whales/cohorts", get(whale_cohorts))
+        .route("/whales/wallets/dex/{venue}/{address}", get(whale_dex_intel::get_dex_wallet_profile))
+        .route("/whales/wallets/{address}", get(whale_wallet_profile))
+        .route("/whales/wallets/{address}/fills", get(whale_wallet_backtest::get_wallet_fills))
+        .route("/whales/backtest", axum::routing::post(whale_wallet_backtest::post_wallet_backtest))
+        .route("/whales/shadow-strategies", get(whale_wallet_shadow::list_shadow_strategies).post(whale_wallet_shadow::create_shadow_strategy))
+        .route("/whales/shadow-strategies/{id}", axum::routing::patch(whale_wallet_shadow::patch_shadow_strategy).delete(whale_wallet_shadow::delete_shadow_strategy))
+        .route("/whales/shadow-strategies/{id}/trades", get(whale_wallet_shadow::list_shadow_trades))
+        .route("/whales/shadow-strategies/{id}/promotion", get(whale_wallet_shadow::get_shadow_promotion))
+        .route("/whales/shadow-strategies/{id}/promote", axum::routing::post(whale_wallet_shadow::promote_shadow_strategy))
+        .route("/whales/shadow-strategies/{id}/demote", axum::routing::post(whale_wallet_shadow::demote_shadow_strategy))
         .route("/mcp", get(whale_brief::mcp_info).post(whale_brief::mcp_rpc))
         .route("/whales/watch", get(whales::get_watches))
         .route("/whales/watch/{coin}", axum::routing::put(whales::set_watch))
+        .route("/whales/wallet-watch", get(whale_wallet_watch::get_wallet_watches))
+        .route("/whales/wallet-watch/{wallet}", axum::routing::put(whale_wallet_watch::put_wallet_watch).delete(whale_wallet_watch::delete_wallet_watch))
         .route("/long-short", get(long_short_ratio))
         .route("/funding", get(funding_rates))
         .route("/open-interest", get(open_interest::candles))
@@ -378,15 +400,390 @@ struct PositionsQuery {
 
 async fn whale_positions(State(state): State<AppState>, Query(q): Query<PositionsQuery>) -> ApiResult<Json<serde_json::Value>> {
     let coin = q.coin.as_deref().map(|s| s.trim().to_ascii_uppercase()).filter(|s| !s.is_empty());
-    if let Some(c) = &coin {
-        if !whales::valid_coin(c) {
-            return Err(ApiError::bad_request("coin must be 1 to 20 uppercase letters/digits, like BTC"));
-        }
+    if let Some(c) = &coin && !whales::valid_coin(c) {
+        return Err(ApiError::bad_request("coin must be 1 to 20 uppercase letters/digits, like BTC"));
     }
     let Some(hl) = state.hl_whales.as_ref() else {
-        return Ok(Json(json!({ "trackedWallets": 0, "updatedAt": 0, "hlp": null, "positions": [], "orders": [] })));
+        return Ok(Json(json!({ "trackedWallets": 0, "updatedAt": 0, "hlp": null, "positions": [], "orders": [], "coinExposure": [], "recentChanges": [] })));
     };
     Ok(Json(hl.snapshot(coin.as_deref())))
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LeaderboardQuery {
+    window: Option<String>,
+    sort: Option<String>,
+    min_account_value: Option<f64>,
+    limit: Option<usize>,
+    q: Option<String>,
+}
+
+async fn whale_leaderboard(
+    State(state): State<AppState>,
+    Query(q): Query<LeaderboardQuery>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let window = q.window.as_deref().unwrap_or("month");
+    let sort = q.sort.as_deref().unwrap_or("score");
+    let min_av = q
+        .min_account_value
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .unwrap_or(50_000.0)
+        .clamp(0.0, 1e12);
+    let limit = q.limit.unwrap_or(50).clamp(1, 100);
+    let Some(hl) = state.hl_whales.as_ref() else {
+        return Ok(Json(json!({ "updatedAt": 0, "totalIndexed": 0, "window": window, "sort": sort, "rows": [] })));
+    };
+    Ok(Json(hl.leaderboard_snapshot(window, sort, min_av, limit, q.q.as_deref())))
+}
+
+/// `GET /api/whales/cohorts?coin=BTC` — Dynamic Smart Money index cohorts (`top_score_5`, `top_pnl_5`,
+/// `top_roi_5`, `top_coin_5`, `inverse_crowded_5`).
+async fn whale_cohorts(
+    State(state): State<AppState>,
+    Query(q): Query<PositionsQuery>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let coin_opt = match q.coin.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(c) => {
+            if !whales::valid_coin(c) {
+                return Err(ApiError::bad_request("invalid coin ticker"));
+            }
+            Some(c)
+        }
+        None => None,
+    };
+    let Some(hl) = state.hl_whales.as_ref() else {
+        return Ok(Json(json!({
+            "updatedAt": 0,
+            "totalIndexed": 0,
+            "coin": coin_opt.unwrap_or("BTC"),
+            "cohorts": [],
+        })));
+    };
+    Ok(Json(hl.list_cohorts(coin_opt)))
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MultiLeaderboardQuery {
+    hours: Option<i64>,
+    venue: Option<String>,
+    limit: Option<usize>,
+    q: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+struct MultiVenueRawRow {
+    wallet: String,
+    venue: String,
+    events: i64,
+    total_usd: f64,
+    buy_usd: f64,
+    sell_usd: f64,
+    top_coin: String,
+    last_at: i64,
+    coins_count: i64,
+}
+
+fn sanitize_venue_filter(raw: Option<&str>) -> Option<String> {
+    let s = raw?.trim().to_ascii_lowercase();
+    if s.is_empty() || s == "all" || s.len() > 32 {
+        return None;
+    }
+    if s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_') {
+        Some(s)
+    } else {
+        None
+    }
+}
+
+fn format_multi_venue_rows(
+    raw_rows: Vec<MultiVenueRawRow>,
+    hl_meta: &std::collections::HashMap<String, (f64, Option<String>)>,
+    gmx_meta: &std::collections::HashMap<String, whale_dex_intel::DexWalletEnrichment>,
+    query: Option<&str>,
+    limit: usize,
+) -> Vec<serde_json::Value> {
+    let q_low = query.map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty());
+    let mut out = Vec::new();
+    for r in raw_rows {
+        if r.wallet.eq_ignore_ascii_case(whale_hyperliquid::HLP_VAULT_ADDRESS) {
+            continue;
+        }
+        let is_evm = whale_hyperliquid::normalize_wallet(&r.wallet).is_some();
+        let norm = if is_evm { r.wallet.to_ascii_lowercase() } else { r.wallet.clone() };
+        let (smart_score, display_name) = if is_evm {
+            hl_meta
+                .get(&norm)
+                .map(|(sc, lbl)| (Some(*sc), lbl.clone()))
+                .unwrap_or((None, None))
+        } else {
+            (None, None)
+        };
+        let dex = if r.venue == "gmx-perp" && is_evm {
+            gmx_meta.get(&norm)
+        } else {
+            None
+        };
+        if let Some(needle) = &q_low {
+            let hit = norm.to_ascii_lowercase().contains(needle)
+                || r.venue.to_ascii_lowercase().contains(needle)
+                || r.top_coin.to_ascii_lowercase().contains(needle)
+                || display_name
+                    .as_deref()
+                    .is_some_and(|n| n.to_ascii_lowercase().contains(needle));
+            if !hit {
+                continue;
+            }
+        }
+        let events = r.events.max(1);
+        let avg_size_usd = r.total_usd / (events as f64);
+        let net_flow_usd = r.buy_usd - r.sell_usd;
+        let top_coin = if !r.top_coin.is_empty() {
+            Some(r.top_coin)
+        } else {
+            dex.and_then(|d| d.top_coin.clone())
+        };
+        out.push(json!({
+            "rank": out.len() + 1,
+            "wallet": norm,
+            "displayName": display_name,
+            "venue": r.venue,
+            "events": r.events,
+            "totalUsd": r.total_usd,
+            "buyUsd": r.buy_usd,
+            "sellUsd": r.sell_usd,
+            "netFlowUsd": net_flow_usd,
+            "avgSizeUsd": avg_size_usd,
+            "topCoin": top_coin,
+            "coinsCount": r.coins_count,
+            "lastAt": r.last_at,
+            "isEvm": is_evm,
+            "smartScore": smart_score,
+            "realizedPnlUsd": dex.and_then(|d| d.realized_pnl_usd),
+            "unrealizedPnlUsd": dex.map(|d| d.unrealized_pnl_usd).filter(|v| v.abs() > 0.01),
+            "winRate": dex.and_then(|d| d.win_rate),
+            "openPositions": dex.map(|d| d.open_positions).unwrap_or(0),
+            "openExposureUsd": dex.map(|d| d.open_exposure_usd).unwrap_or(0.0),
+        }));
+        if out.len() >= limit {
+            break;
+        }
+    }
+    out
+}
+
+/// `GET /api/whales/leaderboard/multi?hours=168&venue=&limit=50&q=`
+/// Cross-venue attributed whale leaderboard aggregating Postgres `whale_event` rows
+/// across Hyperliquid, Lighter, GMX v2, Drift (Solana), and on-chain flows.
+async fn whale_leaderboard_multi(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<MultiLeaderboardQuery>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let client_key = limits::client(&headers).unwrap_or_else(|| "local".to_string());
+    if !state.limits.take(limits::LONG_SHORT, &client_key) {
+        return Err(ApiError(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many multi-venue leaderboard requests; wait a moment".into(),
+        ));
+    }
+    let hours = q.hours.unwrap_or(168).clamp(1, 168);
+    let venue_filter = sanitize_venue_filter(q.venue.as_deref());
+    let limit = q.limit.unwrap_or(50).clamp(1, 100);
+    let now = tradoor_store::now_ms();
+    let since = now - hours * 3_600_000;
+    let hlp = whale_hyperliquid::HLP_VAULT_ADDRESS;
+    let hl_meta = state
+        .hl_whales
+        .as_ref()
+        .map(|h| h.smart_meta_map())
+        .unwrap_or_default();
+    let q_low = q
+        .q
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+    let q_like: Option<String> = q_low.as_ref().map(|s| {
+        let esc = s.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_");
+        format!("%{esc}%")
+    });
+    let matched_hl_addrs: Vec<String> = match q_low.as_deref() {
+        Some(needle) => hl_meta
+            .iter()
+            .filter(|(_, (_, lbl))| lbl.as_deref().is_some_and(|n| n.to_ascii_lowercase().contains(needle)))
+            .map(|(addr, _)| addr.clone())
+            .collect(),
+        None => Vec::new(),
+    };
+
+    let client = state.pool.get().await?;
+    let raw_pg = client
+        .query(
+            "WITH base AS (
+                 SELECT wallet, venue, coin, side, usd, at
+                 FROM whale_event
+                 WHERE wallet IS NOT NULL
+                   AND at >= $1
+                   AND LOWER(wallet) <> $3
+                   AND ($2::text IS NULL OR venue = $2)
+                   AND (
+                       $4::text IS NULL
+                       OR LOWER(wallet) LIKE $4 ESCAPE '\\'
+                       OR LOWER(venue) LIKE $4 ESCAPE '\\'
+                       OR LOWER(coin) LIKE $4 ESCAPE '\\'
+                       OR LOWER(wallet) = ANY($5)
+                   )
+             ),
+             coin_totals AS (
+                 SELECT wallet, venue, coin, SUM(usd) AS coin_usd,
+                        ROW_NUMBER() OVER (PARTITION BY wallet, venue ORDER BY SUM(usd) DESC, coin ASC) AS rn
+                 FROM base
+                 GROUP BY wallet, venue, coin
+             ),
+             agg AS (
+                 SELECT
+                     wallet,
+                     venue,
+                     COUNT(*)::bigint AS events,
+                     COALESCE(SUM(usd), 0)::double precision AS total_usd,
+                     COALESCE(SUM(CASE WHEN side = 'buy' THEN usd ELSE 0 END), 0)::double precision AS buy_usd,
+                     COALESCE(SUM(CASE WHEN side = 'sell' THEN usd ELSE 0 END), 0)::double precision AS sell_usd,
+                     MAX(at) AS last_at,
+                     COUNT(DISTINCT coin)::bigint AS coins_count
+                 FROM base
+                 GROUP BY wallet, venue
+             )
+             SELECT
+                 a.wallet,
+                 a.venue,
+                 a.events,
+                 a.total_usd,
+                 a.buy_usd,
+                 a.sell_usd,
+                 COALESCE(ct.coin, '') AS top_coin,
+                 a.last_at,
+                 a.coins_count
+             FROM agg a
+             LEFT JOIN coin_totals ct ON ct.wallet = a.wallet AND ct.venue = a.venue AND ct.rn = 1
+             ORDER BY a.total_usd DESC, a.events DESC, a.wallet ASC
+             LIMIT 250",
+            &[&since, &venue_filter, &hlp, &q_like, &matched_hl_addrs],
+        )
+        .await?;
+    let venue_pg = client
+        .query(
+            "SELECT venue, COUNT(DISTINCT wallet)::bigint AS wallets, COUNT(*)::bigint AS events,
+                    COALESCE(SUM(usd), 0)::double precision AS total_usd
+             FROM whale_event
+             WHERE wallet IS NOT NULL AND at >= $1 AND LOWER(wallet) <> $2
+             GROUP BY venue
+             ORDER BY 4 DESC",
+            &[&since, &hlp],
+        )
+        .await?;
+    let mut raw_rows: Vec<MultiVenueRawRow> = raw_pg
+        .into_iter()
+        .map(|r| MultiVenueRawRow {
+            wallet: r.get(0),
+            venue: r.get(1),
+            events: r.get(2),
+            total_usd: r.get(3),
+            buy_usd: r.get(4),
+            sell_usd: r.get(5),
+            top_coin: r.get(6),
+            last_at: r.get(7),
+            coins_count: r.get(8),
+        })
+        .collect();
+    let gmx_meta = state.dex_intel.gmx_enrichment_snapshot();
+    // Supplement with live cached GMX v2 top realized-PnL / open-position whales so GMX v2 is populated immediately.
+    if venue_filter.is_none() || venue_filter.as_deref() == Some("gmx-perp") {
+        let mut seen_gmx: std::collections::HashSet<String> = raw_rows
+            .iter()
+            .filter(|r| r.venue == "gmx-perp")
+            .map(|r| r.wallet.to_ascii_lowercase())
+            .collect();
+        let mut extra_gmx: Vec<&whale_dex_intel::DexWalletEnrichment> = gmx_meta
+            .values()
+            .filter(|d| !seen_gmx.contains(&d.wallet) && (d.open_exposure_usd >= 50_000.0 || d.realized_pnl_usd.is_some_and(|p| p > 50_000.0)))
+            .collect();
+        extra_gmx.sort_by(|a, b| {
+            b.open_exposure_usd
+                .total_cmp(&a.open_exposure_usd)
+                .then_with(|| b.realized_pnl_usd.unwrap_or(0.0).total_cmp(&a.realized_pnl_usd.unwrap_or(0.0)))
+        });
+        for d in extra_gmx.into_iter().take(25) {
+            seen_gmx.insert(d.wallet.clone());
+            raw_rows.push(MultiVenueRawRow {
+                wallet: d.wallet.clone(),
+                venue: "gmx-perp".to_string(),
+                events: d.open_positions.max(1) as i64,
+                total_usd: d.open_exposure_usd.max(d.total_volume_usd.min(1e9)),
+                buy_usd: d.open_exposure_usd * 0.5,
+                sell_usd: d.open_exposure_usd * 0.5,
+                top_coin: d.top_coin.clone().unwrap_or_default(),
+                last_at: now,
+                coins_count: d.open_positions.max(1) as i64,
+            });
+        }
+        // Re-sort combined rows so supplemented GMX v2 whales are never truncated past `limit`.
+        raw_rows.sort_by(|a, b| {
+            b.total_usd
+                .total_cmp(&a.total_usd)
+                .then_with(|| b.last_at.cmp(&a.last_at))
+                .then_with(|| a.wallet.cmp(&b.wallet))
+        });
+    }
+    let mut venues: Vec<serde_json::Value> = venue_pg
+        .into_iter()
+        .map(|r| {
+            json!({
+                "venue": r.get::<_, String>(0),
+                "wallets": r.get::<_, i64>(1),
+                "events": r.get::<_, i64>(2),
+                "totalUsd": r.get::<_, f64>(3),
+            })
+        })
+        .collect();
+    if !gmx_meta.is_empty() && !venues.iter().any(|v| v["venue"] == "gmx-perp") {
+        let gmx_exp: f64 = gmx_meta.values().map(|d| d.open_exposure_usd).sum();
+        venues.push(json!({
+            "venue": "gmx-perp",
+            "wallets": gmx_meta.len() as i64,
+            "events": gmx_meta.values().map(|d| d.open_positions as i64).sum::<i64>(),
+            "totalUsd": gmx_exp,
+        }));
+    }
+    let rows = format_multi_venue_rows(raw_rows, &hl_meta, &gmx_meta, q.q.as_deref(), limit);
+    Ok(Json(json!({
+        "updatedAt": now,
+        "hours": hours,
+        "venue": venue_filter,
+        "venues": venues,
+        "rows": rows,
+    })))
+}
+
+async fn whale_wallet_profile(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    axum::extract::Path(address): axum::extract::Path<String>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let client_key = limits::client(&headers).unwrap_or_else(|| "local".to_string());
+    if !state.limits.take(limits::LONG_SHORT, &client_key) {
+        return Err(ApiError(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many wallet profile lookups; wait a moment".into(),
+        ));
+    }
+    let Some(hl) = state.hl_whales.as_ref() else {
+        return Err(ApiError::not_found("hyperliquid whale tracker unavailable"));
+    };
+    hl.wallet_profile(&state.pool, &address)
+        .await
+        .map(Json)
+        .map_err(|(code, msg)| ApiError(code, msg))
 }
 
 #[derive(serde::Deserialize)]
@@ -420,5 +817,67 @@ mod tests {
         assert!(valid_owner("e6a9ab8350808f3e8e1d6ae47f423b31") && !valid_owner("short") && !valid_owner("has spaces in it"));
         assert_eq!(short_owner("e6a9ab8350808f3e8e1d6ae47f423b31"), "e6a9ab83", "eight characters name it without handing it over");
         assert_eq!(short_owner("abc"), "abc", "and a malformed one is not cut mid-character");
+    }
+
+    #[test]
+    fn multi_venue_leaderboard_filters_hlp_enriches_evm_and_handles_non_evm_venues() {
+        let mut hl_meta = std::collections::HashMap::new();
+        let evm = "0x1111111111111111111111111111111111111111".to_string();
+        hl_meta.insert(evm.clone(), (82.5, Some("AlphaDesk".into())));
+
+        let raw = vec![
+            MultiVenueRawRow {
+                wallet: whale_hyperliquid::HLP_VAULT_ADDRESS.into(),
+                venue: "hyperliquid-perp".into(),
+                events: 99,
+                total_usd: 50_000_000.0,
+                buy_usd: 25_000_000.0,
+                sell_usd: 25_000_000.0,
+                top_coin: "BTC".into(),
+                last_at: 1_000,
+                coins_count: 5,
+            },
+            MultiVenueRawRow {
+                wallet: evm.to_ascii_uppercase(),
+                venue: "gmx-perp".into(),
+                events: 4,
+                total_usd: 2_000_000.0,
+                buy_usd: 1_600_000.0,
+                sell_usd: 400_000.0,
+                top_coin: "ETH".into(),
+                last_at: 2_000,
+                coins_count: 2,
+            },
+            MultiVenueRawRow {
+                wallet: "lighter#42891".into(),
+                venue: "lighter-perp".into(),
+                events: 10,
+                total_usd: 1_500_000.0,
+                buy_usd: 500_000.0,
+                sell_usd: 1_000_000.0,
+                top_coin: "SOL".into(),
+                last_at: 3_000,
+                coins_count: 1,
+            },
+        ];
+
+        let gmx_meta = std::collections::HashMap::new();
+        let all = format_multi_venue_rows(raw.clone(), &hl_meta, &gmx_meta, None, 10);
+        assert_eq!(all.len(), 2, "HLP vault must be excluded");
+        assert_eq!(all[0]["wallet"], evm);
+        assert_eq!(all[0]["isEvm"], true);
+        assert_eq!(all[0]["displayName"], "AlphaDesk");
+        assert_eq!(all[0]["smartScore"], 82.5);
+        assert_eq!(all[0]["netFlowUsd"], 1_200_000.0);
+        assert_eq!(all[1]["wallet"], "lighter#42891");
+        assert_eq!(all[1]["isEvm"], false);
+        assert_eq!(all[1]["netFlowUsd"], -500_000.0);
+
+        let filtered = format_multi_venue_rows(raw, &hl_meta, &gmx_meta, Some("lighter"), 10);
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0]["rank"], 1);
+        assert_eq!(sanitize_venue_filter(Some("GMX-Perp")), Some("gmx-perp".into()));
+        assert_eq!(sanitize_venue_filter(Some("all")), None);
+        assert_eq!(sanitize_venue_filter(Some("bad;DROP TABLE")), None);
     }
 }

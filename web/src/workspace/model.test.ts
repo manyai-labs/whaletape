@@ -117,3 +117,19 @@ Deno.test("a Flow panel's sort is kept, and only a column it has", () => {
   assertEquals(sort({ by: 'price', dir: 1 }), undefined);
   assertEquals(sort({ by: 'h1', dir: 2 }), undefined);
 });
+
+Deno.test('an intel panel round-trips and validates its active tab', () => {
+  const doc = defaultWorkspace();
+  const chart = Object.values(doc.panels).find((p) => p.type === 'chart')!;
+  const intel = newPanel('intel', { link: 'green' });
+  if (intel.type === 'intel') intel.tab = 'smart';
+  addPanel(doc, intel, tabsOf(doc.root, chart.id)!.id, 'center');
+  const back = validate(JSON.parse(JSON.stringify(doc)))!;
+  const kept = back.panels[intel.id];
+  assertEquals(kept?.type, 'intel');
+  assertEquals(kept?.type === 'intel' ? kept.tab : undefined, 'smart');
+
+  const bad = validate(JSON.parse(JSON.stringify({ ...doc, panels: { ...doc.panels, [intel.id]: { ...intel, tab: 'invalid-tab' } } })))!;
+  const keptBad = bad.panels[intel.id];
+  assertEquals(keptBad?.type === 'intel' ? keptBad.tab : undefined, undefined);
+});

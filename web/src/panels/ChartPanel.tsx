@@ -1283,6 +1283,7 @@ export function ChartPanel(props: { panel: ChartPanelState; training?: TrainingC
             onClose={() => patchTester({ open: false })}
             onShowSpan={(from, to) => send({ t: 'span', id: sid, from, to })}
             onOpenMarket={(m) => setPanelMarket(id, m)}
+            onEnableWhales={() => !props.panel.whales && patchPanel(id, { whales: true })}
           />
   );
 

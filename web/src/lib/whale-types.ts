@@ -564,6 +564,16 @@ export interface HlWhaleSnapshot {
   } | null;
   positions: HlWhalePosition[];
   orders: HlWhaleOrder[];
+  coinExposure?: Array<{
+    coin: string;
+    longUsd: number;
+    shortUsd: number;
+    netUsd: number;
+    longCount: number;
+    shortCount: number;
+    unrealizedPnlUsd: number;
+  }>;
+  recentChanges?: WhaleEvent[];
 }
 
 export const KIND_CODE: Record<WhaleKind, number> = {

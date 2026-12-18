@@ -32,6 +32,7 @@ use crate::api::{ApiError, ApiResult, AppState};
 use crate::funding::FundingSummary;
 use crate::liquidations::Answer;
 use crate::whale_context::{query_oi_and_liq_summary, LiqMapSummary, OiProfileSummary, StandingLiqInput};
+use crate::whale_hyperliquid::SmartMoneyCoinSummary;
 use crate::whale_signals::coin_scale;
 use crate::whales::{valid_coin, CAPTURE_MIN_USD};
 
@@ -97,6 +98,7 @@ pub struct MicrostructureExtras {
     pub funding: Option<FundingSummary>,
     pub oi_profile: Option<OiProfileSummary>,
     pub liq_map: Option<LiqMapSummary>,
+    pub smart_money: Option<SmartMoneyCoinSummary>,
 }
 
 /// Deterministic, side-effect-free multi-pillar confluence scorer over Step 1 + Step 2 + Phase 4 state.
@@ -512,6 +514,66 @@ pub fn score_confluence(
         }
     }
 
+    // 10. Hyperliquid Smart Money Positioning & Recent Flips (score >= 55 wallets, HLP excluded)
+    // Score structural skew and fresh flips independently so opposing flows properly surface conflict.
+    if let Some(ref sm) = extras.smart_money {
+        let scale = coin_scale(coin);
+        let min_ntl = 2_000_000.0 * scale;
+        let min_delta = 500_000.0 * scale;
+        let total = sm.smart_long_usd + sm.smart_short_usd;
+        let bull_skew = total >= min_ntl && sm.skew >= 0.45 && sm.long_wallets >= 2;
+        let bull_flip = sm.recent_flips_long >= 1 && sm.recent_buy_changes_usd >= min_delta;
+        let bear_skew = total >= min_ntl && sm.skew <= -0.45 && sm.short_wallets >= 2;
+        let bear_flip = sm.recent_flips_short >= 1 && sm.recent_sell_changes_usd >= min_delta;
+        let signed_net = |net: f64| -> String {
+            if net >= 0.0 {
+                format!("+${}", format_turnover(net))
+            } else {
+                format!("-${}", format_turnover(net.abs()))
+            }
+        };
+        if bull_skew {
+            bull_pts += 1;
+            bull_factors.push(format!(
+                "Smart Money Long skew ({:+.0}%, {}L vs {}S, {} net, avg score {:.0})",
+                sm.skew * 100.0,
+                sm.long_wallets,
+                sm.short_wallets,
+                signed_net(sm.net_usd),
+                sm.avg_smart_score,
+            ));
+        }
+        if bull_flip {
+            bull_pts += 1;
+            bull_factors.push(format!(
+                "Smart Money fresh Long flip ({} wallet{}, +${} buy delta)",
+                sm.recent_flips_long,
+                if sm.recent_flips_long == 1 { "" } else { "s" },
+                format_turnover(sm.recent_buy_changes_usd),
+            ));
+        }
+        if bear_skew {
+            bear_pts += 1;
+            bear_factors.push(format!(
+                "Smart Money Short skew ({:+.0}%, {}S vs {}L, {} net, avg score {:.0})",
+                sm.skew * 100.0,
+                sm.short_wallets,
+                sm.long_wallets,
+                signed_net(sm.net_usd),
+                sm.avg_smart_score,
+            ));
+        }
+        if bear_flip {
+            bear_pts += 1;
+            bear_factors.push(format!(
+                "Smart Money fresh Short flip ({} wallet{}, -${} sell delta)",
+                sm.recent_flips_short,
+                if sm.recent_flips_short == 1 { "" } else { "s" },
+                format_turnover(sm.recent_sell_changes_usd),
+            ));
+        }
+    }
+
     // Add top 24h OI-by-Price buildup zones into structural key_levels.
     if let Some(ref op) = extras.oi_profile {
         for z in op.top_buildup_zones.iter().take(2) {
@@ -796,6 +858,36 @@ pub fn render_brief_markdown(brief: &Value) -> String {
         }
     }
 
+    if let Some(sm) = brief["smartMoney"].as_object() {
+        let lw = sm.get("longWallets").and_then(Value::as_u64).unwrap_or(0);
+        let sw = sm.get("shortWallets").and_then(Value::as_u64).unwrap_or(0);
+        let lu = sm.get("smartLongUsd").and_then(Value::as_f64).unwrap_or(0.0);
+        let su = sm.get("smartShortUsd").and_then(Value::as_f64).unwrap_or(0.0);
+        let skew = sm.get("skew").and_then(Value::as_f64).unwrap_or(0.0) * 100.0;
+        let avg_sc = sm.get("avgSmartScore").and_then(Value::as_f64).unwrap_or(0.0);
+        let fl = sm.get("recentFlipsLong").and_then(Value::as_u64).unwrap_or(0);
+        let fs = sm.get("recentFlipsShort").and_then(Value::as_u64).unwrap_or(0);
+        let buy_d = sm.get("recentBuyChangesUsd").and_then(Value::as_f64).unwrap_or(0.0);
+        let sell_d = sm.get("recentSellChangesUsd").and_then(Value::as_f64).unwrap_or(0.0);
+        if lu > 0.0 || su > 0.0 || fl > 0 || fs > 0 || buy_d > 0.0 || sell_d > 0.0 {
+            md.push_str("\n## Smart Money Positioning (Hyperliquid Score ≥55)\n");
+            if lu > 0.0 || su > 0.0 {
+                md.push_str(&format!(
+                    "- **Exposure:** Long `${}` ({lw} wallets) vs Short `${}` ({sw} wallets) · Skew `{skew:+.0}%` · Avg Score `{avg_sc:.0}`\n",
+                    format_turnover(lu),
+                    format_turnover(su),
+                ));
+            }
+            if fl > 0 || fs > 0 || buy_d > 0.0 || sell_d > 0.0 {
+                md.push_str(&format!(
+                    "- **Recent Activity:** Buy delta `+${}` · Sell delta `-${}` · Flips `{fl}L / {fs}S`\n",
+                    format_turnover(buy_d),
+                    format_turnover(sell_d),
+                ));
+            }
+        }
+    }
+
     if let Some(ls) = brief["longShort"].as_object() {
         if let Some(ratio) = ls.get("ratio").and_then(Value::as_f64) {
             md.push_str(&format!(
@@ -941,8 +1033,12 @@ pub(crate) async fn build_coin_brief(state: &AppState, coin: &str, window_min: i
         query_oi_and_liq_summary(&state.pool, coin, price_hint, 25.0, &hl_liq_inputs, now),
     );
 
+    let smart_money = state
+        .hl_whales
+        .as_ref()
+        .and_then(|h| h.smart_money_summary(coin, w_min));
     let price = price_hint.or_else(|| liq_map.as_ref().map(|m| m.mark).filter(|p| p.is_finite() && *p > 0.0));
-    let extras = MicrostructureExtras { funding, oi_profile, liq_map };
+    let extras = MicrostructureExtras { funding, oi_profile, liq_map, smart_money: smart_money.clone() };
 
     let confluence = score_confluence(coin, price, &signals, &context, &hl, &onchain, &liqs, &extras);
     // Keep HL section compact (top 5 positions & top 5 orders) so total JSON stays compact.
@@ -955,6 +1051,7 @@ pub(crate) async fn build_coin_brief(state: &AppState, coin: &str, window_min: i
         "windowMin": w_min,
         "price": price,
         "confluence": confluence,
+        "smartMoney": smart_money,
         "slicers": signals["slicers"],
         "flow": context["flow"],
         "nlns": context["nlns"],
@@ -1251,6 +1348,39 @@ pub fn mcp_tools_schema() -> Value {
                 "type": "object",
                 "properties": {}
             }
+        },
+        {
+            "name": "get_smart_money_leaderboard",
+            "description": "Get the Hyperliquid Smart Money Leaderboard ranked by composite Smart Score, PnL, ROI, volume, or account equity across 24h, 7d, 30d, or allTime windows, enriched with live open positions and exposure.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "window": { "type": "string", "enum": ["day", "week", "month", "allTime"], "description": "Performance window (default month)." },
+                    "sort": { "type": "string", "enum": ["score", "pnl", "roi", "volume", "accountValue"], "description": "Ranking metric (default score)." },
+                    "minEquity": { "type": "number", "description": "Minimum account equity in USD (default 0)." },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 100, "description": "Maximum wallets returned (default 25)." },
+                    "q": { "type": "string", "description": "Optional display name or wallet prefix search filter." }
+                }
+            }
+        },
+        {
+            "name": "get_wallet_profile",
+            "description": "Inspect one Hyperliquid 0x whale wallet: 4-window performance (24h/7d/30d/allTime), live open positions, resting open orders, recent whale events, and persisted exposure history.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["address"],
+                "properties": {
+                    "address": { "type": "string", "description": "42-character 0x EVM wallet address on Hyperliquid." }
+                }
+            }
+        },
+        {
+            "name": "get_wallet_shadow_strategies",
+            "description": "Get live forward shadow paper-trading scorecards for saved wallet-follow strategy baskets (equity, MTM equity, realized/unrealized PnL, win rate, total R, open/closed trade counts).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {}
+            }
         }
     ])
 }
@@ -1264,7 +1394,7 @@ fn parse_coin_arg(args: &Value, default_btc: bool) -> Result<Option<String>, Str
     }
 }
 
-async fn call_mcp_tool(state: &AppState, name: &str, args: &Value) -> Result<(String, Value), String> {
+async fn call_mcp_tool(state: &AppState, headers: &HeaderMap, name: &str, args: &Value) -> Result<(String, Value), String> {
     match name {
         "get_market_brief" => {
             let coin = parse_coin_arg(args, true)?.unwrap();
@@ -1492,6 +1622,50 @@ async fn call_mcp_tool(state: &AppState, name: &str, args: &Value) -> Result<(St
             let res = json!({ "text": text, "now": now_ms() });
             Ok((text, res))
         }
+        "get_smart_money_leaderboard" => {
+            let Some(hl) = state.hl_whales.as_ref() else {
+                return Err("Hyperliquid smart money tracking is disabled on this server".into());
+            };
+            let window = args.get("window").and_then(Value::as_str).unwrap_or("month");
+            let sort = args.get("sort").and_then(Value::as_str).unwrap_or("score");
+            let min_eq = args
+                .get("minEquity")
+                .and_then(Value::as_f64)
+                .filter(|v| v.is_finite() && *v >= 0.0)
+                .unwrap_or(0.0);
+            let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(25).clamp(1, 100) as usize;
+            let q = args.get("q").and_then(Value::as_str);
+            let res = hl.leaderboard_snapshot(window, sort, min_eq, limit, q);
+            Ok((serde_json::to_string_pretty(&res).unwrap_or_default(), res))
+        }
+        "get_wallet_profile" => {
+            let Some(hl) = state.hl_whales.as_ref() else {
+                return Err("Hyperliquid whale tracking is disabled on this server".into());
+            };
+            let addr = args
+                .get("address")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "address is required (0x... EVM address)".to_string())?;
+            let res = hl
+                .wallet_profile(&state.pool, addr)
+                .await
+                .map_err(|(_, msg)| msg)?;
+            Ok((serde_json::to_string_pretty(&res).unwrap_or_default(), res))
+        }
+        "get_wallet_shadow_strategies" => {
+            let is_admin = crate::decisions::require_strict_admin_auth(state, headers, "read all wallet shadow strategies").is_ok();
+            let owner_filter = if is_admin {
+                None
+            } else {
+                let own = crate::api::owner(headers)
+                    .map_err(|_| "strict admin token or x-tradoor-owner header required to read wallet shadow strategies".to_string())?;
+                Some(own)
+            };
+            let res = crate::whale_wallet_shadow::mcp_shadow_summary(state, owner_filter.as_deref()).await;
+            Ok((serde_json::to_string_pretty(&res).unwrap_or_default(), res))
+        }
         other => Err(format!("unknown MCP tool: {other}")),
     }
 }
@@ -1539,7 +1713,7 @@ pub async fn mcp_rpc(
                     "name": SERVER_NAME,
                     "version": env!("CARGO_PKG_VERSION"),
                 },
-                "instructions": "Read-only crypto orderflow, news, and quant desk intelligence from WhaleTape: Whale Watcher microstructure (get_market_brief, scan_confluence, list_active_slicers, get_whale_levels, get_oi_nlns, get_funding_and_liq_map, get_recent_whale_events), News Radar & Polymarket shocks (get_news_radar), directional paper trades (get_paper_trades), AI paper trader (get_ai_trader), paper market making (get_market_maker), and the full daily digest (get_daily_report)."
+                "instructions": "Read-only crypto orderflow, smart money, news, and quant desk intelligence from WhaleTape: Whale Watcher microstructure (get_market_brief, scan_confluence, list_active_slicers, get_whale_levels, get_oi_nlns, get_funding_and_liq_map, get_recent_whale_events), Hyperliquid Smart Money & live wallet shadow baskets (get_smart_money_leaderboard, get_wallet_profile, get_wallet_shadow_strategies), News Radar & Polymarket shocks (get_news_radar), directional paper trades (get_paper_trades), AI paper trader (get_ai_trader), paper market making (get_market_maker), and the full daily digest (get_daily_report)."
             }),
         ),
         "ping" => rpc_ok(id, json!({})),
@@ -1549,7 +1723,7 @@ pub async fn mcp_rpc(
                 return rpc_err(id, -32602, "missing params.name");
             };
             let args = req.params.get("arguments").cloned().unwrap_or_else(|| json!({}));
-            match call_mcp_tool(&state, name, &args).await {
+            match call_mcp_tool(&state, &headers, name, &args).await {
                 Ok((text, structured)) => rpc_ok(
                     id,
                     json!({
@@ -1663,14 +1837,52 @@ mod tests {
                     distance_pct: -2.84,
                 }],
             }),
+            smart_money: Some(SmartMoneyCoinSummary {
+                coin: "BTC".into(),
+                smart_long_usd: 12_000_000.0,
+                smart_short_usd: 2_000_000.0,
+                net_usd: 10_000_000.0,
+                long_wallets: 3,
+                short_wallets: 1,
+                avg_smart_score: 79.0,
+                skew: 10.0 / 14.0,
+                recent_buy_changes_usd: 2_000_000.0,
+                recent_sell_changes_usd: 0.0,
+                recent_flips_long: 1,
+                recent_flips_short: 0,
+            }),
         };
         let squeeze = score_confluence("BTC", Some(95_100.0), &json!({}), &json!({}), &json!({}), &OnchainSummary1h::default(), &liqs, &extras);
         assert_eq!(squeeze.bias, "bullish");
-        assert_eq!(squeeze.score, 2);
+        assert_eq!(squeeze.score, 4);
         assert!(squeeze.bullish_factors.iter().any(|f| f.contains("Funding crowded short")));
         assert!(squeeze.bullish_factors.iter().any(|f| f.contains("Standing Liq Magnet above")));
+        assert!(squeeze.bullish_factors.iter().any(|f| f.contains("Smart Money Long skew")));
+        assert!(squeeze.bullish_factors.iter().any(|f| f.contains("Smart Money fresh Long flip")));
         assert!(squeeze.key_levels.iter().any(|l| l.kind == "liq_cluster_short"));
         assert!(squeeze.key_levels.iter().any(|l| l.kind == "oi_buildup_zone"));
+
+        // Verify opposing Smart Money Short skew + fresh Long flip records BOTH sides without dropping skew.
+        let opposed = MicrostructureExtras {
+            smart_money: Some(crate::whale_hyperliquid::SmartMoneyCoinSummary {
+                coin: "BTC".into(),
+                smart_long_usd: 500_000.0,
+                smart_short_usd: 10_000_000.0,
+                net_usd: -9_500_000.0,
+                long_wallets: 1,
+                short_wallets: 3,
+                avg_smart_score: 76.0,
+                skew: -0.90,
+                recent_buy_changes_usd: 800_000.0,
+                recent_sell_changes_usd: 0.0,
+                recent_flips_long: 1,
+                recent_flips_short: 0,
+            }),
+            ..Default::default()
+        };
+        let split = score_confluence("BTC", Some(95_100.0), &json!({}), &json!({}), &json!({}), &OnchainSummary1h::default(), &liqs, &opposed);
+        assert!(split.bullish_factors.iter().any(|f| f.contains("fresh Long flip")));
+        assert!(split.bearish_factors.iter().any(|f| f.contains("Short skew") && f.contains("-$9.5M net")));
 
         // Conflicted regime: bullish TWAP (+2) vs bearish perp whale anomaly (-2) + short buildup (-1) -> score -1, both sides >= 2 -> conflicted!
         let conflict_sig = json!({ "slicers": signals["slicers"], "coincidences": [], "icebergs": [], "walls": [] });
@@ -1694,11 +1906,14 @@ mod tests {
     fn brief_markdown_and_mcp_tool_schema_are_well_formed() {
         let tools = mcp_tools_schema();
         let arr = tools.as_array().expect("tools schema array");
-        assert_eq!(arr.len(), 12);
+        assert_eq!(arr.len(), 15);
         for name in [
             "get_market_brief",
             "scan_confluence",
             "get_funding_and_liq_map",
+            "get_smart_money_leaderboard",
+            "get_wallet_profile",
+            "get_wallet_shadow_strategies",
             "get_news_radar",
             "get_paper_trades",
             "get_ai_trader",

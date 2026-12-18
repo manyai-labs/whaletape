@@ -71,9 +71,13 @@ mod whale_alerts;
 mod whale_brief;
 mod whale_context;
 mod whale_dex;
+mod whale_dex_intel;
 mod whale_hyperliquid;
 mod whale_onchain;
 mod whale_signals;
+mod whale_wallet_backtest;
+mod whale_wallet_shadow;
+mod whale_wallet_watch;
 mod whales;
 mod workspaces;
 
@@ -456,7 +460,12 @@ async fn main() -> anyhow::Result<()> {
             let whale_emit = whales_svc.emitter();
             whale_onchain::start(doh.clone(), catalog.clone(), whale_emit.clone());
             whale_dex::start(doh.clone(), whale_emit.clone());
-            let hl_whales = whale_hyperliquid::HyperliquidWhales::start(doh.clone(), whale_emit);
+            let dex_intel = whale_dex_intel::DexIntelService::start(doh.clone());
+            let hl_whales = whale_hyperliquid::HyperliquidWhales::start(work.clone(), doh.clone(), whale_emit);
+            let wallet_watches = whale_wallet_watch::WalletWatches::start(work.clone(), notify.clone());
+            wallet_watches.attach_hl(hl_whales.clone());
+            whales_svc.attach_wallet_watches(wallet_watches.clone());
+            let wallet_backtest = whale_wallet_backtest::WalletBacktestService::new(&doh);
             {
                 let hl = hl_whales.clone();
                 trade_hub.register(
@@ -551,6 +560,9 @@ async fn main() -> anyhow::Result<()> {
                 flow: Some(flow_svc.clone()),
                 whales: Some(whales_svc.clone()),
                 hl_whales: Some(hl_whales),
+                dex_intel,
+                wallet_watches,
+                wallet_backtest,
                 long_short,
                 funding,
                 llm,
@@ -583,6 +595,7 @@ async fn main() -> anyhow::Result<()> {
                 tg.attach_app(state.clone());
             }
             whale_alerts::start(state.clone());
+            whale_wallet_shadow::spawn(state.clone());
             news::spawn(state.clone());
             ai_trader::spawn(state.clone());
             daily_report::spawn(state.clone(), daily_report::parse_schedule(&cli.daily_report, cli.daily_report_hour_utc));
