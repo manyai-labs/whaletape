@@ -827,6 +827,57 @@ pub fn handle_telegram_smart(state: &AppState, args: &str) -> String {
     format_telegram_smart_leaderboard(&snap, window)
 }
 
+/// Telegram `/cohorts [COIN]` — list the 5 Dynamic Smart Money Cohorts ready for backtesting or Live Shadow.
+pub fn handle_telegram_cohorts(state: &AppState, args: &str) -> String {
+    let Some(hl) = state.hl_whales.as_ref() else {
+        return "Hyperliquid Smart Money cohorts are disabled on this server.".to_string();
+    };
+    let coin = args
+        .split_whitespace()
+        .next()
+        .map(|s| s.trim().to_ascii_uppercase())
+        .filter(|s| crate::whales::valid_coin(s));
+    let snap = hl.list_cohorts(coin.as_deref());
+    let Some(arr) = snap["cohorts"].as_array() else {
+        return "Dynamic cohorts are warming up — try again in a few seconds.".to_string();
+    };
+    let mut lines = vec![format!(
+        "🧠 Dynamic Smart Money Cohorts (coin focus: {})",
+        snap["coin"].as_str().unwrap_or("BTC")
+    )];
+    for c in arr {
+        let name = c["name"].as_str().unwrap_or("Cohort");
+        let id = c["id"].as_str().unwrap_or("");
+        let mode = c["recommendedMode"].as_str().unwrap_or("mirror").to_ascii_uppercase();
+        let cons = c["recommendedConsensus"].as_u64().unwrap_or(2);
+        let wallets: Vec<String> = c["wallets"]
+            .as_array()
+            .map(|ws| {
+                ws.iter()
+                    .take(3)
+                    .map(|w| {
+                        w["displayName"]
+                            .as_str()
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                            .unwrap_or_else(|| short_any_wallet(w["wallet"].as_str().unwrap_or("")))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let wcount = c["wallets"].as_array().map(Vec::len).unwrap_or(0);
+        lines.push(format!(
+            "• {name} ({id}) · {mode} {cons}/{wcount} · {}",
+            if wallets.is_empty() {
+                "warming up".to_string()
+            } else {
+                wallets.join(", ")
+            }
+        ));
+    }
+    lines.join("\n")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

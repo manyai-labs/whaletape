@@ -920,6 +920,74 @@ impl DexIntelService {
     }
 }
 
+/// Normalize short venue aliases (`gmx`, `lighter`, `drift`) into canonical venue names.
+pub fn normalize_dex_venue(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "gmx" | "gmx-perp" | "gmxv2" | "gmx-v2" => Some("gmx-perp"),
+        "lighter" | "lighter-perp" => Some("lighter-perp"),
+        "drift" | "drift-perp" => Some("drift-perp"),
+        _ => None,
+    }
+}
+
+/// Telegram `/dex <gmx|lighter|drift> <address>` — inspect live cross-DEX positions & PnL.
+pub async fn handle_telegram_dex(state: &AppState, args: &str) -> String {
+    let mut parts = args.split_whitespace();
+    let Some(raw_venue) = parts.next() else {
+        return "Usage: /dex <gmx|lighter|drift> <wallet>\nExamples:\n• /dex gmx 0x...\n• /dex lighter lighter#1\n• /dex drift <solana-pubkey>".to_string();
+    };
+    let Some(raw_addr) = parts.next() else {
+        return format!("Missing wallet address. Usage: /dex {raw_venue} <wallet>");
+    };
+    let Some(venue) = normalize_dex_venue(raw_venue) else {
+        return format!("Unsupported venue '{raw_venue}'. Use gmx, lighter, or drift.");
+    };
+    let val = match state.dex_intel.wallet_profile(&state.work, venue, raw_addr).await {
+        Ok(v) => v,
+        Err(ApiError(_, msg)) => return format!("DEX lookup rejected: {msg}"),
+    };
+    let wallet = val["wallet"].as_str().unwrap_or(raw_addr);
+    let mut lines = vec![format!("🔎 {} · {}", venue.to_ascii_uppercase(), wallet)];
+    let mut metrics = Vec::new();
+    if let Some(rp) = val["realizedPnlUsd"].as_f64() {
+        metrics.push(format!("Realized {:+.0}", rp));
+    }
+    let upnl = val["unrealizedPnlUsd"].as_f64().unwrap_or(0.0);
+    metrics.push(format!("Unrealized {:+.0}", upnl));
+    if let Some(wr) = val["winRate"].as_f64() {
+        let w = val["wins"].as_u64().unwrap_or(0);
+        let l = val["losses"].as_u64().unwrap_or(0);
+        metrics.push(format!("WR {:.1}% ({w}W/{l}L)", wr * 100.0));
+    }
+    if let Some(eq) = val["accountValueUsd"].as_f64() {
+        metrics.push(format!("Collat/Cap ${:.0}", eq));
+    }
+    lines.push(metrics.join(" · "));
+
+    if let Some(positions) = val["positions"].as_array()
+        && !positions.is_empty()
+    {
+        lines.push(format!("Open positions ({}):", positions.len()));
+        for p in positions.iter().take(6) {
+            let coin = p["coin"].as_str().unwrap_or("?");
+            let side = p["side"].as_str().unwrap_or("long").to_ascii_uppercase();
+            let ntl = p["notionalUsd"].as_f64().unwrap_or(0.0);
+            let entry = p["entryPx"].as_f64().unwrap_or(0.0);
+            let pu = p["unrealizedPnl"].as_f64().unwrap_or(0.0);
+            lines.push(format!(
+                "  • {coin} {side} ${:.0} @ {:.4} (uPnL {:+.0})",
+                ntl, entry, pu
+            ));
+        }
+    } else {
+        lines.push("No active open positions reported right now.".into());
+    }
+    if let Some(note) = val["note"].as_str() {
+        lines.push(note.to_string());
+    }
+    lines.join("\n")
+}
+
 /// `GET /api/whales/wallets/dex/{venue}/{address}`
 pub async fn get_dex_wallet_profile(
     State(state): State<AppState>,
@@ -1078,5 +1146,14 @@ mod tests {
         let gz = enc.finish().unwrap();
         assert!(gz.len() < MAX_HTTP_BYTES);
         assert!(decode_json_bytes(&gz).is_err(), "gzip bomb exceeding 16 MiB must be rejected");
+    }
+
+    #[test]
+    fn normalizes_short_and_canonical_dex_venue_aliases() {
+        assert_eq!(normalize_dex_venue("gmx"), Some("gmx-perp"));
+        assert_eq!(normalize_dex_venue("GMX-PERP"), Some("gmx-perp"));
+        assert_eq!(normalize_dex_venue("lighter"), Some("lighter-perp"));
+        assert_eq!(normalize_dex_venue("drift"), Some("drift-perp"));
+        assert_eq!(normalize_dex_venue("binance"), None);
     }
 }

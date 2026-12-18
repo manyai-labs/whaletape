@@ -2193,6 +2193,221 @@ pub async fn demote_shadow_strategy(
     Ok(Json(json!({ "id": id, "liveEnabled": false, "demoted": true })))
 }
 
+/// Telegram `/shadow [id]` — inspect the caller's Live Forward Shadow strategies and graduation gates.
+pub async fn handle_telegram_shadow(state: &AppState, owner_id: &str, args: &str) -> String {
+    let now = now_ms();
+    let strategies = match load_strategies_sql(&state.work, Some(owner_id), false).await {
+        Ok(s) => s,
+        Err(_) => return "Could not load shadow strategies from Postgres right now.".to_string(),
+    };
+    if strategies.is_empty() {
+        return "No Live Forward Shadow strategies yet.\nSave one from Strategy Tester → Save Live Shadow.".to_string();
+    }
+    let live_snap = LiveExecSnapshot::from_executor(&state.live_exec);
+    let ids: Vec<i64> = strategies.iter().map(|s| s.id).collect();
+    let open_trades = load_trades_for_strategies(&state.work, &ids, true)
+        .await
+        .unwrap_or_default();
+    let closed_stats = load_closed_stats_sql(&state.work, &ids)
+        .await
+        .unwrap_or_default();
+    let mut open_by_strat: HashMap<i64, Vec<ShadowTradeRow>> = HashMap::new();
+    for t in open_trades {
+        open_by_strat.entry(t.strategy_id).or_default().push(t);
+    }
+
+    // Detail mode when `/shadow <id>` is requested
+    if let Some(target_id) = args.split_whitespace().next().and_then(|s| s.parse::<i64>().ok()) {
+        let Some(strat) = strategies.iter().find(|s| s.id == target_id) else {
+            return format!("Shadow strategy #{target_id} not found for this account.");
+        };
+        let opens = open_by_strat.get(&strat.id).map(Vec::as_slice).unwrap_or(&[]);
+        let closed = closed_stats.get(&strat.id).copied().unwrap_or_default();
+        let summary = build_strategy_summary(strat, opens, closed, state, now);
+        let readiness = evaluate_promotion_readiness(strat, closed, &live_snap);
+        let mut lines = vec![format!(
+            "🪞 Shadow #{} · {} [{}]{}",
+            strat.id,
+            strat.name,
+            if strat.active { "LIVE" } else { "PAUSED" },
+            if strat.live_enabled {
+                format!(
+                    " ⚡ EXEC({})",
+                    strat.live_mode.as_deref().unwrap_or("armed").to_ascii_uppercase()
+                )
+            } else {
+                String::new()
+            }
+        )];
+        lines.push(format!(
+            "MTM: ${:.0} ({:+.2}%) · Real: {:+.0} · Unrl: {:+.0} · Total R: {:+.2}R",
+            summary["mtmEquity"].as_f64().unwrap_or(strat.equity),
+            summary["returnPct"].as_f64().unwrap_or(0.0),
+            summary["realizedPnlUsd"].as_f64().unwrap_or(0.0),
+            summary["unrealizedPnlUsd"].as_f64().unwrap_or(0.0),
+            closed.total_r,
+        ));
+        lines.push(format!(
+            "Trades: {} open, {} closed ({:.0}% WR) · Max DD: {:.1}% · Mode: {} {}x{}",
+            opens.len(),
+            closed.closed_n,
+            if closed.closed_n > 0 {
+                (closed.wins as f64 / closed.closed_n as f64) * 100.0
+            } else {
+                0.0
+            },
+            closed.max_drawdown_pct,
+            strat.mode.to_ascii_uppercase(),
+            strat.leverage,
+            strat.cohort.as_deref().map(|c| format!(" · cohort {c}")).unwrap_or_default(),
+        ));
+        lines.push(format!(
+            "Graduation ({}/{} · {}):",
+            readiness.gates.iter().filter(|g| g.passed).count(),
+            readiness.gates.len(),
+            if readiness.eligible { "READY" } else { "NOT READY" }
+        ));
+        for g in &readiness.gates {
+            lines.push(format!("  {} {} — {}", if g.passed { "✓" } else { "○" }, g.label, g.detail));
+        }
+        if strat.live_enabled {
+            lines.push(format!(
+                "Live caps: ${:.0}/order · -${:.0}/day · Send /demote {} to disable live execution.",
+                strat.live_max_notional_usd, strat.live_daily_loss_cap_usd, strat.id
+            ));
+        }
+        return lines.join("\n");
+    }
+
+    let mut lines = vec![format!(
+        "🪞 Live Forward Shadow Strategies ({} · server live_exec: {})",
+        strategies.len(),
+        live_snap.mode.as_str().to_ascii_uppercase()
+    )];
+    for strat in strategies.iter().take(12) {
+        let opens = open_by_strat.get(&strat.id).map(Vec::as_slice).unwrap_or(&[]);
+        let closed = closed_stats.get(&strat.id).copied().unwrap_or_default();
+        let summary = build_strategy_summary(strat, opens, closed, state, now);
+        let readiness = evaluate_promotion_readiness(strat, closed, &live_snap);
+        let passed = readiness.gates.iter().filter(|g| g.passed).count();
+        let exec_tag = if strat.live_enabled { " ⚡EXEC" } else { "" };
+        lines.push(format!(
+            "#{} {} [{}{}] · {:+.2}% · {:+.2}R · {}op/{}cl · gates {}/{}",
+            strat.id,
+            strat.name,
+            if strat.active { "LIVE" } else { "PAUSED" },
+            exec_tag,
+            summary["returnPct"].as_f64().unwrap_or(0.0),
+            closed.total_r,
+            opens.len(),
+            closed.closed_n,
+            passed,
+            readiness.gates.len(),
+        ));
+    }
+    lines.push("Details: /shadow <id> · Emergency demote: /demote <id|all>".into());
+    lines.join("\n")
+}
+
+/// Telegram `/demote <id|all>` — immediately disables `live_enabled` on the owner's shadow strategy(s).
+pub async fn handle_telegram_demote(state: &AppState, owner_id: &str, args: &str) -> String {
+    let tok = args.split_whitespace().next().unwrap_or("").trim();
+    if tok.is_empty() {
+        return "Usage: /demote <strategy_id> or /demote all".to_string();
+    }
+    let Ok(client) = state.work.get().await else {
+        return "Could not reach Postgres to demote strategy — use /kill for immediate server-wide halt.".to_string();
+    };
+    let now = now_ms();
+    if tok.eq_ignore_ascii_case("all") {
+        return match client
+            .execute(
+                "UPDATE whale_shadow_strategy
+                 SET live_enabled = FALSE, live_mode = NULL, updated_at = $2
+                 WHERE owner = $1 AND live_enabled = TRUE",
+                &[&owner_id, &now],
+            )
+            .await
+        {
+            Ok(0) => "No live-promoted shadow strategies were active for your account.".to_string(),
+            Ok(n) => format!("🛑 Demoted {n} promoted shadow strateg{} back to paper-only mode.", if n == 1 { "y" } else { "ies" }),
+            Err(_) => "Database error while demoting strategies — use /kill if urgent.".to_string(),
+        };
+    }
+    let Ok(id) = tok.parse::<i64>() else {
+        return format!("Invalid strategy id '{tok}'. Usage: /demote <id> or /demote all");
+    };
+    match client
+        .execute(
+            "UPDATE whale_shadow_strategy
+             SET live_enabled = FALSE, live_mode = NULL, updated_at = $3
+             WHERE id = $1 AND owner = $2",
+            &[&id, &owner_id, &now],
+        )
+        .await
+    {
+        Ok(0) => format!("Shadow strategy #{id} not found for your account."),
+        Ok(_) => format!("🛑 Shadow strategy #{id} demoted to paper-only mode (live_enabled = false)."),
+        Err(_) => "Database error while demoting strategy — use /kill if urgent.".to_string(),
+    }
+}
+
+/// Summary lines for `daily_report::build`: global active shadow strategies, promoted count & top R.
+pub async fn daily_digest_summary(state: &AppState) -> Vec<String> {
+    let Ok(strategies) = load_strategies_sql(&state.pool, None, true).await else {
+        return Vec::new();
+    };
+    if strategies.is_empty() {
+        return vec!["🪞 Wallet Shadow: no active strategies yet.".into()];
+    }
+    let now = now_ms();
+    let ids: Vec<i64> = strategies.iter().map(|s| s.id).collect();
+    let open_trades = load_trades_for_strategies(&state.pool, &ids, true)
+        .await
+        .unwrap_or_default();
+    let closed_stats = load_closed_stats_sql(&state.pool, &ids)
+        .await
+        .unwrap_or_default();
+    let mut open_by_strat: HashMap<i64, Vec<ShadowTradeRow>> = HashMap::new();
+    for t in open_trades {
+        open_by_strat.entry(t.strategy_id).or_default().push(t);
+    }
+    let promoted = strategies.iter().filter(|s| s.live_enabled).count();
+    let mut tot_real = 0.0f64;
+    let mut tot_unrl = 0.0f64;
+    let mut tot_r = 0.0f64;
+    let mut tot_closed = 0usize;
+    let mut best: Option<(&str, f64, f64)> = None;
+    for s in &strategies {
+        let opens = open_by_strat.get(&s.id).map(Vec::as_slice).unwrap_or(&[]);
+        let closed = closed_stats.get(&s.id).copied().unwrap_or_default();
+        let sum = build_strategy_summary(s, opens, closed, state, now);
+        let real = sum["realizedPnlUsd"].as_f64().unwrap_or(0.0);
+        let unrl = sum["unrealizedPnlUsd"].as_f64().unwrap_or(0.0);
+        let ret = sum["returnPct"].as_f64().unwrap_or(0.0);
+        tot_real += real;
+        tot_unrl += unrl;
+        tot_r += closed.total_r;
+        tot_closed += closed.closed_n as usize;
+        if best.is_none_or(|(_, br, _)| closed.total_r > br) {
+            best = Some((s.name.as_str(), closed.total_r, ret));
+        }
+    }
+    let mut out = vec![format!(
+        "🪞 Wallet Shadow: {} active ({} live-promoted) · {} closed · {:+.2}R · Real {:+.0} / Unrl {:+.0}",
+        strategies.len(),
+        promoted,
+        tot_closed,
+        tot_r,
+        tot_real,
+        tot_unrl,
+    )];
+    if let Some((bname, br, bret)) = best {
+        out.push(format!("  Top basket: {bname} ({br:+.2}R · {bret:+.2}%)"));
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

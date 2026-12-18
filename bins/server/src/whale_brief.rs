@@ -1381,6 +1381,40 @@ pub fn mcp_tools_schema() -> Value {
                 "type": "object",
                 "properties": {}
             }
+        },
+        {
+            "name": "get_smart_money_cohorts",
+            "description": "Get the 5 Dynamic Smart Money Cohorts (top_score_5, top_pnl_5, top_roi_5, top_coin_5, inverse_crowded_5) with resolved Hyperliquid wallets and recommended mirror/inverse consensus settings.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "coin": { "type": "string", "description": "Optional base coin for the top_coin_5 cohort (default BTC)." }
+                }
+            }
+        },
+        {
+            "name": "get_consensus_flips",
+            "description": "Query persisted Smart Money Consensus Flips where ≥2 top-ranked Hyperliquid wallets flipped directional exposure on the same coin within 15 minutes.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "hours": { "type": "integer", "minimum": 1, "maximum": 168, "description": "Lookback hours (default 24)." },
+                    "coin": { "type": "string", "description": "Optional base asset filter (e.g. BTC, ETH, SOL)." },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 50, "description": "Maximum flip events returned (default 20)." }
+                }
+            }
+        },
+        {
+            "name": "get_dex_wallet_profile",
+            "description": "Inspect live cross-DEX perpetual positions, realized/unrealized PnL, win rate, collateral, and recent events for a wallet on GMX v2 (Arbitrum + Avalanche), Lighter, or Drift.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["venue", "address"],
+                "properties": {
+                    "venue": { "type": "string", "description": "DEX venue: gmx-perp (or gmx), lighter-perp (or lighter), or drift-perp (or drift)." },
+                    "address": { "type": "string", "description": "Wallet address (0x... for GMX, lighter#<id> for Lighter, Solana base58 pubkey for Drift)." }
+                }
+            }
         }
     ])
 }
@@ -1666,6 +1700,46 @@ async fn call_mcp_tool(state: &AppState, headers: &HeaderMap, name: &str, args: 
             let res = crate::whale_wallet_shadow::mcp_shadow_summary(state, owner_filter.as_deref()).await;
             Ok((serde_json::to_string_pretty(&res).unwrap_or_default(), res))
         }
+        "get_smart_money_cohorts" => {
+            let Some(hl) = state.hl_whales.as_ref() else {
+                return Err("Hyperliquid whale tracking is disabled on this server".into());
+            };
+            let coin = parse_coin_arg(args, false)?;
+            let res = hl.list_cohorts(coin.as_deref());
+            Ok((serde_json::to_string_pretty(&res).unwrap_or_default(), res))
+        }
+        "get_consensus_flips" => {
+            let hours = args.get("hours").and_then(Value::as_i64).unwrap_or(24).clamp(1, 168);
+            let limit = args.get("limit").and_then(Value::as_i64).unwrap_or(20).clamp(1, 50);
+            let coin = parse_coin_arg(args, false)?;
+            let since = now_ms() - hours * 3_600_000;
+            let flips = crate::whale_alerts::query_consensus_flips(&state.pool, since, coin.as_deref(), limit)
+                .await
+                .map_err(|e| format!("db unavailable: {e}"))?;
+            let res = json!({ "hours": hours, "coin": coin, "flips": flips });
+            Ok((serde_json::to_string_pretty(&res).unwrap_or_default(), res))
+        }
+        "get_dex_wallet_profile" => {
+            let raw_venue = args
+                .get("venue")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "venue is required (gmx-perp, lighter-perp, or drift-perp)".to_string())?;
+            let Some(venue) = crate::whale_dex_intel::normalize_dex_venue(raw_venue) else {
+                return Err(format!("unsupported venue '{raw_venue}' (expected gmx-perp, lighter-perp, or drift-perp)"));
+            };
+            let addr = args
+                .get("address")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "address is required".to_string())?;
+            let res = state
+                .dex_intel
+                .wallet_profile(&state.pool, venue, addr)
+                .await
+                .map_err(|ApiError(_, msg)| msg)?;
+            Ok((serde_json::to_string_pretty(&res).unwrap_or_default(), res))
+        }
         other => Err(format!("unknown MCP tool: {other}")),
     }
 }
@@ -1713,7 +1787,7 @@ pub async fn mcp_rpc(
                     "name": SERVER_NAME,
                     "version": env!("CARGO_PKG_VERSION"),
                 },
-                "instructions": "Read-only crypto orderflow, smart money, news, and quant desk intelligence from WhaleTape: Whale Watcher microstructure (get_market_brief, scan_confluence, list_active_slicers, get_whale_levels, get_oi_nlns, get_funding_and_liq_map, get_recent_whale_events), Hyperliquid Smart Money & live wallet shadow baskets (get_smart_money_leaderboard, get_wallet_profile, get_wallet_shadow_strategies), News Radar & Polymarket shocks (get_news_radar), directional paper trades (get_paper_trades), AI paper trader (get_ai_trader), paper market making (get_market_maker), and the full daily digest (get_daily_report)."
+                "instructions": "Read-only crypto orderflow, smart money, news, and quant desk intelligence from WhaleTape: Whale Watcher microstructure (get_market_brief, scan_confluence, list_active_slicers, get_whale_levels, get_oi_nlns, get_funding_and_liq_map, get_recent_whale_events), Hyperliquid & Cross-DEX Smart Money (get_smart_money_leaderboard, get_smart_money_cohorts, get_consensus_flips, get_wallet_profile, get_dex_wallet_profile, get_wallet_shadow_strategies), News Radar & Polymarket shocks (get_news_radar), directional paper trades (get_paper_trades), AI paper trader (get_ai_trader), paper market making (get_market_maker), and the full daily digest (get_daily_report)."
             }),
         ),
         "ping" => rpc_ok(id, json!({})),
@@ -1906,13 +1980,16 @@ mod tests {
     fn brief_markdown_and_mcp_tool_schema_are_well_formed() {
         let tools = mcp_tools_schema();
         let arr = tools.as_array().expect("tools schema array");
-        assert_eq!(arr.len(), 15);
+        assert_eq!(arr.len(), 18);
         for name in [
             "get_market_brief",
             "scan_confluence",
             "get_funding_and_liq_map",
             "get_smart_money_leaderboard",
+            "get_smart_money_cohorts",
+            "get_consensus_flips",
             "get_wallet_profile",
+            "get_dex_wallet_profile",
             "get_wallet_shadow_strategies",
             "get_news_radar",
             "get_paper_trades",
