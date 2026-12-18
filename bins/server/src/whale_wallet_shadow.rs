@@ -14,9 +14,11 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use tradoor_core::format::{format_price, format_turnover};
 use tradoor_store::now_ms;
 
 use crate::api::{owner, ApiError, ApiResult, AppState};
+use crate::telegram;
 use crate::whale_hyperliquid::{canonical_coin, normalize_wallet};
 use crate::whale_wallet_watch::sanitize_watch_label;
 
@@ -62,6 +64,7 @@ pub struct ShadowStrategyRow {
     pub initial_capital: f64,
     pub equity: f64,
     pub active: bool,
+    pub notify_telegram: bool,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -293,6 +296,80 @@ fn suppresses_same_dir_reentry(exit_reason: &str) -> bool {
     matches!(exit_reason, "stop_loss" | "take_profit" | "liquidation")
 }
 
+#[allow(clippy::too_many_arguments)]
+pub fn format_shadow_open_alert(
+    strat_name: &str,
+    mode: &str,
+    coin: &str,
+    side: &str,
+    entry_px: f64,
+    notional_usd: f64,
+    sl_pct: Option<f64>,
+    tp_pct: Option<f64>,
+    agreeing_n: usize,
+    at: i64,
+    utc_offset: i32,
+) -> String {
+    let icon = if side == "long" { "🟢" } else { "🔴" };
+    let side_up = side.to_ascii_uppercase();
+    let mode_tag = if mode.eq_ignore_ascii_case("inverse") { "INVERSE" } else { "MIRROR" };
+    let mut guards = Vec::new();
+    if let Some(sl) = sl_pct.filter(|v| v.is_finite() && *v > 0.0) {
+        guards.push(format!("SL {sl:.1}%"));
+    }
+    if let Some(tp) = tp_pct.filter(|v| v.is_finite() && *v > 0.0) {
+        guards.push(format!("TP {tp:.1}%"));
+    }
+    let guard_str = if guards.is_empty() {
+        String::new()
+    } else {
+        format!(" · {}", guards.join(" / "))
+    };
+    format!(
+        "{icon} Shadow Trade Opened · {strat_name} ({mode_tag})\n\
+         {coin} {side_up} ${} @ {}{guard_str}\n\
+         Signal: {agreeing_n} wallet{} agreed · {}",
+        format_turnover(notional_usd),
+        format_price(entry_px, None),
+        if agreeing_n == 1 { "" } else { "s" },
+        telegram::stamp(at, utc_offset),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn format_shadow_close_alert(
+    strat_name: &str,
+    coin: &str,
+    side: &str,
+    entry_px: f64,
+    exit_px: f64,
+    net_pnl_usd: f64,
+    return_pct: f64,
+    r_multiple: f64,
+    exit_reason: &str,
+    new_equity: f64,
+    at: i64,
+    utc_offset: i32,
+) -> String {
+    let icon = if net_pnl_usd >= 0.0 { "✅" } else { "❌" };
+    let pnl_str = if net_pnl_usd >= 0.0 {
+        format!("+${}", format_turnover(net_pnl_usd))
+    } else {
+        format!("-${}", format_turnover(net_pnl_usd.abs()))
+    };
+    format!(
+        "{icon} Shadow Trade Closed · {strat_name}\n\
+         {coin} {} {} → {} ({})\n\
+         Net: {pnl_str} ({return_pct:+.1}%, {r_multiple:+.2}R) · Equity ${} · {}",
+        side.to_ascii_uppercase(),
+        format_price(entry_px, None),
+        format_price(exit_px, None),
+        exit_reason.replace('_', " "),
+        format_turnover(new_equity),
+        telegram::stamp(at, utc_offset),
+    )
+}
+
 // ---------------------------------------------------------------- Background Forward Evaluator
 
 pub fn spawn(state: AppState) {
@@ -333,7 +410,7 @@ async fn load_strategies_sql(
             client
                 .query(
                     "SELECT id, owner, name, wallets, mode, sizing, size_value, leverage, slippage_bps, fee_bps,
-                            stop_loss_pct, take_profit_pct, coins, min_consensus, initial_capital, equity, active, created_at, updated_at
+                            stop_loss_pct, take_profit_pct, coins, min_consensus, initial_capital, equity, active, notify_telegram, created_at, updated_at
                      FROM whale_shadow_strategy
                      WHERE owner = $1
                      ORDER BY updated_at DESC",
@@ -345,7 +422,7 @@ async fn load_strategies_sql(
             client
                 .query(
                     "SELECT id, owner, name, wallets, mode, sizing, size_value, leverage, slippage_bps, fee_bps,
-                            stop_loss_pct, take_profit_pct, coins, min_consensus, initial_capital, equity, active, created_at, updated_at
+                            stop_loss_pct, take_profit_pct, coins, min_consensus, initial_capital, equity, active, notify_telegram, created_at, updated_at
                      FROM whale_shadow_strategy
                      WHERE active = TRUE
                      ORDER BY updated_at DESC
@@ -358,7 +435,7 @@ async fn load_strategies_sql(
             client
                 .query(
                     "SELECT id, owner, name, wallets, mode, sizing, size_value, leverage, slippage_bps, fee_bps,
-                            stop_loss_pct, take_profit_pct, coins, min_consensus, initial_capital, equity, active, created_at, updated_at
+                            stop_loss_pct, take_profit_pct, coins, min_consensus, initial_capital, equity, active, notify_telegram, created_at, updated_at
                      FROM whale_shadow_strategy
                      ORDER BY updated_at DESC
                      LIMIT 200",
@@ -387,8 +464,9 @@ async fn load_strategies_sql(
             initial_capital: r.get(14),
             equity: r.get(15),
             active: r.get(16),
-            created_at: r.get(17),
-            updated_at: r.get(18),
+            notify_telegram: r.get(17),
+            created_at: r.get(18),
+            updated_at: r.get(19),
         })
         .collect())
 }
@@ -658,6 +736,34 @@ async fn evaluate_once(
                         if suppresses_same_dir_reentry(out.exit_reason) {
                             stopped_dir.insert((strat.id, trade.coin.clone()), cur_dir);
                         }
+                        if strat.notify_telegram {
+                            if let Some(notify) = state.notify.as_ref() {
+                                let s_name = strat.name.clone();
+                                let c_name = trade.coin.clone();
+                                let s_side = trade.side.clone();
+                                let e_px = trade.entry_px;
+                                let out_c = out.clone();
+                                let eq_now = equity;
+                                notify
+                                    .send_to_owner(&strat.owner, move |offset| {
+                                        format_shadow_close_alert(
+                                            &s_name,
+                                            &c_name,
+                                            &s_side,
+                                            e_px,
+                                            out_c.exit_px,
+                                            out_c.net_pnl_usd,
+                                            out_c.return_pct,
+                                            out_c.r_multiple,
+                                            out_c.exit_reason,
+                                            eq_now,
+                                            now,
+                                            offset,
+                                        )
+                                    })
+                                    .await;
+                            }
+                        }
                     }
                     Ok(_) => {}
                     Err(e) => {
@@ -750,6 +856,34 @@ async fn evaluate_once(
                     locked_margin += margin_usd;
                     open_count += 1;
                     changed = true;
+                    if strat.notify_telegram {
+                        if let Some(notify) = state.notify.as_ref() {
+                            let s_name = strat.name.clone();
+                            let s_mode = strat.mode.clone();
+                            let c_name = coin.clone();
+                            let s_side = side.to_string();
+                            let sl_opt = strat.stop_loss_pct;
+                            let tp_opt = strat.take_profit_pct;
+                            let agree_n = agreeing.len();
+                            notify
+                                .send_to_owner(&strat.owner, move |offset| {
+                                    format_shadow_open_alert(
+                                        &s_name,
+                                        &s_mode,
+                                        &c_name,
+                                        &s_side,
+                                        exec_entry,
+                                        notional_usd,
+                                        sl_opt,
+                                        tp_opt,
+                                        agree_n,
+                                        now,
+                                        offset,
+                                    )
+                                })
+                                .await;
+                        }
+                    }
                 }
                 Ok(_) => {
                     // Strategy was paused or deleted mid-tick; stop opening for this strategy.
@@ -832,6 +966,7 @@ fn build_strategy_summary(
         "closedTrades": closed.closed_n,
         "winRate": win_rate,
         "active": strat.active,
+        "notifyTelegram": strat.notify_telegram,
         "createdAt": strat.created_at,
         "updatedAt": strat.updated_at,
     })
@@ -915,6 +1050,7 @@ pub struct CreateShadowRequest {
     pub coins: Vec<String>,
     pub min_consensus: Option<i32>,
     pub initial_capital: Option<f64>,
+    pub notify_telegram: Option<bool>,
 }
 
 /// `POST /api/whales/shadow-strategies`
@@ -1008,6 +1144,7 @@ pub async fn create_shadow_strategy(
         .take(20)
         .collect();
     let min_consensus = req.min_consensus.unwrap_or(1).clamp(1, wallets.len() as i32);
+    let notify_telegram = req.notify_telegram.unwrap_or(true);
     let now = now_ms();
 
     let mut client = state.pool.get().await?;
@@ -1054,8 +1191,8 @@ pub async fn create_shadow_strategy(
         .query_one(
             "INSERT INTO whale_shadow_strategy
              (owner, name, wallets, mode, sizing, size_value, leverage, slippage_bps, fee_bps,
-              stop_loss_pct, take_profit_pct, coins, min_consensus, initial_capital, equity, active, created_at, updated_at)
-             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$14,TRUE,$15,$15)
+              stop_loss_pct, take_profit_pct, coins, min_consensus, initial_capital, equity, active, notify_telegram, created_at, updated_at)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$14,TRUE,$15,$16,$16)
              RETURNING id",
             &[
                 &own,
@@ -1072,6 +1209,7 @@ pub async fn create_shadow_strategy(
                 &coins,
                 &min_consensus,
                 &initial_capital,
+                &notify_telegram,
                 &now,
             ],
         )
@@ -1098,6 +1236,7 @@ pub async fn create_shadow_strategy(
         initial_capital,
         equity: initial_capital,
         active: true,
+        notify_telegram,
         created_at: now,
         updated_at: now,
     };
@@ -1109,6 +1248,7 @@ pub async fn create_shadow_strategy(
 pub struct PatchShadowRequest {
     pub active: Option<bool>,
     pub name: Option<String>,
+    pub notify_telegram: Option<bool>,
 }
 
 /// `PATCH /api/whales/shadow-strategies/{id}`
@@ -1127,9 +1267,10 @@ pub async fn patch_shadow_strategy(
             "UPDATE whale_shadow_strategy
              SET active = COALESCE($3, active),
                  name = COALESCE($4, name),
-                 updated_at = $5
+                 notify_telegram = COALESCE($5, notify_telegram),
+                 updated_at = $6
              WHERE id = $1 AND owner = $2",
-            &[&id, &own, &req.active, &name_opt, &now],
+            &[&id, &own, &req.active, &name_opt, &req.notify_telegram, &now],
         )
         .await?;
     if updated == 0 {
@@ -1308,5 +1449,43 @@ mod tests {
         let flipped = HashMap::from([("BTC".to_string(), (-1i8, 100_000.0, vec!["0x1".into()]))]);
         reconcile_stopped_dirs(&mut stopped, 7, &flipped);
         assert!(!is_reentry_suppressed(&stopped, 7, "BTC", 1));
+    }
+
+    #[test]
+    fn formats_shadow_open_and_close_telegram_alerts() {
+        let open_txt = format_shadow_open_alert(
+            "Top 5 Smart",
+            "mirror",
+            "BTC",
+            "long",
+            96_500.0,
+            4_000.0,
+            Some(5.0),
+            Some(12.0),
+            3,
+            1_700_000_000_000,
+            0,
+        );
+        assert!(open_txt.contains("Shadow Trade Opened · Top 5 Smart (MIRROR)"), "{open_txt}");
+        assert!(open_txt.contains("BTC LONG $4K @ 96,500.00 · SL 5.0% / TP 12.0%"), "{open_txt}");
+        assert!(open_txt.contains("3 wallets agreed"), "{open_txt}");
+
+        let close_txt = format_shadow_close_alert(
+            "Top 5 Smart",
+            "BTC",
+            "long",
+            96_500.0,
+            101_000.0,
+            186.5,
+            9.3,
+            1.86,
+            "take_profit",
+            10_186.5,
+            1_700_003_600_000,
+            0,
+        );
+        assert!(close_txt.contains("✅ Shadow Trade Closed · Top 5 Smart"), "{close_txt}");
+        assert!(close_txt.contains("(take profit)"), "{close_txt}");
+        assert!(close_txt.contains("+1.86R"), "{close_txt}");
     }
 }

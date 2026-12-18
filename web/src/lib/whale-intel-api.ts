@@ -5,6 +5,7 @@ import { catalog, json as apiJson } from './api';
 import { isMarket } from './markets';
 import { canonicalCoin } from './whale-coin';
 import type {
+  ConsensusFlipRecord,
   LeaderboardSort,
   LeaderboardWindow,
   MultiVenueLeaderboardSnapshot,
@@ -130,6 +131,7 @@ export function createShadowStrategy(body: {
   coins: string[];
   minConsensus: number;
   initialCapital: number;
+  notifyTelegram?: boolean;
 }): Promise<ShadowStrategySummary> {
   return apiJson<ShadowStrategySummary>('/api/whales/shadow-strategies', {
     method: 'POST',
@@ -139,7 +141,7 @@ export function createShadowStrategy(body: {
 
 export function patchShadowStrategy(
   id: number,
-  body: { active?: boolean; name?: string },
+  body: { active?: boolean; name?: string; notifyTelegram?: boolean },
 ): Promise<{ id: number; updated: boolean }> {
   return apiJson<{ id: number; updated: boolean }>(`/api/whales/shadow-strategies/${id}`, {
     method: 'PATCH',
@@ -170,4 +172,9 @@ export function fetchMultiVenueLeaderboard(opts: {
   if (opts.q?.trim()) p.set('q', opts.q.trim());
   const qs = p.toString();
   return apiJson<MultiVenueLeaderboardSnapshot>(`/api/whales/leaderboard/multi${qs ? `?${qs}` : ''}`);
+}
+
+export function fetchConsensusFlips(hours = 24, limit = 20): Promise<{ hours: number; flips: ConsensusFlipRecord[] }> {
+  const p = new URLSearchParams({ hours: String(hours), limit: String(limit) });
+  return apiJson<{ hours: number; flips: ConsensusFlipRecord[] }>(`/api/whales/consensus-flips?${p.toString()}`);
 }

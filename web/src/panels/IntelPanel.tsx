@@ -28,12 +28,13 @@ import {
 import { hlOrderTag } from '../lib/whale-detector';
 import {
   deleteWalletWatch,
+  fetchConsensusFlips,
   fetchWalletWatches,
   resolveCoinMarket,
   saveWalletWatch,
   shortWallet,
 } from '../lib/whale-intel-api';
-import type { WalletWatchesState } from '../lib/whale-intel-types';
+import type { ConsensusFlipRecord, WalletWatchesState } from '../lib/whale-intel-types';
 import {
   fetchConfluenceAlerts,
   fetchWhalePositions,
@@ -104,6 +105,7 @@ export default function IntelPanel(props: { panel: IntelPanelState }) {
   const [walletWatches, setWalletWatches] = createSignal<WalletWatchesState | null>(null);
   const [coinWatches, setCoinWatches] = createSignal<WhaleWatchesState | null>(null);
   const [recentAlerts, setRecentAlerts] = createSignal<ConfluenceAlertRecord[]>([]);
+  const [consensusFlips, setConsensusFlips] = createSignal<ConsensusFlipRecord[]>([]);
 
   const [newWallet, setNewWallet] = createSignal('');
   const [newLabel, setNewLabel] = createSignal('');
@@ -159,15 +161,17 @@ export default function IntelPanel(props: { panel: IntelPanelState }) {
   let watchSeq = 0;
   const refreshWatches = async () => {
     const seq = ++watchSeq;
-    const [ww, cw, ca] = await Promise.allSettled([
+    const [ww, cw, ca, cf] = await Promise.allSettled([
       fetchWalletWatches(),
       fetchWhaleWatches(),
       fetchConfluenceAlerts(undefined, 12),
+      fetchConsensusFlips(24, 15),
     ]);
     if (disposed || seq !== watchSeq) return;
     if (ww.status === 'fulfilled') setWalletWatches(ww.value);
     if (cw.status === 'fulfilled') setCoinWatches(cw.value);
     if (ca.status === 'fulfilled') setRecentAlerts(ca.value.alerts);
+    if (cf.status === 'fulfilled') setConsensusFlips(cf.value.flips);
     setWatchesLoaded(true);
   };
 
@@ -994,6 +998,36 @@ export default function IntelPanel(props: { panel: IntelPanelState }) {
                     }}
                   </For>
                 </div>
+
+                <div class="wi-card-head" style={{ 'margin-top': '4px' }}>
+                  <span>Smart Money Consensus Flips — 24h ({consensusFlips().length})</span>
+                </div>
+                <Show
+                  when={consensusFlips().length > 0}
+                  fallback={<div class="dim" style={{ 'font-size': '.63rem' }}>Fires automatically when ≥2 top Smart Money wallets flip the same coin within 15m.</div>}
+                >
+                  <div class="sm-list">
+                    <For each={consensusFlips().slice(0, 6)}>
+                      {(fl) => (
+                        <div class="wi-kpi" style={{ cursor: 'pointer' }} onClick={() => jumpToCoin(fl.coin)}>
+                          <div style={{ display: 'flex', 'justify-content': 'space-between', gap: '6px' }}>
+                            <strong>
+                              {fl.coin} ·{' '}
+                              <span classList={{ bull: fl.direction === 'long', bear: fl.direction === 'short' }}>
+                                CONSENSUS {fl.direction.toUpperCase()}
+                              </span>
+                            </strong>
+                            <span class="dim num">{formatClock(fl.at)}</span>
+                          </div>
+                          <span class="wi-kpi-sub num">
+                            {fl.walletCount} wallets (avg score {fl.avgSmartScore.toFixed(0)}) · ${formatTurnover(fl.totalUsd)} ·{' '}
+                            {fl.wallets.slice(0, 3).map(shortWallet).join(', ')}
+                          </span>
+                        </div>
+                      )}
+                    </For>
+                  </div>
+                </Show>
 
                 <div class="wi-card-head" style={{ 'margin-top': '4px' }}>
                   <span>Recent Automated Alerts ({recentAlerts().length})</span>

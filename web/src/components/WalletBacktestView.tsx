@@ -314,6 +314,31 @@ export default function WalletBacktestView(props: WalletBacktestViewProps) {
     }
   };
 
+  const toggleShadowNotify = async (strat: ShadowStrategySummary) => {
+    if (shadowMutating().has(strat.id)) return;
+    const nextNotify = !strat.notifyTelegram;
+    setShadowMutating((prev) => new Set([...prev, strat.id]));
+    shadowSeq++;
+    try {
+      await patchShadowStrategy(strat.id, { notifyTelegram: nextNotify });
+      if (disposed) return;
+      shadowSeq++;
+      setShadows((prev) => prev.map((s) => (s.id === strat.id ? { ...s, notifyTelegram: nextNotify } : s)));
+    } catch (e) {
+      if (!disposed) {
+        toast({ tone: 'warn', title: 'Alert toggle failed', body: e instanceof Error ? e.message : 'Could not update strategy' });
+      }
+    } finally {
+      if (!disposed) {
+        setShadowMutating((prev) => {
+          const next = new Set(prev);
+          next.delete(strat.id);
+          return next;
+        });
+      }
+    }
+  };
+
   const removeShadow = async (id: number) => {
     if (shadowMutating().has(id)) return;
     setShadowMutating((prev) => new Set([...prev, id]));
@@ -1057,6 +1082,16 @@ export default function WalletBacktestView(props: WalletBacktestViewProps) {
                           </td>
                           <td class="r" onClick={(e) => e.stopPropagation()}>
                             <span style={{ display: 'inline-flex', gap: '4px' }}>
+                              <button
+                                class="wi-btn xs"
+                                classList={{ on: st.notifyTelegram }}
+                                disabled={busy()}
+                                title={st.notifyTelegram ? 'Telegram trade alerts ON — click to mute' : 'Telegram trade alerts muted — click to enable'}
+                                aria-label={st.notifyTelegram ? 'Mute Telegram shadow alerts' : 'Enable Telegram shadow alerts'}
+                                onClick={() => void toggleShadowNotify(st)}
+                              >
+                                <Icon name="alarm" size={10} />
+                              </button>
                               <button class="wi-btn xs" disabled={busy()} onClick={() => void toggleShadowActive(st)}>
                                 {st.active ? 'Pause' : 'Resume'}
                               </button>

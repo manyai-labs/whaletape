@@ -241,6 +241,7 @@ pub fn router(state: AppState, data_dir: PathBuf, web_dir: Option<PathBuf>) -> R
         .route("/whales/ai/ask", axum::routing::post(whale_alerts::post_ai_ask))
         .route("/whales/confluence-alerts", get(whale_alerts::get_confluence_alerts))
         .route("/whales/confluence-alerts/test", axum::routing::post(whale_alerts::post_test_confluence_alert))
+        .route("/whales/consensus-flips", get(whale_alerts::get_consensus_flips))
         .route("/whales/decisions/eval", get(decisions::get_eval))
         .route("/whales/decisions/test", axum::routing::post(decisions::post_test))
         .route("/whales/decisions/mode", axum::routing::patch(decisions::patch_mode))

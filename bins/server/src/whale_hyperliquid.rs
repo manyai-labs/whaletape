@@ -266,6 +266,18 @@ pub struct SmartMoneyCoinSummary {
     pub recent_flips_short: usize,
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SmartMoneyConsensusFlip {
+    pub at: i64,
+    pub coin: String,
+    pub direction: String, // "long" | "short"
+    pub wallet_count: usize,
+    pub total_usd: f64,
+    pub avg_smart_score: f64,
+    pub wallets: Vec<String>,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 struct LeaderboardEntry {
     address: String,
@@ -804,6 +816,7 @@ struct TrackerState {
     leaderboard: Vec<SmartWalletEntry>,
     leaderboard_updated_at: i64,
     last_mark_px: HashMap<String, (f64, i64)>,
+    consensus_flip_cooldown: HashMap<(String, String), i64>,
     recent_changes: VecDeque<WhaleEventRow>,
     updated_at: i64,
     seq: u64,
@@ -817,6 +830,7 @@ impl TrackerState {
             leaderboard: Vec::new(),
             leaderboard_updated_at: 0,
             last_mark_px: HashMap::new(),
+            consensus_flip_cooldown: HashMap::new(),
             recent_changes: VecDeque::with_capacity(MAX_RECENT_CHANGES),
             updated_at: 0,
             seq: 0,
@@ -1713,6 +1727,89 @@ impl TrackerState {
             recent_flips_short,
         })
     }
+
+    /// Detect Smart Money Consensus Flips: >= 2 distinct ranked Smart Money wallets (`smart_score >= 55`,
+    /// HLP excluded) flipping the same coin in the same direction within `window_min` minutes.
+    /// Applies a 15-minute cooldown per `(coin, direction)` to avoid duplicate alerts.
+    fn detect_consensus_flips(&mut self, window_min: i64, now: i64) -> Vec<SmartMoneyConsensusFlip> {
+        if self.leaderboard.is_empty() {
+            return Vec::new();
+        }
+        let score_by_addr: HashMap<&str, f64> = self
+            .leaderboard
+            .iter()
+            .map(|e| (e.address.as_str(), e.smart_score))
+            .collect();
+        let window_ms = window_min.clamp(1, 60) * 60_000;
+        let cutoff = now.saturating_sub(window_ms);
+
+        // (coin, direction) -> wallet -> (max_usd, score, latest_at)
+        let mut groups: HashMap<(String, String), HashMap<String, (f64, f64, i64)>> = HashMap::new();
+        for ev in &self.recent_changes {
+            if ev.at < cutoff {
+                continue;
+            }
+            let Some(addr) = ev.wallet.as_deref() else { continue };
+            if addr == HLP_VAULT_ADDRESS {
+                continue;
+            }
+            let Some(sc) = score_by_addr.get(addr).copied().filter(|&s| s >= 55.0) else {
+                continue;
+            };
+            let Some(lbl) = ev.label.as_deref() else { continue };
+            let dir = if lbl.contains(" Flipped Long $") {
+                "long"
+            } else if lbl.contains(" Flipped Short $") {
+                "short"
+            } else {
+                continue;
+            };
+            let entry = groups
+                .entry((ev.coin.clone(), dir.to_string()))
+                .or_default()
+                .entry(addr.to_string())
+                .or_insert((0.0, sc, ev.at));
+            entry.0 = entry.0.max(ev.usd);
+            entry.2 = entry.2.max(ev.at);
+        }
+
+        const FLIP_COOLDOWN_MS: i64 = 15 * 60_000;
+        self.consensus_flip_cooldown
+            .retain(|_, &mut ts| now.saturating_sub(ts) < FLIP_COOLDOWN_MS * 4);
+
+        let mut fired = Vec::new();
+        for ((coin, direction), map) in groups {
+            if map.len() < 2 {
+                continue;
+            }
+            let key = (coin.clone(), direction.clone());
+            if self
+                .consensus_flip_cooldown
+                .get(&key)
+                .is_some_and(|&ts| now.saturating_sub(ts) < FLIP_COOLDOWN_MS)
+            {
+                continue;
+            }
+            let mut wallets: Vec<String> = map.keys().cloned().collect();
+            wallets.sort();
+            let total_usd: f64 = map.values().map(|(u, _, _)| *u).sum();
+            let avg_smart_score: f64 =
+                map.values().map(|(_, s, _)| *s).sum::<f64>() / (map.len() as f64);
+            let latest_at = map.values().map(|(_, _, t)| *t).max().unwrap_or(now);
+            self.consensus_flip_cooldown.insert(key, now);
+            fired.push(SmartMoneyConsensusFlip {
+                at: latest_at,
+                coin,
+                direction,
+                wallet_count: wallets.len(),
+                total_usd,
+                avg_smart_score,
+                wallets,
+            });
+        }
+        fired.sort_by(|a, b| b.total_usd.total_cmp(&a.total_usd).then_with(|| a.coin.cmp(&b.coin)));
+        fired
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1937,6 +2034,14 @@ impl HyperliquidWhales {
     pub fn smart_money_summary(&self, coin: &str, window_min: i64) -> Option<SmartMoneyCoinSummary> {
         let state = self.state.lock().ok()?;
         state.smart_money_summary(coin, window_min, now_ms())
+    }
+
+    /// Detect & drain newly triggered Smart Money Consensus Flips (>=2 ranked wallets flipping the same coin within 15m).
+    pub fn drain_consensus_flips(&self) -> Vec<SmartMoneyConsensusFlip> {
+        let Ok(mut state) = self.state.lock() else {
+            return Vec::new();
+        };
+        state.detect_consensus_flips(15, now_ms())
     }
 
     /// Resolve a display name from tracked wallets or the indexed leaderboard.
@@ -3452,6 +3557,39 @@ mod tests {
         assert!((sm.skew - 1.0).abs() < 1e-6);
         assert_eq!(sm.recent_flips_long, 1);
         assert!((sm.avg_smart_score - 78.0).abs() < 0.1);
+
+        // Second Smart Money wallet flipping Long within 15m triggers a Consensus Flip alert once (respecting cooldown).
+        state.apply_clearinghouse_state(
+            &s2,
+            ClearinghouseSnapshot {
+                account_value: 3_000_000.0,
+                total_ntl_pos: 2_000_000.0,
+                positions: HashMap::from([(
+                    "BTC".into(),
+                    WhalePosition { coin: "BTC".into(), szi: -20.0, notional_usd: 2_000_000.0, entry_px: 100_000.0, mark_px: 100_000.0, liquidation_px: None, leverage: Some(3.0), unrealized_pnl: 0.0 },
+                )]),
+            },
+            5_000,
+        );
+        state.apply_clearinghouse_state(
+            &s2,
+            ClearinghouseSnapshot {
+                account_value: 3_000_000.0,
+                total_ntl_pos: 3_000_000.0,
+                positions: HashMap::from([(
+                    "BTC".into(),
+                    WhalePosition { coin: "BTC".into(), szi: 30.0, notional_usd: 3_000_000.0, entry_px: 100_000.0, mark_px: 100_000.0, liquidation_px: None, leverage: Some(3.0), unrealized_pnl: 0.0 },
+                )]),
+            },
+            6_000,
+        );
+        let flips = state.detect_consensus_flips(15, 10_000);
+        assert_eq!(flips.len(), 1);
+        assert_eq!(flips[0].coin, "BTC");
+        assert_eq!(flips[0].direction, "long");
+        assert_eq!(flips[0].wallet_count, 2);
+        // Immediate re-call within 15m cooldown must not duplicate!
+        assert!(state.detect_consensus_flips(15, 11_000).is_empty());
     }
 
     #[test]

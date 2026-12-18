@@ -35,6 +35,7 @@ use crate::limits::{self, AI_ASK, AI_GLOBAL};
 use crate::llm::{ChatTurn, LlmProvider};
 use crate::telegram;
 use crate::whale_brief::{build_coin_brief, build_confluence_scan, render_brief_markdown};
+use crate::whale_hyperliquid::{short_wallet, SmartMoneyConsensusFlip};
 use crate::whales::{valid_coin, MAX_WATCHES_PER_OWNER, TELEGRAM_MAX_THRESHOLD, TELEGRAM_MIN_THRESHOLD};
 
 const SCAN_INTERVAL: Duration = Duration::from_secs(60);
@@ -428,6 +429,134 @@ pub(crate) async fn watched_owners_by_coin(pool: &deadpool_postgres::Pool) -> Ha
     out
 }
 
+pub fn format_consensus_flip_alert(flip: &SmartMoneyConsensusFlip, utc_offset: i32) -> String {
+    let icon = if flip.direction == "long" { "🟢" } else { "🔴" };
+    let dir_txt = if flip.direction == "long" { "LONG" } else { "SHORT" };
+    let sample_wallets: Vec<String> = flip.wallets.iter().take(4).map(|w| short_wallet(w)).collect();
+    let more = flip.wallets.len().saturating_sub(sample_wallets.len());
+    let wallet_line = if more > 0 {
+        format!("{} +{more} more", sample_wallets.join(", "))
+    } else {
+        sample_wallets.join(", ")
+    };
+    format!(
+        "{icon} Smart Money Consensus Flip · {} {dir_txt}\n\
+         {} ranked HL wallets (avg score {:.0}) flipped {dir_txt} within 15m\n\
+         Combined delta: ${} · {}\n\
+         Wallets: {wallet_line}",
+        flip.coin,
+        flip.wallet_count,
+        flip.avg_smart_score,
+        format_turnover(flip.total_usd),
+        telegram::stamp(flip.at, utc_offset),
+    )
+}
+
+async fn process_consensus_flips(state: &AppState, watchers: &HashMap<String, Vec<String>>) {
+    let Some(hl) = state.hl_whales.as_ref() else { return };
+    let flips = hl.drain_consensus_flips();
+    if flips.is_empty() {
+        return;
+    }
+    let client_opt = state.work.get().await.ok();
+    for flip in flips {
+        if let Some(client) = client_opt.as_ref() {
+            let wc = flip.wallet_count as i32;
+            if let Err(e) = client
+                .execute(
+                    "INSERT INTO whale_consensus_flip (at, coin, direction, wallet_count, total_usd, avg_smart_score, wallets)
+                     VALUES ($1, $2, $3, $4, $5, $6, $7)",
+                    &[&flip.at, &flip.coin, &flip.direction, &wc, &flip.total_usd, &flip.avg_smart_score, &flip.wallets],
+                )
+                .await
+            {
+                tracing::debug!(error = %e, coin = %flip.coin, "could not persist whale_consensus_flip");
+            }
+        }
+        let Some(notify) = &state.notify else { continue };
+        let mut recipients: std::collections::HashSet<String> = watchers
+            .get(&flip.coin)
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
+        if let Some(client) = client_opt.as_ref() {
+            if let Ok(rows) = client
+                .query(
+                    "SELECT DISTINCT owner FROM whale_wallet_watch WHERE notify = TRUE AND wallet = ANY($1)",
+                    &[&flip.wallets],
+                )
+                .await
+            {
+                for r in rows {
+                    recipients.insert(r.get::<_, String>(0));
+                }
+            }
+        }
+        for own in recipients {
+            let f_clone = flip.clone();
+            notify
+                .send_to_owner(&own, move |offset| format_consensus_flip_alert(&f_clone, offset))
+                .await;
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConsensusFlipsQuery {
+    pub hours: Option<i64>,
+    pub limit: Option<i64>,
+    pub coin: Option<String>,
+}
+
+/// `GET /api/whales/consensus-flips?hours=24&limit=20&coin=`
+pub async fn get_consensus_flips(
+    State(state): State<AppState>,
+    Query(q): Query<ConsensusFlipsQuery>,
+) -> ApiResult<Json<Value>> {
+    let hours = q.hours.unwrap_or(24).clamp(1, 168);
+    let limit = q.limit.unwrap_or(20).clamp(1, 100);
+    let coin_filter = q
+        .coin
+        .as_deref()
+        .map(|s| s.trim().to_ascii_uppercase())
+        .filter(|s| !s.is_empty());
+    if let Some(c) = &coin_filter {
+        if !valid_coin(c) {
+            return Err(ApiError::bad_request("coin must be 1 to 20 uppercase letters/digits"));
+        }
+    }
+    let since = now_ms() - hours * 3_600_000;
+    let client = state.pool.get().await?;
+    let rows = client
+        .query(
+            "SELECT id, at, coin, direction, wallet_count, total_usd, avg_smart_score, wallets
+             FROM whale_consensus_flip
+             WHERE at >= $1 AND ($2::text IS NULL OR coin = $2)
+             ORDER BY at DESC, id DESC
+             LIMIT $3",
+            &[&since, &coin_filter, &limit],
+        )
+        .await?;
+    let flips: Vec<Value> = rows
+        .into_iter()
+        .map(|r| {
+            json!({
+                "id": r.get::<_, i64>(0),
+                "at": r.get::<_, i64>(1),
+                "coin": r.get::<_, String>(2),
+                "direction": r.get::<_, String>(3),
+                "walletCount": r.get::<_, i32>(4),
+                "totalUsd": r.get::<_, f64>(5),
+                "avgSmartScore": r.get::<_, f64>(6),
+                "wallets": r.get::<_, Vec<String>>(7),
+            })
+        })
+        .collect();
+    Ok(Json(json!({ "hours": hours, "flips": flips })))
+}
+
 async fn scan_once(state: &AppState) -> anyhow::Result<()> {
     let mut coins: Vec<String> = state
         .whales
@@ -436,6 +565,7 @@ async fn scan_once(state: &AppState) -> anyhow::Result<()> {
         .filter(|v| !v.is_empty())
         .unwrap_or_else(|| vec!["BTC".into(), "ETH".into(), "SOL".into()]);
     let watchers = watched_owners_by_coin(&state.work).await;
+    process_consensus_flips(state, &watchers).await;
     for c in watchers.keys() {
         if !coins.iter().any(|x| x == c) {
             coins.push(c.clone());
@@ -2750,5 +2880,27 @@ mod tests {
         assert!(ai_txt.contains("AI Paper Trader (paper · shadow_ai_probation"), "{ai_txt}");
         assert!(ai_txt.contains("5 long · 4 short · 12 skip"), "{ai_txt}");
         assert!(ai_txt.contains("ETH SHORT @ 1,460.00"), "{ai_txt}");
+    }
+
+    #[test]
+    fn formats_smart_money_consensus_flip_alert_cleanly() {
+        let flip = SmartMoneyConsensusFlip {
+            at: 1_700_000_000_000,
+            coin: "BTC".into(),
+            direction: "long".into(),
+            wallet_count: 3,
+            total_usd: 9_500_000.0,
+            avg_smart_score: 79.4,
+            wallets: vec![
+                "0x1111111111111111111111111111111111111111".into(),
+                "0x2222222222222222222222222222222222222222".into(),
+                "0x3333333333333333333333333333333333333333".into(),
+            ],
+        };
+        let txt = format_consensus_flip_alert(&flip, 0);
+        assert!(txt.contains("Smart Money Consensus Flip · BTC LONG"), "{txt}");
+        assert!(txt.contains("3 ranked HL wallets (avg score 79)"), "{txt}");
+        assert!(txt.contains("$9.5M"), "{txt}");
+        assert!(txt.contains("0x1111…1111"), "{txt}");
     }
 }

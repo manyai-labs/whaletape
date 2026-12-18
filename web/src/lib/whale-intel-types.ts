@@ -277,6 +277,7 @@ export interface ShadowStrategySummary {
   closedTrades: number;
   winRate: number;
   active: boolean;
+  notifyTelegram: boolean;
   createdAt: number;
   updatedAt: number;
 }
@@ -338,4 +339,15 @@ export interface MultiVenueLeaderboardSnapshot {
   venue: string | null;
   venues: MultiVenueSummary[];
   rows: MultiVenueWalletRow[];
+}
+
+export interface ConsensusFlipRecord {
+  id: number;
+  at: number;
+  coin: string;
+  direction: 'long' | 'short';
+  walletCount: number;
+  totalUsd: number;
+  avgSmartScore: number;
+  wallets: string[];
 }
