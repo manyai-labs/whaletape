@@ -484,6 +484,44 @@ impl LiveExecutor {
         !self.is_killed() && self.cfg.arm_block_reason().is_none()
     }
 
+    pub fn mode(&self) -> ExecMode {
+        self.cfg.mode
+    }
+
+    pub fn max_order_usd(&self) -> f64 {
+        self.cfg.max_order_usd
+    }
+
+    pub fn allows_strategy(&self, source: &str) -> bool {
+        self.cfg.allowlist.contains(&source.trim().to_ascii_lowercase())
+    }
+
+    pub fn arm_block_reason(&self) -> Option<&'static str> {
+        self.cfg.arm_block_reason()
+    }
+
+    /// Release dry-run simulated exposure when a shadow trade closes so dry-run caps stay accurate.
+    /// Strictly a no-op in `Off`, `Testnet`, and `Live` modes.
+    pub fn release_dry_run_position(&self, coin: &str, side: &str, notional_usd: f64) {
+        if self.cfg.mode != ExecMode::DryRun || !notional_usd.is_finite() || notional_usd <= 0.0 {
+            return;
+        }
+        let sym = symbol_for_coin(coin);
+        let delta = if side.eq_ignore_ascii_case("long") || side.eq_ignore_ascii_case("buy") {
+            -notional_usd
+        } else {
+            notional_usd
+        };
+        if let Ok(mut rt) = self.rt.lock() {
+            if let Some(cur) = rt.tracked_positions.get_mut(&sym) {
+                *cur += delta;
+                if cur.abs() < 1.0 {
+                    rt.tracked_positions.remove(&sym);
+                }
+            }
+        }
+    }
+
     /// Immediately engages the emergency kill switch, halting all future order submissions.
     pub fn engage_kill_switch(&self, reason: &str) -> Value {
         let now = now_ms();

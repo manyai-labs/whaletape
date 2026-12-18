@@ -19,11 +19,14 @@ import {
 import {
   createShadowStrategy,
   deleteShadowStrategy,
+  demoteShadowStrategy,
+  fetchShadowPromotion,
   fetchShadowStrategies,
   fetchShadowTrades,
   fetchSmartCohorts,
   fetchSmartLeaderboard,
   patchShadowStrategy,
+  promoteShadowStrategy,
   runWalletBacktest,
   shortWallet,
 } from '../lib/whale-intel-api';
@@ -32,6 +35,7 @@ import type {
   CopyMode,
   CopySizing,
   EquityPoint,
+  ShadowPromotionStatus,
   ShadowStrategySummary,
   ShadowTradeItem,
   SmartCohortPreset,
@@ -194,6 +198,7 @@ export default function WalletBacktestView(props: WalletBacktestViewProps) {
   const [shadowMutating, setShadowMutating] = createSignal<Set<number>>(new Set());
   const [expandedShadow, setExpandedShadow] = createSignal<number | null>(null);
   const [shadowTrades, setShadowTrades] = createSignal<Record<number, ShadowTradeItem[]>>({});
+  const [shadowPromos, setShadowPromos] = createSignal<Record<number, ShadowPromotionStatus>>({});
   const [shadowTradesLoading, setShadowTradesLoading] = createSignal<number | null>(null);
   const [shadowTradesErr, setShadowTradesErr] = createSignal<Record<number, string>>({});
   const [plottedOverlayId, setPlottedOverlayId] = createSignal<string | null>(null);
@@ -209,9 +214,15 @@ export default function WalletBacktestView(props: WalletBacktestViewProps) {
   const loadExpandedShadowTrades = async (id: number) => {
     const seq = ++shadowTradesSeq;
     try {
-      const resp = await fetchShadowTrades(id);
+      const [resp, promo] = await Promise.all([
+        fetchShadowTrades(id),
+        fetchShadowPromotion(id).catch(() => null),
+      ]);
       if (disposed || seq !== shadowTradesSeq) return;
       setShadowTrades((prev) => ({ ...prev, [id]: resp.trades }));
+      if (promo) {
+        setShadowPromos((prev) => ({ ...prev, [id]: promo }));
+      }
       setShadowTradesErr((prev) => {
         if (!(id in prev)) return prev;
         const next = { ...prev };
@@ -221,6 +232,96 @@ export default function WalletBacktestView(props: WalletBacktestViewProps) {
     } catch (e) {
       if (disposed || seq !== shadowTradesSeq) return;
       setShadowTradesErr((prev) => ({ ...prev, [id]: e instanceof Error ? e.message : 'Failed to load shadow trades' }));
+    }
+  };
+
+  const handlePromoteShadow = async (st: ShadowStrategySummary, promo: ShadowPromotionStatus) => {
+    if (shadowMutating().has(st.id)) return;
+    const token = window.prompt('Admin token (TRADOOR_ADMIN_KEY / TRADOOR_DECISION_ADMIN_TOKEN):')?.trim() ?? '';
+    if (!token) return;
+    let confirmPhrase: string | undefined;
+    if (promo.requiresConfirmPhrase) {
+      const typed = window.prompt('LIVE CAPITAL CONFIRMATION — type I_ACCEPT_REAL_LOSSES to continue:')?.trim() ?? '';
+      if (typed !== 'I_ACCEPT_REAL_LOSSES') {
+        toast({ tone: 'warn', title: 'Promotion cancelled', body: 'Confirmation phrase did not match.' });
+        return;
+      }
+      confirmPhrase = typed;
+    }
+    setShadowMutating((prev) => new Set([...prev, st.id]));
+    shadowSeq++;
+    try {
+      const next = await promoteShadowStrategy(
+        st.id,
+        {
+          liveMaxNotionalUsd: promo.liveMaxNotionalUsd,
+          liveDailyLossCapUsd: promo.liveDailyLossCapUsd,
+          confirm: confirmPhrase,
+        },
+        token,
+      );
+      if (disposed) return;
+      shadowSeq++;
+      setShadowPromos((prev) => ({ ...prev, [st.id]: next }));
+      setShadows((prev) =>
+        prev.map((s) =>
+          s.id === st.id
+            ? {
+                ...s,
+                liveEnabled: next.liveEnabled,
+                liveMaxNotionalUsd: next.liveMaxNotionalUsd,
+                liveDailyLossCapUsd: next.liveDailyLossCapUsd,
+                promotedAt: next.promotedAt,
+              }
+            : s,
+        ),
+      );
+      toast({
+        tone: 'info',
+        title: 'Strategy promoted to micro-capital live_exec',
+        body: `${st.name} armed in ${next.serverLiveMode.toUpperCase()} mode (max $${next.liveMaxNotionalUsd}/order).`,
+      });
+    } catch (e) {
+      if (!disposed) {
+        toast({ tone: 'warn', title: 'Promotion rejected', body: e instanceof Error ? e.message : 'Request failed' });
+      }
+    } finally {
+      if (!disposed) {
+        setShadowMutating((prev) => {
+          const next = new Set(prev);
+          next.delete(st.id);
+          return next;
+        });
+      }
+    }
+  };
+
+  const handleDemoteShadow = async (st: ShadowStrategySummary) => {
+    if (shadowMutating().has(st.id)) return;
+    setShadowMutating((prev) => new Set([...prev, st.id]));
+    shadowSeq++;
+    try {
+      await demoteShadowStrategy(st.id);
+      if (disposed) return;
+      shadowSeq++;
+      setShadows((prev) => prev.map((s) => (s.id === st.id ? { ...s, liveEnabled: false } : s)));
+      const refreshed = await fetchShadowPromotion(st.id).catch(() => null);
+      if (!disposed && refreshed) {
+        setShadowPromos((prev) => ({ ...prev, [st.id]: refreshed }));
+      }
+      toast({ tone: 'info', title: 'Demoted to paper shadow', body: `${st.name} live execution disabled.` });
+    } catch (e) {
+      if (!disposed) {
+        toast({ tone: 'warn', title: 'Demote failed', body: e instanceof Error ? e.message : 'Request failed' });
+      }
+    } finally {
+      if (!disposed) {
+        setShadowMutating((prev) => {
+          const next = new Set(prev);
+          next.delete(st.id);
+          return next;
+        });
+      }
     }
   };
 
@@ -1121,8 +1222,15 @@ export default function WalletBacktestView(props: WalletBacktestViewProps) {
                             </button>
                           </td>
                           <td>
-                            <span class="wi-badge" classList={{ bull: st.active, dim: !st.active }}>
-                              {st.active ? 'LIVE' : 'PAUSED'}
+                            <span style={{ display: 'inline-flex', gap: '4px', 'align-items': 'center' }}>
+                              <span class="wi-badge" classList={{ bull: st.active, dim: !st.active }}>
+                                {st.active ? 'LIVE' : 'PAUSED'}
+                              </span>
+                              <Show when={st.liveEnabled}>
+                                <span class="wi-badge warn" title="Opt-in micro-capital live execution enabled">
+                                  EXEC
+                                </span>
+                              </Show>
                             </span>
                           </td>
                           <td class="r">${formatTurnover(st.mtmEquity)}</td>
@@ -1180,6 +1288,89 @@ export default function WalletBacktestView(props: WalletBacktestViewProps) {
                                 fallback={<div class="dim">Loading shadow trades…</div>}
                               >
                                 <Show when={trErr()}>{(err) => <div class="wi-err">{err()}</div>}</Show>
+                                <Show when={shadowPromos()[st.id]}>
+                                  {(promo) => (
+                                    <div
+                                      style={{
+                                        border: '1px solid var(--border)',
+                                        'border-radius': '3px',
+                                        padding: '6px 8px',
+                                        'margin-bottom': '6px',
+                                        background: 'var(--bg-elev)',
+                                      }}
+                                    >
+                                      <div
+                                        style={{
+                                          display: 'flex',
+                                          'justify-content': 'space-between',
+                                          'align-items': 'center',
+                                          gap: '6px',
+                                          'flex-wrap': 'wrap',
+                                          'margin-bottom': '4px',
+                                        }}
+                                      >
+                                        <span style={{ 'font-size': '.64rem', 'font-weight': '600' }}>
+                                          Shadow-to-Live Graduation Bridge · Server:{' '}
+                                          <span
+                                            classList={{
+                                              bull: promo().serverArmed && !promo().serverKilled,
+                                              bear: promo().serverKilled,
+                                              dim: !promo().serverArmed && !promo().serverKilled,
+                                            }}
+                                          >
+                                            {promo().serverKilled ? 'KILLED' : promo().serverLiveMode.toUpperCase()}
+                                          </span>
+                                        </span>
+                                        <span style={{ display: 'inline-flex', gap: '4px', 'align-items': 'center' }}>
+                                          <Show
+                                            when={promo().liveEnabled}
+                                            fallback={
+                                              <button
+                                                class="wi-btn xs"
+                                                classList={{ primary: promo().eligible }}
+                                                disabled={busy() || !promo().eligible}
+                                                title={
+                                                  promo().eligible
+                                                    ? 'All graduation gates passed — click to promote with admin token'
+                                                    : 'Pass all 6 graduation gates and arm server TRADOOR_LIVE_EXEC to promote'
+                                                }
+                                                onClick={() => void handlePromoteShadow(st, promo())}
+                                              >
+                                                Promote (Opt-In)
+                                              </button>
+                                            }
+                                          >
+                                            <span class="dim num" style={{ 'font-size': '.6rem' }}>
+                                              Max ${promo().liveMaxNotionalUsd.toFixed(0)} · Cap -${promo().liveDailyLossCapUsd.toFixed(0)}/d
+                                            </span>
+                                            <button
+                                              class="wi-btn xs"
+                                              disabled={busy()}
+                                              onClick={() => void handleDemoteShadow(st)}
+                                            >
+                                              Demote
+                                            </button>
+                                          </Show>
+                                        </span>
+                                      </div>
+                                      <div style={{ display: 'flex', 'flex-wrap': 'wrap', gap: '4px' }}>
+                                        <For each={promo().gates}>
+                                          {(g) => (
+                                            <span
+                                              class="wi-pill"
+                                              style={{ 'font-size': '.6rem' }}
+                                              title={g.detail}
+                                            >
+                                              <span classList={{ bull: g.passed, dim: !g.passed }}>
+                                                {g.passed ? '✓' : '○'} {g.label}
+                                              </span>
+                                            </span>
+                                          )}
+                                        </For>
+                                      </div>
+                                    </div>
+                                  )}
+                                </Show>
                                 <Show
                                   when={trades().length > 0}
                                   fallback={

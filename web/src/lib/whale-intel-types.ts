@@ -311,8 +311,35 @@ export interface ShadowStrategySummary {
   cohortCoin?: string | null;
   rebalanceHours?: number;
   lastRebalancedAt?: number;
+  liveEnabled?: boolean;
+  liveMaxNotionalUsd?: number;
+  liveDailyLossCapUsd?: number;
+  promotedAt?: number | null;
   createdAt: number;
   updatedAt: number;
+}
+
+export interface PromotionGateItem {
+  id: string;
+  label: string;
+  passed: boolean;
+  detail: string;
+}
+
+export interface ShadowPromotionStatus {
+  strategyId: number;
+  eligible: boolean;
+  strategyGatesPassed: boolean;
+  liveEnabled: boolean;
+  liveMaxNotionalUsd: number;
+  liveDailyLossCapUsd: number;
+  promotedAt: number | null;
+  serverLiveMode: 'off' | 'dry_run' | 'testnet' | 'live';
+  serverArmed: boolean;
+  serverKilled: boolean;
+  serverMaxOrderUsd: number;
+  requiresConfirmPhrase: boolean;
+  gates: PromotionGateItem[];
 }
 
 export interface ShadowStrategiesResponse {

@@ -1,8 +1,9 @@
 /** Lazy-only API client for Whale Intelligence: Smart Money Leaderboard, Wallet Profiles,
  *  Per-Wallet Telegram Watches, and Wallet-Follow Copy-Trade Backtester. */
 
-import { catalog, json as apiJson } from './api';
+import { ApiError, catalog, json as apiJson } from './api';
 import { isMarket } from './markets';
+import { authHeaders } from './owner';
 import { canonicalCoin } from './whale-coin';
 import type {
   ConsensusFlipRecord,
@@ -10,6 +11,7 @@ import type {
   LeaderboardSort,
   LeaderboardWindow,
   MultiVenueLeaderboardSnapshot,
+  ShadowPromotionStatus,
   ShadowStrategiesResponse,
   ShadowStrategySummary,
   ShadowTradeItem,
@@ -175,6 +177,47 @@ export function deleteShadowStrategy(id: number): Promise<{ id: number; removed:
 
 export function fetchShadowTrades(id: number): Promise<{ strategyId: number; trades: ShadowTradeItem[] }> {
   return apiJson<{ strategyId: number; trades: ShadowTradeItem[] }>(`/api/whales/shadow-strategies/${id}/trades`);
+}
+
+export function fetchShadowPromotion(id: number): Promise<ShadowPromotionStatus> {
+  return apiJson<ShadowPromotionStatus>(`/api/whales/shadow-strategies/${id}/promotion`);
+}
+
+export async function promoteShadowStrategy(
+  id: number,
+  body: {
+    liveMaxNotionalUsd?: number;
+    liveDailyLossCapUsd?: number;
+    confirm?: string;
+    allowDryRunPreview?: boolean;
+  },
+  adminToken?: string,
+): Promise<ShadowPromotionStatus> {
+  const headers: Record<string, string> = {
+    ...authHeaders(),
+    'content-type': 'application/json',
+  };
+  if (adminToken?.trim()) {
+    headers['x-tradoor-admin'] = adminToken.trim();
+  }
+  const res = await fetch(`/api/whales/shadow-strategies/${id}/promote`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify(body),
+  });
+  const text = await res.text();
+  const parsed = text ? (JSON.parse(text) as ShadowPromotionStatus & { error?: string }) : null;
+  if (!res.ok || !parsed) {
+    throw new ApiError(res.status, typeof parsed?.error === 'string' ? parsed.error : `request failed (${res.status})`);
+  }
+  return parsed;
+}
+
+export function demoteShadowStrategy(id: number): Promise<{ id: number; liveEnabled: boolean; demoted: boolean }> {
+  return apiJson<{ id: number; liveEnabled: boolean; demoted: boolean }>(`/api/whales/shadow-strategies/${id}/demote`, {
+    method: 'POST',
+    body: {},
+  });
 }
 
 export function fetchMultiVenueLeaderboard(opts: {
