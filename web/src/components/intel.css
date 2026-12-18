@@ -687,3 +687,49 @@ button.wi-kpi:focus-visible {
   width: 100%;
   height: 96px;
 }
+
+.liq-ladder {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.liq-row {
+  position: relative;
+  display: grid;
+  grid-template-columns: 42px 84px 56px 72px 1fr;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 6px;
+  border: 1px solid color-mix(in oklab, var(--border) 60%, transparent);
+  border-radius: 3px;
+  overflow: hidden;
+  font-size: .64rem;
+}
+
+.liq-row-bar {
+  position: absolute;
+  inset: 0 auto 0 0;
+  pointer-events: none;
+  opacity: .16;
+}
+
+.liq-row.bid .liq-row-bar {
+  background: var(--bull);
+}
+
+.liq-row.ask .liq-row-bar {
+  background: var(--bear);
+}
+
+.liq-mid {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 3px 8px;
+  border-radius: 3px;
+  background: var(--surface-2);
+  border: 1px dashed var(--border);
+  font-size: .63rem;
+  font-weight: 700;
+}

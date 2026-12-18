@@ -450,3 +450,26 @@ export interface ConsensusFlipRecord {
   avgSmartScore: number;
   wallets: string[];
 }
+
+export interface LiquidityMagnetLevel {
+  side: 'bid' | 'ask';
+  price: number;
+  distancePct: number;
+  totalUsd: number;
+  venues: string[];
+  sources: number;
+  topNote: string;
+}
+
+export interface LiquidityMagnetMap {
+  now: number;
+  coin: string;
+  midPrice: number | null;
+  bidTotalUsd: number;
+  askTotalUsd: number;
+  imbalancePct: number;
+  nearestAskMagnet: LiquidityMagnetLevel | null;
+  nearestBidMagnet: LiquidityMagnetLevel | null;
+  asks: LiquidityMagnetLevel[];
+  bids: LiquidityMagnetLevel[];
+}

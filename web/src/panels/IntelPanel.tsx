@@ -29,12 +29,13 @@ import { hlOrderTag } from '../lib/whale-detector';
 import {
   deleteWalletWatch,
   fetchConsensusFlips,
+  fetchLiquidityMagnetMap,
   fetchWalletWatches,
   resolveCoinMarket,
   saveWalletWatch,
   shortWallet,
 } from '../lib/whale-intel-api';
-import type { ConsensusFlipRecord, WalletWatchesState } from '../lib/whale-intel-types';
+import type { ConsensusFlipRecord, LiquidityMagnetMap, WalletWatchesState } from '../lib/whale-intel-types';
 import {
   fetchConfluenceAlerts,
   fetchWhalePositions,
@@ -102,6 +103,7 @@ export default function IntelPanel(props: { panel: IntelPanelState }) {
 
   const [hlSnap, setHlSnap] = createSignal<HlWhaleSnapshot | null>(null);
   const [signalsSnap, setSignalsSnap] = createSignal<WhaleSignalsSnapshot | null>(null);
+  const [liqMap, setLiqMap] = createSignal<LiquidityMagnetMap | null>(null);
   const [walletWatches, setWalletWatches] = createSignal<WalletWatchesState | null>(null);
   const [coinWatches, setCoinWatches] = createSignal<WhaleWatchesState | null>(null);
   const [recentAlerts, setRecentAlerts] = createSignal<ConfluenceAlertRecord[]>([]);
@@ -148,6 +150,13 @@ export default function IntelPanel(props: { panel: IntelPanelState }) {
             if (alive && s && Array.isArray(s.slicers) && Array.isArray(s.walls)) setSignalsSnap(s);
           })
           .catch(() => {});
+        if (activeTab() === 'liquidity') {
+          void fetchLiquidityMagnetMap(c)
+            .then((m) => {
+              if (alive && m && Array.isArray(m.asks) && Array.isArray(m.bids)) setLiqMap(m);
+            })
+            .catch(() => {});
+        }
       }
     };
     load();
@@ -766,9 +775,104 @@ export default function IntelPanel(props: { panel: IntelPanelState }) {
                 </button>
               </div>
               <div class="dim" style={{ 'font-size': '.67rem', 'line-height': '1.45' }}>
-                Orderbook Heatmap renders live resting liquidity bands, wall migrations, and absorbed depth directly behind the linked {coin()} chart alongside Binance L2 walls and Hyperliquid resting whale orders below.
+                Orderbook Heatmap renders live resting liquidity bands, wall migrations, and absorbed depth directly behind the linked {coin()} chart alongside the cross-exchange Liquidity Magnet Ladder below.
               </div>
             </div>
+
+            <Show when={liqMap()}>
+              {(lm) => {
+                const maxUsd = createMemo(() => {
+                  let mx = 1;
+                  for (const x of [...lm().asks, ...lm().bids]) {
+                    if (x.totalUsd > mx) mx = x.totalUsd;
+                  }
+                  return mx;
+                });
+                const totRest = () => lm().bidTotalUsd + lm().askTotalUsd;
+                const bidPct = () => (totRest() > 0 ? (lm().bidTotalUsd / totRest()) * 100 : 50);
+                return (
+                  <div class="wi-card">
+                    <div class="wi-card-head">
+                      <span>Cross-Exchange Liquidity Magnet Ladder ({lm().coin})</span>
+                      <span class="num" classList={{ bull: lm().imbalancePct > 0, bear: lm().imbalancePct < 0 }}>
+                        Imbalance {lm().imbalancePct >= 0 ? '+' : ''}
+                        {lm().imbalancePct.toFixed(1)}%
+                      </span>
+                    </div>
+                    <div class="wi-bar num" style={{ 'justify-content': 'space-between', 'font-size': '.63rem' }}>
+                      <span style={{ display: 'inline-flex', 'align-items': 'center', gap: '6px' }}>
+                        <strong class="bull">Bid ${formatTurnover(lm().bidTotalUsd)}</strong>
+                        <span class="wi-exp-bar" style={{ width: '96px' }}>
+                          <span class="buy" style={{ width: `${bidPct().toFixed(1)}%` }} />
+                          <span class="sell" style={{ width: `${(100 - bidPct()).toFixed(1)}%` }} />
+                        </span>
+                        <strong class="bear">Ask ${formatTurnover(lm().askTotalUsd)}</strong>
+                      </span>
+                      <span class="muted">
+                        <Show when={lm().nearestAskMagnet}>
+                          {(a) => (
+                            <span>
+                              Near Ask: <strong class="bear">{formatPrice(a().price, priceDecimals(a().price))}</strong> (${formatTurnover(a().totalUsd)}, +{a().distancePct.toFixed(2)}%)
+                            </span>
+                          )}
+                        </Show>
+                        <Show when={lm().nearestAskMagnet && lm().nearestBidMagnet}>{' · '}</Show>
+                        <Show when={lm().nearestBidMagnet}>
+                          {(b) => (
+                            <span>
+                              Near Bid: <strong class="bull">{formatPrice(b().price, priceDecimals(b().price))}</strong> (${formatTurnover(b().totalUsd)}, {b().distancePct.toFixed(2)}%)
+                            </span>
+                          )}
+                        </Show>
+                      </span>
+                    </div>
+                    <Show
+                      when={lm().asks.length > 0 || lm().bids.length > 0}
+                      fallback={<div class="wi-empty">Aggregating resting L2 walls &amp; Hyperliquid whale orders for {lm().coin}…</div>}
+                    >
+                      <div class="liq-ladder num">
+                        <For each={[...lm().asks].reverse()}>
+                          {(lvl) => (
+                            <div class="liq-row ask" style={{ cursor: 'pointer' }} onClick={() => jumpToCoin(lm().coin)}>
+                              <div class="liq-row-bar" style={{ width: `${Math.min(100, (lvl.totalUsd / maxUsd()) * 100).toFixed(1)}%` }} />
+                              <strong class="bear">ASK</strong>
+                              <span>{formatPrice(lvl.price, priceDecimals(lvl.price))}</span>
+                              <span class="muted">+{lvl.distancePct.toFixed(2)}%</span>
+                              <strong>${formatTurnover(lvl.totalUsd)}</strong>
+                              <span class="muted" style={{ overflow: 'hidden', 'text-overflow': 'ellipsis', 'white-space': 'nowrap' }}>
+                                {lvl.venues.join(' + ')} · {lvl.topNote}
+                              </span>
+                            </div>
+                          )}
+                        </For>
+                        <Show when={lm().midPrice}>
+                          {(mid) => (
+                            <div class="liq-mid">
+                              <span>MID {lm().coin}</span>
+                              <span>{formatPrice(mid(), priceDecimals(mid()))}</span>
+                            </div>
+                          )}
+                        </Show>
+                        <For each={lm().bids}>
+                          {(lvl) => (
+                            <div class="liq-row bid" style={{ cursor: 'pointer' }} onClick={() => jumpToCoin(lm().coin)}>
+                              <div class="liq-row-bar" style={{ width: `${Math.min(100, (lvl.totalUsd / maxUsd()) * 100).toFixed(1)}%` }} />
+                              <strong class="bull">BID</strong>
+                              <span>{formatPrice(lvl.price, priceDecimals(lvl.price))}</span>
+                              <span class="muted">{lvl.distancePct.toFixed(2)}%</span>
+                              <strong>${formatTurnover(lvl.totalUsd)}</strong>
+                              <span class="muted" style={{ overflow: 'hidden', 'text-overflow': 'ellipsis', 'white-space': 'nowrap' }}>
+                                {lvl.venues.join(' + ')} · {lvl.topNote}
+                              </span>
+                            </div>
+                          )}
+                        </For>
+                      </div>
+                    </Show>
+                  </div>
+                );
+              }}
+            </Show>
 
             <div class="wi-two-col">
               <div class="wi-card">

@@ -230,6 +230,7 @@ pub fn router(state: AppState, data_dir: PathBuf, web_dir: Option<PathBuf>) -> R
         .route("/whales", get(whales::list))
         .route("/whales/live", get(whales::live))
         .route("/whales/signals", get(whales::signals))
+        .route("/whales/liquidity-map", get(whales::liquidity_map))
         .route("/whales/context", get(whales::context))
         .route("/whales/series/nlns", get(whales::series_nlns))
         .route("/whales/series/depth", get(whales::series_depth))

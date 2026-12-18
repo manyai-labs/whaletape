@@ -1415,6 +1415,16 @@ pub fn mcp_tools_schema() -> Value {
                     "address": { "type": "string", "description": "Wallet address (0x... for GMX, lighter#<id> for Lighter, Solana base58 pubkey for Drift)." }
                 }
             }
+        },
+        {
+            "name": "get_liquidity_magnet_map",
+            "description": "Get the Cross-Exchange Aggregated Liquidity Magnet Ladder for a coin combining Binance L2 walls and Hyperliquid resting whale orders into 15bp clusters with distance % from mid, nearest bid/ask magnets, and resting liquidity imbalance.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "coin": { "type": "string", "description": "Base asset ticker such as BTC, ETH, SOL (default BTC)." }
+                }
+            }
         }
     ])
 }
@@ -1740,6 +1750,11 @@ async fn call_mcp_tool(state: &AppState, headers: &HeaderMap, name: &str, args: 
                 .map_err(|ApiError(_, msg)| msg)?;
             Ok((serde_json::to_string_pretty(&res).unwrap_or_default(), res))
         }
+        "get_liquidity_magnet_map" => {
+            let coin = parse_coin_arg(args, true)?.unwrap();
+            let res = crate::whales::build_liquidity_map_for_state(state, &coin);
+            Ok((serde_json::to_string_pretty(&res).unwrap_or_default(), res))
+        }
         other => Err(format!("unknown MCP tool: {other}")),
     }
 }
@@ -1980,11 +1995,12 @@ mod tests {
     fn brief_markdown_and_mcp_tool_schema_are_well_formed() {
         let tools = mcp_tools_schema();
         let arr = tools.as_array().expect("tools schema array");
-        assert_eq!(arr.len(), 18);
+        assert_eq!(arr.len(), 19);
         for name in [
             "get_market_brief",
             "scan_confluence",
             "get_funding_and_liq_map",
+            "get_liquidity_magnet_map",
             "get_smart_money_leaderboard",
             "get_smart_money_cohorts",
             "get_consensus_flips",
