@@ -242,6 +242,8 @@ export interface WalletBacktestReport {
 
 export interface WalletBacktestApiResponse {
   wallets: string[];
+  cohort?: string | null;
+  cohortName?: string | null;
   days: number;
   fromMs: number;
   toMs: number;
@@ -250,6 +252,33 @@ export interface WalletBacktestApiResponse {
   result: WalletBacktestReport;
   series?: WalletFillSeries[];
   candles?: Record<string, CandleTuple[]>;
+}
+
+export interface SmartCohortWallet {
+  wallet: string;
+  displayName: string | null;
+  smartScore: number;
+  accountValue: number;
+  monthPnl: number;
+  monthRoi: number;
+  positionUsd?: number;
+}
+
+export interface SmartCohortPreset {
+  id: 'top_score_5' | 'top_pnl_5' | 'top_roi_5' | 'top_coin_5' | 'inverse_crowded_5';
+  name: string;
+  description: string;
+  recommendedMode: CopyMode;
+  recommendedConsensus: number;
+  coin?: string;
+  wallets: SmartCohortWallet[];
+}
+
+export interface SmartCohortsResponse {
+  updatedAt: number;
+  totalIndexed: number;
+  coin: string;
+  cohorts: SmartCohortPreset[];
 }
 
 export interface ShadowStrategySummary {
@@ -278,6 +307,10 @@ export interface ShadowStrategySummary {
   winRate: number;
   active: boolean;
   notifyTelegram: boolean;
+  cohort?: string | null;
+  cohortCoin?: string | null;
+  rebalanceHours?: number;
+  lastRebalancedAt?: number;
   createdAt: number;
   updatedAt: number;
 }

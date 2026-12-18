@@ -263,6 +263,7 @@ pub fn router(state: AppState, data_dir: PathBuf, web_dir: Option<PathBuf>) -> R
         .route("/whales/positions", get(whale_positions))
         .route("/whales/leaderboard", get(whale_leaderboard))
         .route("/whales/leaderboard/multi", get(whale_leaderboard_multi))
+        .route("/whales/cohorts", get(whale_cohorts))
         .route("/whales/wallets/dex/{venue}/{address}", get(whale_dex_intel::get_dex_wallet_profile))
         .route("/whales/wallets/{address}", get(whale_wallet_profile))
         .route("/whales/wallets/{address}/fills", get(whale_wallet_backtest::get_wallet_fills))
@@ -433,6 +434,23 @@ async fn whale_leaderboard(
         return Ok(Json(json!({ "updatedAt": 0, "totalIndexed": 0, "window": window, "sort": sort, "rows": [] })));
     };
     Ok(Json(hl.leaderboard_snapshot(window, sort, min_av, limit, q.q.as_deref())))
+}
+
+/// `GET /api/whales/cohorts?coin=BTC` — Dynamic Smart Money index cohorts (`top_score_5`, `top_pnl_5`,
+/// `top_roi_5`, `top_coin_5`, `inverse_crowded_5`).
+async fn whale_cohorts(
+    State(state): State<AppState>,
+    Query(q): Query<PositionsQuery>,
+) -> Json<serde_json::Value> {
+    let Some(hl) = state.hl_whales.as_ref() else {
+        return Json(json!({
+            "updatedAt": 0,
+            "totalIndexed": 0,
+            "coin": q.coin.unwrap_or_else(|| "BTC".into()),
+            "cohorts": [],
+        }));
+    };
+    Json(hl.list_cohorts(q.coin.as_deref()))
 }
 
 #[derive(serde::Deserialize)]

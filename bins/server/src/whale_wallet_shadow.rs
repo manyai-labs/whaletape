@@ -19,7 +19,7 @@ use tradoor_store::now_ms;
 
 use crate::api::{owner, ApiError, ApiResult, AppState};
 use crate::telegram;
-use crate::whale_hyperliquid::{canonical_coin, normalize_wallet};
+use crate::whale_hyperliquid::{canonical_cohort_id, canonical_coin, normalize_wallet};
 use crate::whale_wallet_watch::sanitize_watch_label;
 
 pub const MAX_SHADOW_STRATEGIES_PER_OWNER: i64 = 5;
@@ -65,6 +65,10 @@ pub struct ShadowStrategyRow {
     pub equity: f64,
     pub active: bool,
     pub notify_telegram: bool,
+    pub cohort: Option<String>,
+    pub cohort_coin: Option<String>,
+    pub rebalance_hours: i32,
+    pub last_rebalanced_at: i64,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -296,6 +300,21 @@ fn suppresses_same_dir_reentry(exit_reason: &str) -> bool {
     matches!(exit_reason, "stop_loss" | "take_profit" | "liquidation")
 }
 
+/// Returns true when a cohort-backed shadow strategy is due for periodic wallet re-resolution.
+pub fn should_rebalance_cohort(
+    cohort: Option<&str>,
+    rebalance_hours: i32,
+    last_rebalanced_at: i64,
+    now: i64,
+) -> bool {
+    let Some(cid) = cohort.and_then(canonical_cohort_id) else {
+        return false;
+    };
+    let _ = cid;
+    let interval_ms = i64::from(rebalance_hours.clamp(1, 168)) * 3_600_000;
+    last_rebalanced_at <= 0 || now.saturating_sub(last_rebalanced_at) >= interval_ms
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn format_shadow_open_alert(
     strat_name: &str,
@@ -410,7 +429,8 @@ async fn load_strategies_sql(
             client
                 .query(
                     "SELECT id, owner, name, wallets, mode, sizing, size_value, leverage, slippage_bps, fee_bps,
-                            stop_loss_pct, take_profit_pct, coins, min_consensus, initial_capital, equity, active, notify_telegram, created_at, updated_at
+                            stop_loss_pct, take_profit_pct, coins, min_consensus, initial_capital, equity, active, notify_telegram,
+                            cohort, cohort_coin, rebalance_hours, last_rebalanced_at, created_at, updated_at
                      FROM whale_shadow_strategy
                      WHERE owner = $1
                      ORDER BY updated_at DESC",
@@ -422,7 +442,8 @@ async fn load_strategies_sql(
             client
                 .query(
                     "SELECT id, owner, name, wallets, mode, sizing, size_value, leverage, slippage_bps, fee_bps,
-                            stop_loss_pct, take_profit_pct, coins, min_consensus, initial_capital, equity, active, notify_telegram, created_at, updated_at
+                            stop_loss_pct, take_profit_pct, coins, min_consensus, initial_capital, equity, active, notify_telegram,
+                            cohort, cohort_coin, rebalance_hours, last_rebalanced_at, created_at, updated_at
                      FROM whale_shadow_strategy
                      WHERE active = TRUE
                      ORDER BY updated_at DESC
@@ -435,7 +456,8 @@ async fn load_strategies_sql(
             client
                 .query(
                     "SELECT id, owner, name, wallets, mode, sizing, size_value, leverage, slippage_bps, fee_bps,
-                            stop_loss_pct, take_profit_pct, coins, min_consensus, initial_capital, equity, active, notify_telegram, created_at, updated_at
+                            stop_loss_pct, take_profit_pct, coins, min_consensus, initial_capital, equity, active, notify_telegram,
+                            cohort, cohort_coin, rebalance_hours, last_rebalanced_at, created_at, updated_at
                      FROM whale_shadow_strategy
                      ORDER BY updated_at DESC
                      LIMIT 200",
@@ -465,8 +487,12 @@ async fn load_strategies_sql(
             equity: r.get(15),
             active: r.get(16),
             notify_telegram: r.get(17),
-            created_at: r.get(18),
-            updated_at: r.get(19),
+            cohort: r.get(18),
+            cohort_coin: r.get(19),
+            rebalance_hours: r.get(20),
+            last_rebalanced_at: r.get(21),
+            created_at: r.get(22),
+            updated_at: r.get(23),
         })
         .collect())
 }
@@ -602,9 +628,77 @@ async fn evaluate_once(
     let Some(hl) = state.hl_whales.as_ref() else {
         return Ok(());
     };
+    let now = now_ms();
     let (strategies, all_wallets) = {
         let _guard = pin_sync_lock().lock().await;
-        let strategies = load_strategies_sql(&state.work, None, true).await?;
+        let mut strategies = load_strategies_sql(&state.work, None, true).await?;
+        // Auto-rebalance dynamic Smart Money cohort baskets when due.
+        if let Ok(rebal_client) = state.work.get().await {
+            for idx in 0..strategies.len() {
+                let (sid, cid_opt, coin_opt, rebal_h, last_rebal, cur_min_c) = {
+                    let s = &strategies[idx];
+                    (
+                        s.id,
+                        s.cohort.clone(),
+                        s.cohort_coin.clone(),
+                        s.rebalance_hours,
+                        s.last_rebalanced_at,
+                        s.min_consensus,
+                    )
+                };
+                if !should_rebalance_cohort(cid_opt.as_deref(), rebal_h, last_rebal, now) {
+                    continue;
+                }
+                let Some(cid) = cid_opt.as_deref() else { continue };
+                let Some(def) = hl.resolve_cohort(cid, coin_opt.as_deref()) else { continue };
+                let next_wallets: Vec<String> = def
+                    .wallets
+                    .into_iter()
+                    .take(MAX_SHADOW_WALLETS)
+                    .map(|w| w.wallet)
+                    .collect();
+                if next_wallets.is_empty() {
+                    continue;
+                }
+                // Check global active pin budget before updating wallets.
+                let mut projected: HashSet<String> = strategies
+                    .iter()
+                    .filter(|other| other.id != sid)
+                    .flat_map(|other| other.wallets.iter().cloned())
+                    .collect();
+                for w in &next_wallets {
+                    projected.insert(w.clone());
+                }
+                if projected.len() > MAX_GLOBAL_SHADOW_WALLETS {
+                    tracing::debug!(strategy_id = sid, cohort = %cid, "skipping cohort rebalance: global wallet pool full");
+                    continue;
+                }
+                let next_min_c = cur_min_c.clamp(1, next_wallets.len() as i32);
+                if rebal_client
+                    .execute(
+                        "UPDATE whale_shadow_strategy
+                         SET wallets = $2, min_consensus = $3, last_rebalanced_at = $4, updated_at = $4
+                         WHERE id = $1 AND active = TRUE",
+                        &[&sid, &next_wallets, &next_min_c, &now],
+                    )
+                    .await
+                    .is_ok()
+                {
+                    let s = &mut strategies[idx];
+                    if s.wallets != next_wallets {
+                        tracing::info!(
+                            strategy_id = sid,
+                            cohort = %cid,
+                            wallets = next_wallets.len(),
+                            "rebalanced dynamic Smart Money cohort shadow basket"
+                        );
+                    }
+                    s.wallets = next_wallets;
+                    s.min_consensus = next_min_c;
+                    s.last_rebalanced_at = now;
+                }
+            }
+        }
         let all_wallets = collect_prioritized_shadow_wallets(&state.work, &strategies).await;
         hl.set_shadow_wallets(all_wallets.clone());
         (strategies, all_wallets)
@@ -622,8 +716,6 @@ async fn evaluate_once(
     for t in open_trades {
         open_by_strat.entry(t.strategy_id).or_default().push(t);
     }
-
-    let now = now_ms();
     // On-demand `allMids` fallback fetched at most once per tick if any open shadow trade lacks a fresh HL mark.
     let needs_mids = open_by_strat
         .values()
@@ -967,6 +1059,10 @@ fn build_strategy_summary(
         "winRate": win_rate,
         "active": strat.active,
         "notifyTelegram": strat.notify_telegram,
+        "cohort": strat.cohort,
+        "cohortCoin": strat.cohort_coin,
+        "rebalanceHours": strat.rebalance_hours,
+        "lastRebalancedAt": strat.last_rebalanced_at,
         "createdAt": strat.created_at,
         "updatedAt": strat.updated_at,
     })
@@ -1037,6 +1133,7 @@ pub async fn list_shadow_strategies(
 #[serde(rename_all = "camelCase")]
 pub struct CreateShadowRequest {
     pub name: Option<String>,
+    #[serde(default)]
     pub wallets: Vec<String>,
     pub mode: Option<String>,
     pub sizing: Option<String>,
@@ -1051,6 +1148,9 @@ pub struct CreateShadowRequest {
     pub min_consensus: Option<i32>,
     pub initial_capital: Option<f64>,
     pub notify_telegram: Option<bool>,
+    pub cohort: Option<String>,
+    pub cohort_coin: Option<String>,
+    pub rebalance_hours: Option<i32>,
 }
 
 /// `POST /api/whales/shadow-strategies`
@@ -1067,14 +1167,57 @@ pub async fn create_shadow_strategy(
             "too many shadow strategy requests; wait a moment".into(),
         ));
     }
-    if req.wallets.is_empty() || req.wallets.len() > MAX_SHADOW_WALLETS {
+    let cohort: Option<String> = match req.cohort.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => {
+            let Some(cid) = canonical_cohort_id(raw) else {
+                return Err(ApiError::bad_request(format!(
+                    "unknown cohort '{raw}' (expected top_score_5, top_pnl_5, top_roi_5, top_coin_5, or inverse_crowded_5)"
+                )));
+            };
+            Some(cid.to_string())
+        }
+        None => None,
+    };
+    let cohort_coin: Option<String> = req
+        .cohort_coin
+        .as_deref()
+        .map(canonical_coin)
+        .filter(|c| !c.is_empty());
+    let rebalance_hours: i32 = req.rebalance_hours.unwrap_or(24).clamp(1, 168);
+
+    let mut raw_wallets = req.wallets.clone();
+    let mut default_cohort_name: Option<String> = None;
+    if let Some(cid) = cohort.as_deref() {
+        if raw_wallets.is_empty() {
+            let Some(hl) = state.hl_whales.as_ref() else {
+                return Err(ApiError(StatusCode::SERVICE_UNAVAILABLE, "Hyperliquid whale service unavailable".into()));
+            };
+            let Some(def) = hl.resolve_cohort(cid, cohort_coin.as_deref()) else {
+                return Err(ApiError::bad_request("cohort could not be resolved"));
+            };
+            default_cohort_name = Some(def.name);
+            raw_wallets = def
+                .wallets
+                .into_iter()
+                .take(MAX_SHADOW_WALLETS)
+                .map(|w| w.wallet)
+                .collect();
+            if raw_wallets.is_empty() {
+                return Err(ApiError(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "Smart Money leaderboard is still warming up; try again in a moment".into(),
+                ));
+            }
+        }
+    }
+    if raw_wallets.is_empty() || raw_wallets.len() > MAX_SHADOW_WALLETS {
         return Err(ApiError::bad_request(format!(
-            "provide between 1 and {MAX_SHADOW_WALLETS} 0x wallet addresses"
+            "provide between 1 and {MAX_SHADOW_WALLETS} 0x wallet addresses (or a dynamic cohort preset)"
         )));
     }
     let mut wallets: Vec<String> = Vec::new();
     let mut seen = HashSet::new();
-    for raw in &req.wallets {
+    for raw in &raw_wallets {
         let Some(addr) = normalize_wallet(raw) else {
             return Err(ApiError::bad_request(format!("invalid 0x wallet: {raw}")));
         };
@@ -1086,6 +1229,7 @@ pub async fn create_shadow_strategy(
         .name
         .as_deref()
         .and_then(sanitize_watch_label)
+        .or(default_cohort_name)
         .unwrap_or_else(|| format!("Wallet Basket ({})", wallets.len()));
     let mode = match req.mode.as_deref().map(str::trim) {
         None | Some("") | Some("mirror") | Some("MIRROR") => "mirror".to_string(),
@@ -1187,12 +1331,14 @@ pub async fn create_shadow_strategy(
             format!("live shadow wallet polling pool is full ({MAX_GLOBAL_SHADOW_WALLETS} max active unique wallets)"),
         ));
     }
+    let last_rebalanced_at = if cohort.is_some() { now } else { 0 };
     let row = tx
         .query_one(
             "INSERT INTO whale_shadow_strategy
              (owner, name, wallets, mode, sizing, size_value, leverage, slippage_bps, fee_bps,
-              stop_loss_pct, take_profit_pct, coins, min_consensus, initial_capital, equity, active, notify_telegram, created_at, updated_at)
-             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$14,TRUE,$15,$16,$16)
+              stop_loss_pct, take_profit_pct, coins, min_consensus, initial_capital, equity, active, notify_telegram,
+              cohort, cohort_coin, rebalance_hours, last_rebalanced_at, created_at, updated_at)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$14,TRUE,$15,$16,$17,$18,$19,$20,$20)
              RETURNING id",
             &[
                 &own,
@@ -1210,6 +1356,10 @@ pub async fn create_shadow_strategy(
                 &min_consensus,
                 &initial_capital,
                 &notify_telegram,
+                &cohort,
+                &cohort_coin,
+                &rebalance_hours,
+                &last_rebalanced_at,
                 &now,
             ],
         )
@@ -1237,6 +1387,10 @@ pub async fn create_shadow_strategy(
         equity: initial_capital,
         active: true,
         notify_telegram,
+        cohort,
+        cohort_coin,
+        rebalance_hours,
+        last_rebalanced_at,
         created_at: now,
         updated_at: now,
     };
@@ -1487,5 +1641,15 @@ mod tests {
         assert!(close_txt.contains("✅ Shadow Trade Closed · Top 5 Smart"), "{close_txt}");
         assert!(close_txt.contains("(take profit)"), "{close_txt}");
         assert!(close_txt.contains("+1.86R"), "{close_txt}");
+    }
+
+    #[test]
+    fn cohort_rebalance_schedule_respects_interval_and_custom_baskets() {
+        let now = 1_700_000_000_000i64;
+        assert!(!should_rebalance_cohort(None, 24, 0, now));
+        assert!(!should_rebalance_cohort(Some("invalid_cohort"), 24, 0, now));
+        assert!(should_rebalance_cohort(Some("top_score_5"), 24, 0, now));
+        assert!(!should_rebalance_cohort(Some("top_score_5"), 24, now - 12 * 3_600_000, now));
+        assert!(should_rebalance_cohort(Some("top_score_5"), 24, now - 24 * 3_600_000, now));
     }
 }

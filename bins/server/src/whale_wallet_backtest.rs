@@ -18,7 +18,7 @@ use tradoor_store::now_ms;
 use crate::api::{ApiError, ApiResult, AppState};
 use crate::dns::Doh;
 use crate::limits;
-use crate::whale_hyperliquid::{canonical_coin, normalize_wallet};
+use crate::whale_hyperliquid::{canonical_cohort_id, canonical_coin, normalize_wallet};
 
 const HL_INFO_URL: &str = "https://api.hyperliquid.xyz/info";
 const HTTP_TIMEOUT: Duration = Duration::from_secs(12);
@@ -1310,7 +1310,12 @@ pub async fn get_wallet_fills(
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BacktestRequest {
+    #[serde(default)]
     pub wallets: Vec<String>,
+    #[serde(default)]
+    pub cohort: Option<String>,
+    #[serde(default)]
+    pub cohort_coin: Option<String>,
     pub days: Option<u32>,
     #[serde(default)]
     pub config: BacktestConfig,
@@ -1337,14 +1342,46 @@ pub async fn post_wallet_backtest(
             "too many backtest requests; wait a moment".into(),
         ));
     }
-    if req.wallets.is_empty() || req.wallets.len() > MAX_WALLETS_PER_BACKTEST {
+    let mut resolved_cohort_id: Option<String> = None;
+    let mut resolved_cohort_name: Option<String> = None;
+    let mut raw_wallets = req.wallets.clone();
+    if let Some(raw_cid) = req.cohort.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let Some(cid) = canonical_cohort_id(raw_cid) else {
+            return Err(ApiError::bad_request(format!(
+                "unknown cohort '{raw_cid}' (expected top_score_5, top_pnl_5, top_roi_5, top_coin_5, or inverse_crowded_5)"
+            )));
+        };
+        resolved_cohort_id = Some(cid.to_string());
+        if raw_wallets.is_empty() {
+            let Some(hl) = state.hl_whales.as_ref() else {
+                return Err(ApiError(StatusCode::SERVICE_UNAVAILABLE, "Hyperliquid whale service unavailable".into()));
+            };
+            let Some(def) = hl.resolve_cohort(cid, req.cohort_coin.as_deref()) else {
+                return Err(ApiError::bad_request("cohort could not be resolved"));
+            };
+            resolved_cohort_name = Some(def.name);
+            raw_wallets = def
+                .wallets
+                .into_iter()
+                .take(MAX_WALLETS_PER_BACKTEST)
+                .map(|w| w.wallet)
+                .collect();
+            if raw_wallets.is_empty() {
+                return Err(ApiError(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "Smart Money leaderboard is still warming up; try again in a moment".into(),
+                ));
+            }
+        }
+    }
+    if raw_wallets.is_empty() || raw_wallets.len() > MAX_WALLETS_PER_BACKTEST {
         return Err(ApiError::bad_request(format!(
-            "provide between 1 and {MAX_WALLETS_PER_BACKTEST} wallet addresses"
+            "provide between 1 and {MAX_WALLETS_PER_BACKTEST} wallet addresses (or a valid cohort preset)"
         )));
     }
     let mut normalized: Vec<String> = Vec::new();
     let mut seen = HashSet::new();
-    for raw in &req.wallets {
+    for raw in &raw_wallets {
         let Some(addr) = normalize_wallet(raw) else {
             return Err(ApiError::bad_request(format!("invalid 0x wallet address: {raw}")));
         };
@@ -1423,6 +1460,8 @@ pub async fn post_wallet_backtest(
 
     let mut payload = json!({
         "wallets": normalized,
+        "cohort": resolved_cohort_id,
+        "cohortName": resolved_cohort_name,
         "days": days,
         "fromMs": from_ms,
         "toMs": to_ms,

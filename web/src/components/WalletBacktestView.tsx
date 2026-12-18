@@ -21,6 +21,7 @@ import {
   deleteShadowStrategy,
   fetchShadowStrategies,
   fetchShadowTrades,
+  fetchSmartCohorts,
   fetchSmartLeaderboard,
   patchShadowStrategy,
   runWalletBacktest,
@@ -33,6 +34,7 @@ import type {
   EquityPoint,
   ShadowStrategySummary,
   ShadowTradeItem,
+  SmartCohortPreset,
   SmartWalletRow,
   WalletBacktestConfig,
   WalletBacktestReport,
@@ -171,6 +173,8 @@ export default function WalletBacktestView(props: WalletBacktestViewProps) {
   const [basket, setBasket] = createSignal<Array<{ wallet: string; label?: string }>>([]);
   const [manualAddr, setManualAddr] = createSignal('');
   const [suggestions, setSuggestions] = createSignal<SmartWalletRow[]>([]);
+  const [cohorts, setCohorts] = createSignal<SmartCohortPreset[]>([]);
+  const [selectedCohort, setSelectedCohort] = createSignal<SmartCohortPreset | null>(null);
   const [days, setDays] = createSignal<number>(30);
   const [cfg, setCfg] = createSignal<WalletBacktestConfig>({ ...DEFAULT_WALLET_BT_CONFIG });
   const [coinText, setCoinText] = createSignal('');
@@ -242,9 +246,11 @@ export default function WalletBacktestView(props: WalletBacktestViewProps) {
     shadowSeq++;
     try {
       const c = cfg();
+      const coh = selectedCohort();
       const firstLbl = items[0]?.label || shortWallet(items[0]!.wallet);
-      const name =
-        items.length === 1
+      const name = coh
+        ? coh.name
+        : items.length === 1
           ? `${c.mode === 'inverse' ? 'Inverse ' : ''}${firstLbl}`
           : `${c.mode === 'inverse' ? 'Inverse ' : ''}${firstLbl} +${items.length - 1}`;
       const sizing: 'fixed_pct' | 'fixed_usd' = c.sizing === 'fixed_usd' ? 'fixed_usd' : 'fixed_pct';
@@ -268,6 +274,9 @@ export default function WalletBacktestView(props: WalletBacktestViewProps) {
         coins: c.coins,
         minConsensus: Math.min(c.minConsensus, items.length),
         initialCapital: c.initialCapital,
+        cohort: coh?.id,
+        cohortCoin: coh?.coin,
+        rebalanceHours: coh ? 24 : undefined,
       });
       if (disposed) return;
       shadowSeq++;
@@ -390,6 +399,7 @@ export default function WalletBacktestView(props: WalletBacktestViewProps) {
       toast({ tone: 'warn', title: 'Invalid address', body: 'Enter a valid 42-character 0x Hyperliquid wallet address.' });
       return;
     }
+    setSelectedCohort(null);
     setBasket((prev) => {
       if (prev.some((w) => w.wallet === clean)) return prev;
       if (prev.length >= 5) {
@@ -401,6 +411,7 @@ export default function WalletBacktestView(props: WalletBacktestViewProps) {
   };
 
   const removeWallet = (wallet: string) => {
+    setSelectedCohort(null);
     setBasket((prev) => {
       const next = prev.filter((w) => w.wallet !== wallet);
       const maxC = Math.max(1, next.length);
@@ -409,11 +420,36 @@ export default function WalletBacktestView(props: WalletBacktestViewProps) {
     });
   };
 
-  const runFetch = async (walletsOverride?: string[], daysOverride?: number) => {
+  const applyCohortPreset = (coh: SmartCohortPreset) => {
+    if (coh.wallets.length === 0) {
+      toast({ tone: 'warn', title: 'Cohort warming up', body: `${coh.name} has no active wallets yet.` });
+      return;
+    }
+    const items = coh.wallets.slice(0, 5).map((w) => ({
+      wallet: w.wallet.toLowerCase(),
+      label: w.displayName ?? undefined,
+    }));
+    setSelectedCohort(coh);
+    setBasket(items);
+    patchCfg({
+      mode: coh.recommendedMode,
+      minConsensus: Math.min(coh.recommendedConsensus, items.length),
+    });
+    void runFetch(
+      items.map((w) => w.wallet),
+      days(),
+      coh.id,
+      coh.coin,
+    );
+  };
+
+  const runFetch = async (walletsOverride?: string[], daysOverride?: number, cohortIdOverride?: string, cohortCoinOverride?: string) => {
     const targets = walletsOverride ?? basket().map((w) => w.wallet);
     const useDays = daysOverride ?? days();
-    if (targets.length === 0) {
-      setError('Add at least one Hyperliquid 0x wallet from Smart Money or paste an address above.');
+    const useCohort = cohortIdOverride ?? selectedCohort()?.id;
+    const useCohortCoin = cohortCoinOverride ?? selectedCohort()?.coin;
+    if (targets.length === 0 && !useCohort) {
+      setError('Add at least one Hyperliquid 0x wallet from Smart Money or pick a cohort preset above.');
       return;
     }
     const seq = ++fetchSeq;
@@ -422,6 +458,8 @@ export default function WalletBacktestView(props: WalletBacktestViewProps) {
     try {
       const resp = await runWalletBacktest({
         wallets: targets,
+        cohort: useCohort,
+        cohortCoin: useCohortCoin,
         days: useDays,
         config: untrack(cfg),
         includeRaw: true,
@@ -432,7 +470,7 @@ export default function WalletBacktestView(props: WalletBacktestViewProps) {
       setRawCandles(resp.candles ?? {});
       setServerReport(resp.result);
       setFetchedDays(resp.days);
-      setFetchedSig(`${useDays}|${targets.join(',')}`);
+      setFetchedSig(`${useDays}|${resp.wallets.join(',')}`);
     } catch (e) {
       if (disposed || seq !== fetchSeq) return;
       setError(e instanceof Error ? e.message : 'Backtest request failed');
@@ -447,9 +485,13 @@ export default function WalletBacktestView(props: WalletBacktestViewProps) {
     onCleanup(() => clearInterval(shadowTimer));
     void (async () => {
       try {
-        const lb = await fetchSmartLeaderboard({ window: 'month', sort: 'score', limit: 15 });
+        const [lb, coh] = await Promise.all([
+          fetchSmartLeaderboard({ window: 'month', sort: 'score', limit: 15 }),
+          fetchSmartCohorts().catch(() => null),
+        ]);
         if (disposed) return;
         setSuggestions(lb.rows);
+        if (coh?.cohorts) setCohorts(coh.cohorts);
         if (basket().length === 0 && (!props.initialWallets || props.initialWallets.length === 0) && lb.rows[0]) {
           const top = lb.rows[0];
           setBasket([{ wallet: top.wallet.toLowerCase(), label: top.displayName ?? undefined }]);
@@ -473,6 +515,7 @@ export default function WalletBacktestView(props: WalletBacktestViewProps) {
       .filter((w) => EVM_RE.test(w.wallet))
       .slice(0, 5);
     if (normalized.length > 0) {
+      setSelectedCohort(null);
       setBasket(normalized);
       void untrack(() => runFetch(normalized.map((w) => w.wallet), days()));
     }
@@ -555,6 +598,28 @@ export default function WalletBacktestView(props: WalletBacktestViewProps) {
             </For>
           </span>
         </div>
+
+        <Show when={cohorts().length > 0}>
+          <div class="wi-bar" style={{ gap: '4px' }}>
+            <span class="dim" style={{ 'font-size': '.62rem', 'margin-right': '2px' }}>
+              Dynamic Cohorts:
+            </span>
+            <For each={cohorts()}>
+              {(coh) => (
+                <button
+                  class="wi-btn xs"
+                  classList={{ on: selectedCohort()?.id === coh.id }}
+                  title={`${coh.description} (${coh.wallets.length} wallets · auto-rebalances every 24h in Live Shadow)`}
+                  disabled={loading() || coh.wallets.length === 0}
+                  onClick={() => applyCohortPreset(coh)}
+                >
+                  {coh.name}
+                  {coh.recommendedMode === 'inverse' ? ' ↺' : ''}
+                </button>
+              )}
+            </For>
+          </div>
+        </Show>
 
         <div class="wi-bar">
           <For each={basket()} fallback={<span class="dim">Pick a Smart Money wallet or paste a 0x address.</span>}>
@@ -1049,6 +1114,7 @@ export default function WalletBacktestView(props: WalletBacktestViewProps) {
                               </div>
                               <div class="dim" style={{ 'font-size': '.6rem' }}>
                                 {st.mode.toUpperCase()} · {st.wallets.length}w · {st.leverage}×
+                                {st.cohort ? ` · COHORT ${st.rebalanceHours ?? 24}h` : ''}
                                 {st.stopLossPct ? ` · SL ${st.stopLossPct}%` : ''}
                                 {st.takeProfitPct ? ` · TP ${st.takeProfitPct}%` : ''}
                               </div>

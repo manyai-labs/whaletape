@@ -13,6 +13,7 @@ import type {
   ShadowStrategiesResponse,
   ShadowStrategySummary,
   ShadowTradeItem,
+  SmartCohortsResponse,
   SmartLeaderboardSnapshot,
   WalletBacktestApiResponse,
   WalletBacktestConfig,
@@ -68,6 +69,11 @@ export function fetchSmartLeaderboard(opts: {
   return apiJson<SmartLeaderboardSnapshot>(`/api/whales/leaderboard${qs ? `?${qs}` : ''}`);
 }
 
+export function fetchSmartCohorts(coin?: string): Promise<SmartCohortsResponse> {
+  const qs = coin?.trim() ? `?coin=${encodeURIComponent(coin.trim())}` : '';
+  return apiJson<SmartCohortsResponse>(`/api/whales/cohorts${qs}`);
+}
+
 export function fetchWalletProfile(address: string): Promise<WalletProfileSnapshot> {
   return apiJson<WalletProfileSnapshot>(`/api/whales/wallets/${encodeURIComponent(address)}`);
 }
@@ -110,6 +116,8 @@ export function fetchWalletFills(
 
 export function runWalletBacktest(req: {
   wallets: string[];
+  cohort?: string;
+  cohortCoin?: string;
   days: number;
   config: WalletBacktestConfig;
   includeRaw?: boolean;
@@ -139,6 +147,9 @@ export function createShadowStrategy(body: {
   minConsensus: number;
   initialCapital: number;
   notifyTelegram?: boolean;
+  cohort?: string;
+  cohortCoin?: string;
+  rebalanceHours?: number;
 }): Promise<ShadowStrategySummary> {
   return apiJson<ShadowStrategySummary>('/api/whales/shadow-strategies', {
     method: 'POST',

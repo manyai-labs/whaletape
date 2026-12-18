@@ -1810,6 +1810,269 @@ impl TrackerState {
         fired.sort_by(|a, b| b.total_usd.total_cmp(&a.total_usd).then_with(|| a.coin.cmp(&b.coin)));
         fired
     }
+
+    fn resolve_cohort(&self, raw_id: &str, coin: Option<&str>) -> Option<CohortDefinition> {
+        let id = canonical_cohort_id(raw_id)?;
+        let target_coin = coin
+            .map(canonical_coin)
+            .filter(|c| !c.is_empty())
+            .unwrap_or_else(|| "BTC".to_string());
+
+        let to_entry = |e: &SmartWalletEntry, pos_usd: Option<f64>| CohortWalletEntry {
+            wallet: e.address.clone(),
+            display_name: self
+                .wallets
+                .get(&e.address)
+                .and_then(|w| w.custom_label.clone())
+                .or_else(|| e.display_name.clone()),
+            smart_score: e.smart_score,
+            account_value: self
+                .wallets
+                .get(&e.address)
+                .map(|w| w.account_value)
+                .filter(|v| *v > 0.0)
+                .unwrap_or(e.account_value),
+            month_pnl: e.windows.month.pnl,
+            month_roi: e.windows.month.roi,
+            position_usd: pos_usd,
+        };
+
+        let (name, description, recommended_mode, out_coin, wallets): (
+            String,
+            String,
+            &'static str,
+            Option<String>,
+            Vec<CohortWalletEntry>,
+        ) = match id {
+            "top_score_5" => {
+                let mut rows: Vec<&SmartWalletEntry> = self
+                    .leaderboard
+                    .iter()
+                    .filter(|e| {
+                        e.address != HLP_VAULT_ADDRESS
+                            && e.account_value >= 50_000.0
+                            && e.windows.month.vlm > 0.0
+                    })
+                    .collect();
+                rows.sort_by(|a, b| {
+                    b.smart_score
+                        .total_cmp(&a.smart_score)
+                        .then_with(|| b.windows.month.pnl.total_cmp(&a.windows.month.pnl))
+                        .then_with(|| a.address.cmp(&b.address))
+                });
+                (
+                    "Top 5 Smart Score".into(),
+                    "Highest composite Smart Money scores (30d active, >=$50K equity)".into(),
+                    "mirror",
+                    None,
+                    rows.into_iter().take(5).map(|e| to_entry(e, None)).collect(),
+                )
+            }
+            "top_pnl_5" => {
+                let mut rows: Vec<&SmartWalletEntry> = self
+                    .leaderboard
+                    .iter()
+                    .filter(|e| {
+                        e.address != HLP_VAULT_ADDRESS
+                            && e.account_value >= 50_000.0
+                            && e.windows.month.pnl > 0.0
+                    })
+                    .collect();
+                rows.sort_by(|a, b| {
+                    b.windows
+                        .month
+                        .pnl
+                        .total_cmp(&a.windows.month.pnl)
+                        .then_with(|| b.smart_score.total_cmp(&a.smart_score))
+                        .then_with(|| a.address.cmp(&b.address))
+                });
+                (
+                    "Top 5 30d PnL".into(),
+                    "Top 5 net realized profit leaders over the last 30 days".into(),
+                    "mirror",
+                    None,
+                    rows.into_iter().take(5).map(|e| to_entry(e, None)).collect(),
+                )
+            }
+            "top_roi_5" => {
+                let mut rows: Vec<&SmartWalletEntry> = self
+                    .leaderboard
+                    .iter()
+                    .filter(|e| {
+                        e.address != HLP_VAULT_ADDRESS
+                            && e.account_value >= 100_000.0
+                            && e.windows.month.vlm >= 500_000.0
+                            && e.windows.month.roi > 0.0
+                    })
+                    .collect();
+                rows.sort_by(|a, b| {
+                    b.windows
+                        .month
+                        .roi
+                        .total_cmp(&a.windows.month.roi)
+                        .then_with(|| b.smart_score.total_cmp(&a.smart_score))
+                        .then_with(|| a.address.cmp(&b.address))
+                });
+                (
+                    "Top 5 30d ROI".into(),
+                    "Highest 30d return on equity among >=$100K active traders".into(),
+                    "mirror",
+                    None,
+                    rows.into_iter().take(5).map(|e| to_entry(e, None)).collect(),
+                )
+            }
+            "top_coin_5" => {
+                let lb_by_addr: HashMap<&str, &SmartWalletEntry> = self
+                    .leaderboard
+                    .iter()
+                    .map(|e| (e.address.as_str(), e))
+                    .collect();
+                let mut holders: Vec<(&TrackedWallet, f64, Option<&SmartWalletEntry>)> = self
+                    .wallets
+                    .values()
+                    .filter(|w| w.address != HLP_VAULT_ADDRESS)
+                    .filter_map(|w| {
+                        let p = w.positions.get(&target_coin)?;
+                        if p.notional_usd < MIN_POSITION_USD {
+                            return None;
+                        }
+                        Some((w, p.notional_usd, lb_by_addr.get(w.address.as_str()).copied()))
+                    })
+                    .collect();
+                holders.sort_by(|a, b| {
+                    b.1.total_cmp(&a.1)
+                        .then_with(|| {
+                            b.2.map_or(0.0, |e| e.smart_score)
+                                .total_cmp(&a.2.map_or(0.0, |e| e.smart_score))
+                        })
+                        .then_with(|| a.0.address.cmp(&b.0.address))
+                });
+                let entries: Vec<CohortWalletEntry> = holders
+                    .into_iter()
+                    .take(5)
+                    .map(|(w, ntl, lb_opt)| match lb_opt {
+                        Some(e) => to_entry(e, Some(ntl)),
+                        None => CohortWalletEntry {
+                            wallet: w.address.clone(),
+                            display_name: w.custom_label.clone(),
+                            smart_score: 0.0,
+                            account_value: w.account_value,
+                            month_pnl: 0.0,
+                            month_roi: 0.0,
+                            position_usd: Some(ntl),
+                        },
+                    })
+                    .collect();
+                (
+                    format!("Top 5 {target_coin} Whales"),
+                    format!("Largest active Hyperliquid position holders on {target_coin} (HLP excluded)"),
+                    "mirror",
+                    Some(target_coin),
+                    entries,
+                )
+            }
+            "inverse_crowded_5" => {
+                let mut rows: Vec<&SmartWalletEntry> = self
+                    .leaderboard
+                    .iter()
+                    .filter(|e| {
+                        e.address != HLP_VAULT_ADDRESS
+                            && e.windows.month.pnl < 0.0
+                            && e.windows.month.vlm >= 500_000.0
+                    })
+                    .collect();
+                rows.sort_by(|a, b| {
+                    a.windows
+                        .month
+                        .pnl
+                        .total_cmp(&b.windows.month.pnl)
+                        .then_with(|| b.windows.month.vlm.total_cmp(&a.windows.month.vlm))
+                        .then_with(|| a.address.cmp(&b.address))
+                });
+                (
+                    "Inverse Crowded 5".into(),
+                    "Worst-performing active high-volume accounts (30d) — auto-configured for Inverse copy-trading".into(),
+                    "inverse",
+                    None,
+                    rows.into_iter().take(5).map(|e| to_entry(e, None)).collect(),
+                )
+            }
+            _ => return None,
+        };
+
+        let recommended_consensus = if wallets.len() >= 2 { 2 } else { 1 };
+        Some(CohortDefinition {
+            id: id.to_string(),
+            name,
+            description,
+            recommended_mode: recommended_mode.to_string(),
+            recommended_consensus,
+            coin: out_coin,
+            wallets,
+        })
+    }
+
+    fn list_cohorts(&self, coin: Option<&str>) -> Value {
+        let target_coin = coin
+            .map(canonical_coin)
+            .filter(|c| !c.is_empty())
+            .unwrap_or_else(|| "BTC".to_string());
+        let ids = [
+            "top_score_5",
+            "top_pnl_5",
+            "top_roi_5",
+            "top_coin_5",
+            "inverse_crowded_5",
+        ];
+        let cohorts: Vec<CohortDefinition> = ids
+            .iter()
+            .filter_map(|id| self.resolve_cohort(id, Some(&target_coin)))
+            .collect();
+        json!({
+            "updatedAt": self.leaderboard_updated_at,
+            "totalIndexed": self.leaderboard.len(),
+            "coin": target_coin,
+            "cohorts": cohorts,
+        })
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CohortWalletEntry {
+    pub wallet: String,
+    pub display_name: Option<String>,
+    pub smart_score: f64,
+    pub account_value: f64,
+    pub month_pnl: f64,
+    pub month_roi: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub position_usd: Option<f64>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CohortDefinition {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub recommended_mode: String,
+    pub recommended_consensus: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub coin: Option<String>,
+    pub wallets: Vec<CohortWalletEntry>,
+}
+
+/// Validate and normalize a dynamic Smart Money cohort preset ID.
+pub fn canonical_cohort_id(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "top_score_5" => Some("top_score_5"),
+        "top_pnl_5" => Some("top_pnl_5"),
+        "top_roi_5" => Some("top_roi_5"),
+        "top_coin_5" => Some("top_coin_5"),
+        "inverse_crowded_5" => Some("inverse_crowded_5"),
+        _ => None,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2042,6 +2305,25 @@ impl HyperliquidWhales {
             return Vec::new();
         };
         state.detect_consensus_flips(15, now_ms())
+    }
+
+    /// Resolve a dynamic Smart Money cohort preset into its current constituent wallets.
+    pub fn resolve_cohort(&self, cohort_id: &str, coin: Option<&str>) -> Option<CohortDefinition> {
+        let state = self.state.lock().ok()?;
+        state.resolve_cohort(cohort_id, coin)
+    }
+
+    /// List all 5 dynamic Smart Money cohorts with live constituent wallets (`GET /api/whales/cohorts`).
+    pub fn list_cohorts(&self, coin: Option<&str>) -> Value {
+        match self.state.lock() {
+            Ok(state) => state.list_cohorts(coin),
+            Err(_) => json!({
+                "updatedAt": 0,
+                "totalIndexed": 0,
+                "coin": coin.unwrap_or("BTC"),
+                "cohorts": [],
+            }),
+        }
     }
 
     /// Resolve a display name from tracked wallets or the indexed leaderboard.
@@ -3641,5 +3923,80 @@ mod tests {
         state.set_shadow_wallets(Vec::new(), 3_600);
         assert!(state.wallets.get(&w_watch).is_some_and(|w| w.watched));
         assert!(state.wallets.get(&w_shadow).is_some_and(|w| !w.shadow_pinned));
+    }
+
+    #[test]
+    fn resolves_all_five_dynamic_smart_money_cohorts_and_excludes_hlp() {
+        let mut state = TrackerState::new(1_000);
+        let mk_entry = |idx: u32, eq: f64, pnl: f64, roi: f64, vlm: f64, score: f64| SmartWalletEntry {
+            address: wallet_addr(idx),
+            display_name: Some(format!("W{idx}")),
+            account_value: eq,
+            windows: WindowPerformances {
+                day: WindowPerf { pnl: pnl * 0.1, roi: roi * 0.1, vlm: vlm * 0.1 },
+                week: WindowPerf { pnl: pnl * 0.4, roi: roi * 0.4, vlm: vlm * 0.4 },
+                month: WindowPerf { pnl, roi, vlm },
+                all_time: WindowPerf { pnl: pnl * 2.0, roi: roi * 2.0, vlm: vlm * 2.0 },
+            },
+            smart_score: score,
+            consistency: 0.8,
+        };
+        let mut hlp = mk_entry(1, 50_000_000.0, 9_000_000.0, 2.0, 500_000_000.0, 99.0);
+        hlp.address = HLP_VAULT_ADDRESS.to_string();
+
+        let entries = vec![
+            hlp,
+            mk_entry(10, 500_000.0, 200_000.0, 0.4, 2_000_000.0, 88.0),
+            mk_entry(11, 200_000.0, 450_000.0, 2.25, 1_500_000.0, 82.0),
+            mk_entry(12, 300_000.0, -350_000.0, -0.7, 3_000_000.0, 18.0),
+            mk_entry(13, 120_000.0, -120_000.0, -0.5, 900_000.0, 24.0),
+        ];
+        state.apply_leaderboard_full(entries, 2_000);
+
+        // Give wallet 10 a live ETH whale position & HLP an even bigger ETH position (HLP must be excluded!)
+        state.apply_clearinghouse_state(
+            &wallet_addr(10),
+            ClearinghouseSnapshot {
+                account_value: 500_000.0,
+                total_ntl_pos: 1_500_000.0,
+                positions: HashMap::from([(
+                    "ETH".into(),
+                    WhalePosition { coin: "ETH".into(), szi: 500.0, notional_usd: 1_500_000.0, entry_px: 3_000.0, mark_px: 3_000.0, liquidation_px: None, leverage: Some(3.0), unrealized_pnl: 0.0 },
+                )]),
+            },
+            3_000,
+        );
+        state.apply_clearinghouse_state(
+            HLP_VAULT_ADDRESS,
+            ClearinghouseSnapshot {
+                account_value: 50_000_000.0,
+                total_ntl_pos: 9_000_000.0,
+                positions: HashMap::from([(
+                    "ETH".into(),
+                    WhalePosition { coin: "ETH".into(), szi: 3_000.0, notional_usd: 9_000_000.0, entry_px: 3_000.0, mark_px: 3_000.0, liquidation_px: None, leverage: Some(1.0), unrealized_pnl: 0.0 },
+                )]),
+            },
+            3_000,
+        );
+
+        let top_score = state.resolve_cohort("top_score_5", None).unwrap();
+        assert_eq!(top_score.wallets[0].wallet, wallet_addr(10));
+        assert!(top_score.wallets.iter().all(|w| w.wallet != HLP_VAULT_ADDRESS));
+
+        let top_pnl = state.resolve_cohort("top_pnl_5", None).unwrap();
+        assert_eq!(top_pnl.wallets[0].wallet, wallet_addr(11));
+
+        let top_roi = state.resolve_cohort("top_roi_5", None).unwrap();
+        assert_eq!(top_roi.wallets[0].wallet, wallet_addr(11));
+
+        let top_eth = state.resolve_cohort("top_coin_5", Some("eth")).unwrap();
+        assert_eq!(top_eth.wallets.len(), 1);
+        assert_eq!(top_eth.wallets[0].wallet, wallet_addr(10));
+
+        let inv = state.resolve_cohort("inverse_crowded_5", None).unwrap();
+        assert_eq!(inv.recommended_mode, "inverse");
+        assert_eq!(inv.wallets.len(), 2);
+        assert_eq!(inv.wallets[0].wallet, wallet_addr(12));
+        assert!(state.resolve_cohort("nonexistent", None).is_none());
     }
 }
