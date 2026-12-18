@@ -35,7 +35,7 @@ import {
   saveWalletWatch,
   shortWallet,
 } from '../lib/whale-intel-api';
-import type { ConsensusFlipRecord, LiquidityMagnetMap, WalletWatchesState } from '../lib/whale-intel-types';
+import type { BacktestVenue, ConsensusFlipRecord, LiquidityMagnetMap, WalletWatchesState } from '../lib/whale-intel-types';
 import {
   fetchConfluenceAlerts,
   fetchWhalePositions,
@@ -117,6 +117,7 @@ export default function IntelPanel(props: { panel: IntelPanelState }) {
   const [followBusy, setFollowBusy] = createSignal<Set<string>>(new Set());
   const [watchesLoaded, setWatchesLoaded] = createSignal(false);
   const [btSeed, setBtSeed] = createSignal<Array<{ wallet: string; label?: string }>>([]);
+  const [btVenue, setBtVenue] = createSignal<BacktestVenue>('hyperliquid-perp');
 
   let disposed = false;
   let jumpSeq = 0;
@@ -269,7 +270,8 @@ export default function IntelPanel(props: { panel: IntelPanelState }) {
     chartControllers.get(ch.id)?.showSpan(ev.at - pad, ev.at + pad);
   };
 
-  const launchBacktest = (wallet: string, label?: string) => {
+  const launchBacktest = (wallet: string, label?: string, venue: BacktestVenue = 'hyperliquid-perp') => {
+    setBtVenue(venue);
     setBtSeed([{ wallet, label }]);
     setTab('tester');
   };
@@ -603,7 +605,7 @@ export default function IntelPanel(props: { panel: IntelPanelState }) {
           <Match when={activeTab() === 'smart'}>
             <SmartMoneyView
               onJumpCoin={(c) => jumpToCoin(c)}
-              onBacktestWallet={(w, lbl) => launchBacktest(w, lbl)}
+              onBacktestWallet={(w, lbl, v) => launchBacktest(w, lbl, v)}
               onPinWallet={(ov) => pinOverlayToChart(ov)}
             />
           </Match>
@@ -985,6 +987,7 @@ export default function IntelPanel(props: { panel: IntelPanelState }) {
           <Match when={activeTab() === 'tester'}>
             <WalletBacktestView
               initialWallets={btSeed()}
+              initialVenue={btVenue()}
               onJumpChart={(c, fromMs, toMs) => jumpToCoin(c, fromMs, toMs)}
               onPlotOverlay={(ov) => pinOverlayToChart(ov)}
             />

@@ -6,6 +6,7 @@ import { isMarket } from './markets';
 import { authHeaders, SIGNED_OUT, startOver } from './owner';
 import { canonicalCoin } from './whale-coin';
 import type {
+  BacktestVenue,
   ConsensusFlipRecord,
   DexWalletProfileSnapshot,
   LeaderboardSort,
@@ -119,6 +120,7 @@ export function fetchWalletFills(
 
 export function runWalletBacktest(req: {
   wallets: string[];
+  venue?: BacktestVenue;
   cohort?: string;
   cohortCoin?: string;
   days: number;

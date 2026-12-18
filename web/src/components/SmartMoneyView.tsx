@@ -21,6 +21,7 @@ import {
   shortWallet,
 } from '../lib/whale-intel-api';
 import type {
+  BacktestVenue,
   DexWalletProfileSnapshot,
   LeaderboardSort,
   LeaderboardWindow,
@@ -34,7 +35,7 @@ import './intel.css';
 
 export interface SmartMoneyViewProps {
   onJumpCoin?(coin: string): void;
-  onBacktestWallet?(wallet: string, label?: string): void;
+  onBacktestWallet?(wallet: string, label?: string, venue?: BacktestVenue): void;
   onPinWallet?(overlay: WalletChartOverlay): void;
   compact?: boolean;
 }
@@ -48,6 +49,7 @@ const WINDOWS: readonly { id: LeaderboardWindow; label: string }[] = [
 
 const SORTS: readonly { id: LeaderboardSort; label: string }[] = [
   { id: 'score', label: 'Smart Score' },
+  { id: 'copyability', label: 'Copyability' },
   { id: 'pnl', label: 'PnL' },
   { id: 'roi', label: 'ROI' },
   { id: 'volume', label: 'Volume' },
@@ -689,14 +691,19 @@ export default function SmartMoneyView(props: SmartMoneyViewProps) {
                           <Icon name="alarm" size={11} />
                           <Show when={!props.compact}>{isFollowed() ? 'Following' : 'Follow'}</Show>
                         </button>
-                        <Show when={row.isEvm && props.onBacktestWallet}>
+                        <Show
+                          when={
+                            props.onBacktestWallet &&
+                            (row.venue === 'hyperliquid-perp' || row.venue === 'gmx-perp' || row.venue === 'drift-perp')
+                          }
+                        >
                           <button
                             class="wi-btn xs"
                             aria-label="Backtest wallet"
-                            data-tip="Simulate copy-trading this wallet in Strategy Tester"
+                            data-tip={`Simulate copy-trading this ${venueLabel(row.venue)} wallet in Strategy Tester`}
                             onClick={(e) => {
                               e.stopPropagation();
-                              props.onBacktestWallet?.(row.wallet, row.displayName ?? undefined);
+                              props.onBacktestWallet?.(row.wallet, row.displayName ?? undefined, row.venue as BacktestVenue);
                             }}
                           >
                             <Icon name="flask" size={11} />
@@ -912,6 +919,22 @@ export default function SmartMoneyView(props: SmartMoneyViewProps) {
                       </span>
                       <span class="sm-meta num">
                         <span>{shortWallet(row.wallet)}</span>
+                        <Show when={row.traderStyle === 'swing'}>
+                          <span
+                            class="wi-badge bull"
+                            title={`Copyability ${row.copyabilityScore?.toFixed(0) ?? '—'}/100 (low-turnover swing alpha)`}
+                          >
+                            SWING
+                          </span>
+                        </Show>
+                        <Show when={row.traderStyle === 'hft_mm'}>
+                          <span
+                            class="wi-badge warn"
+                            title={`Copyability ${row.copyabilityScore?.toFixed(0) ?? '—'}/100 (high-turnover HFT/MM — lag-sensitive)`}
+                          >
+                            HFT
+                          </span>
+                        </Show>
                         <Show when={row.activePositions > 0}>
                           <span>· {row.activePositions} pos (${formatTurnover(row.totalExposureUsd)})</span>
                         </Show>
@@ -933,9 +956,11 @@ export default function SmartMoneyView(props: SmartMoneyViewProps) {
                     </div>
                     <span
                       class={`sm-score num ${scoreCls}`}
-                      data-tip={`Smart Score ${row.smartScore.toFixed(1)}/100 · Consistency ${(row.consistency * 100).toFixed(0)}%`}
+                      data-tip={`Smart Score ${row.smartScore.toFixed(1)}/100 · Consistency ${(row.consistency * 100).toFixed(0)}%${row.copyabilityScore !== undefined ? ` · Copyability ${row.copyabilityScore.toFixed(0)}/100` : ''}`}
                     >
-                      {row.smartScore.toFixed(0)}
+                      {sort() === 'copyability' && row.copyabilityScore !== undefined
+                        ? row.copyabilityScore.toFixed(0)
+                        : row.smartScore.toFixed(0)}
                     </span>
                     <div class="sm-pnl num">
                       <span classList={{ bull: row.windowPnl > 0, bear: row.windowPnl < 0 }}>{fmtSigned(row.windowPnl)}</span>

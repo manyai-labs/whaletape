@@ -1,7 +1,8 @@
 /** Types for Whale Intelligence: Smart Money Leaderboard, Wallet Profiles, Per-Wallet Watches, and Copy-Trade Backtester. */
 
 export type LeaderboardWindow = 'day' | 'week' | 'month' | 'allTime';
-export type LeaderboardSort = 'score' | 'pnl' | 'roi' | 'volume' | 'accountValue';
+export type LeaderboardSort = 'score' | 'copyability' | 'pnl' | 'roi' | 'volume' | 'accountValue';
+export type BacktestVenue = 'hyperliquid-perp' | 'gmx-perp' | 'drift-perp';
 
 export interface WindowPerf {
   pnl: number;
@@ -23,6 +24,8 @@ export interface SmartWalletRow {
   accountValue: number;
   smartScore: number;
   consistency: number;
+  copyabilityScore?: number;
+  traderStyle?: 'swing' | 'active' | 'hft_mm' | 'unprofitable';
   windowPnl: number;
   windowRoi: number;
   windowVolume: number;
@@ -240,7 +243,19 @@ export interface WalletBacktestReport {
   trades: WalletCopyTrade[];
 }
 
+export interface LeadLagCopyability {
+  score: number;
+  label: string;
+  netPct0m: number;
+  netPct1m: number;
+  netPct5m: number;
+  retention5mPct: number;
+  avgHoldMs: number;
+  hftWarning: boolean;
+}
+
 export interface WalletBacktestApiResponse {
+  venue?: BacktestVenue;
   wallets: string[];
   cohort?: string | null;
   cohortName?: string | null;
@@ -250,6 +265,7 @@ export interface WalletBacktestApiResponse {
   totalFills: number;
   config: WalletBacktestConfig;
   result: WalletBacktestReport;
+  copyability?: LeadLagCopyability;
   series?: WalletFillSeries[];
   candles?: Record<string, CandleTuple[]>;
 }

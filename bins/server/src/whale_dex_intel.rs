@@ -28,10 +28,10 @@ use crate::dns::Doh;
 use crate::limits;
 use crate::whale_hyperliquid::normalize_wallet;
 
-const GMX_ARB_URL: &str = "https://gmx.squids.live/gmx-synthetics-arbitrum:prod/api/graphql";
-const GMX_AVAX_URL: &str = "https://gmx.squids.live/gmx-synthetics-avalanche:prod/api/graphql";
+pub(crate) const GMX_ARB_URL: &str = "https://gmx.squids.live/gmx-synthetics-arbitrum:prod/api/graphql";
+pub(crate) const GMX_AVAX_URL: &str = "https://gmx.squids.live/gmx-synthetics-avalanche:prod/api/graphql";
 const LIGHTER_ACCOUNT_URL: &str = "https://mainnet.zklighter.elliot.ai/api/v1/account";
-const DRIFT_REST: &str = "https://data.velocity.exchange";
+pub(crate) const DRIFT_REST: &str = "https://data.velocity.exchange";
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(12);
 const GMX_REFRESH: Duration = Duration::from_secs(5 * 60);
@@ -118,7 +118,7 @@ pub struct DexWalletEnrichment {
     pub top_coin: Option<String>,
 }
 
-fn parse_scaled_f64(v: &Value, decimals: i32) -> Option<f64> {
+pub(crate) fn parse_scaled_f64(v: &Value, decimals: i32) -> Option<f64> {
     let raw = match v {
         Value::String(s) => s.trim().parse::<f64>().ok()?,
         Value::Number(n) => n.as_f64()?,
@@ -131,7 +131,7 @@ fn parse_scaled_f64(v: &Value, decimals: i32) -> Option<f64> {
     out.is_finite().then_some(out)
 }
 
-fn parse_f64(v: &Value) -> Option<f64> {
+pub(crate) fn parse_f64(v: &Value) -> Option<f64> {
     match v {
         Value::String(s) => s.trim().parse::<f64>().ok().filter(|x| x.is_finite()),
         Value::Number(n) => n.as_f64().filter(|x| x.is_finite()),
@@ -139,7 +139,7 @@ fn parse_f64(v: &Value) -> Option<f64> {
     }
 }
 
-fn decode_json_bytes(bytes: &[u8]) -> anyhow::Result<Value> {
+pub(crate) fn decode_json_bytes(bytes: &[u8]) -> anyhow::Result<Value> {
     if bytes.len() > MAX_HTTP_BYTES {
         anyhow::bail!("upstream payload exceeds {MAX_HTTP_BYTES} byte cap");
     }
@@ -160,7 +160,7 @@ fn gmx_pool_for(market_addr: &str) -> Option<&'static GmxPool> {
     GMX_POOLS.iter().find(|p| p.address.eq_ignore_ascii_case(market_addr))
 }
 
-fn gmx_coin_label(market_addr: &str) -> (String, i32) {
+pub(crate) fn gmx_coin_label(market_addr: &str) -> (String, i32) {
     match gmx_pool_for(market_addr) {
         Some(p) => (p.coin.to_string(), p.token_decimals),
         None => (
@@ -469,7 +469,7 @@ pub fn parse_drift_wallet(
     }
 }
 
-fn valid_solana_pubkey(s: &str) -> bool {
+pub(crate) fn valid_solana_pubkey(s: &str) -> bool {
     (32..=44).contains(&s.len())
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() && b != b'0' && b != b'O' && b != b'I' && b != b'l')

@@ -249,6 +249,44 @@ pub fn compute_smart_score(
     ((score * 10.0).round() / 10.0, consistency)
 }
 
+/// Estimates how copyable a wallet is at 1m–5m execution lag from its edge-per-dollar-traded
+/// (bps) and monthly equity turnover. Penalizes HFT / market-making / latency-arb bots whose
+/// turnover is huge (>200x equity/month) with thin edge (<4 bps), and rewards positional/swing
+/// traders with sustained bps-per-dollar alpha.
+pub fn compute_copyability_score(
+    account_value: f64,
+    month: &WindowPerf,
+    all_time: &WindowPerf,
+) -> (f64, &'static str) {
+    let eff_pnl = if month.vlm > 10_000.0 { month.pnl } else { all_time.pnl };
+    let eff_vlm = if month.vlm > 10_000.0 { month.vlm } else { all_time.vlm };
+    if !eff_pnl.is_finite() || !eff_vlm.is_finite() || eff_vlm <= 0.0 || eff_pnl <= 0.0 {
+        return (0.0, "unprofitable");
+    }
+    let edge_bps = (eff_pnl / eff_vlm) * 10_000.0;
+    let turnover = if account_value > 1_000.0 {
+        eff_vlm / account_value
+    } else {
+        eff_vlm / 50_000.0
+    };
+    let style = if turnover > 200.0 || edge_bps < 4.0 {
+        "hft_mm"
+    } else if turnover <= 45.0 && edge_bps >= 20.0 {
+        "swing"
+    } else {
+        "active"
+    };
+    // Edge score: 25+ bps -> near full 60 pts; <3 bps -> <10 pts.
+    let edge_pts = ((edge_bps / (edge_bps + 15.0)) * 60.0).clamp(0.0, 60.0);
+    // Turnover penalty: <=30x -> full 40 pts; 200x -> ~10 pts; 1000x -> ~2 pts.
+    let turn_pts = (40.0 / (1.0 + (turnover / 65.0).powi(2))).clamp(0.0, 40.0);
+    let mut score = (edge_pts + turn_pts).clamp(0.0, 100.0);
+    if all_time.pnl < 0.0 {
+        score *= 0.65;
+    }
+    ((score * 10.0).round() / 10.0, style)
+}
+
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SmartMoneyCoinSummary {
@@ -1584,6 +1622,11 @@ impl TrackerState {
                 "roi" => pb.roi.total_cmp(&pa.roi),
                 "volume" => pb.vlm.total_cmp(&pa.vlm),
                 "accountValue" => b.account_value.total_cmp(&a.account_value),
+                "copyability" => {
+                    let ca = compute_copyability_score(a.account_value, &a.windows.month, &a.windows.all_time).0;
+                    let cb = compute_copyability_score(b.account_value, &b.windows.month, &b.windows.all_time).0;
+                    cb.total_cmp(&ca).then_with(|| b.smart_score.total_cmp(&a.smart_score))
+                }
                 _ => b
                     .smart_score
                     .total_cmp(&a.smart_score)
@@ -1623,6 +1666,8 @@ impl TrackerState {
                     } else {
                         (0, 0.0, 0.0, 0.0, None)
                     };
+                let (copyability_score, trader_style) =
+                    compute_copyability_score(e.account_value, &e.windows.month, &e.windows.all_time);
                 json!({
                     "rank": i + 1,
                     "wallet": e.address,
@@ -1630,6 +1675,8 @@ impl TrackerState {
                     "accountValue": live.map(|w| w.account_value).filter(|v| *v > 0.0).unwrap_or(e.account_value),
                     "smartScore": e.smart_score,
                     "consistency": e.consistency,
+                    "copyabilityScore": copyability_score,
+                    "traderStyle": trader_style,
                     "windowPnl": perf.pnl,
                     "windowRoi": perf.roi,
                     "windowVolume": perf.vlm,
@@ -4012,5 +4059,23 @@ mod tests {
         assert_eq!(inv.wallets.len(), 2);
         assert_eq!(inv.wallets[0].wallet, wallet_addr(12));
         assert!(state.resolve_cohort("nonexistent", None).is_none());
+    }
+
+    #[test]
+    fn copyability_score_rewards_swing_whales_and_flags_thin_edge_hft_bots() {
+        let swing_m = WindowPerf { pnl: 450_000.0, roi: 0.45, vlm: 20_000_000.0 }; // 225 bps edge, 20x turnover
+        let (sc_swing, style_swing) = compute_copyability_score(1_000_000.0, &swing_m, &swing_m);
+        assert_eq!(style_swing, "swing");
+        assert!(sc_swing >= 80.0, "swing whale should score >=80, got {sc_swing}");
+
+        let hft_m = WindowPerf { pnl: 120_000.0, roi: 0.12, vlm: 800_000_000.0 }; // 1.5 bps edge, 800x turnover
+        let (sc_hft, style_hft) = compute_copyability_score(1_000_000.0, &hft_m, &hft_m);
+        assert_eq!(style_hft, "hft_mm");
+        assert!(sc_hft < 20.0, "HFT/MM bot should score <20, got {sc_hft}");
+
+        let losing = WindowPerf { pnl: -50_000.0, roi: -0.05, vlm: 5_000_000.0 };
+        let (sc_lose, style_lose) = compute_copyability_score(1_000_000.0, &losing, &losing);
+        assert_eq!(style_lose, "unprofitable");
+        assert_eq!(sc_lose, 0.0);
     }
 }
