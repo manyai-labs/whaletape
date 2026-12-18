@@ -458,41 +458,51 @@ async fn process_consensus_flips(state: &AppState, watchers: &HashMap<String, Ve
     if flips.is_empty() {
         return;
     }
-    let client_opt = state.work.get().await.ok();
-    for flip in flips {
-        if let Some(client) = client_opt.as_ref() {
-            let wc = flip.wallet_count as i32;
-            if let Err(e) = client
-                .execute(
-                    "INSERT INTO whale_consensus_flip (at, coin, direction, wallet_count, total_usd, avg_smart_score, wallets)
-                     VALUES ($1, $2, $3, $4, $5, $6, $7)",
-                    &[&flip.at, &flip.coin, &flip.direction, &wc, &flip.total_usd, &flip.avg_smart_score, &flip.wallets],
-                )
-                .await
-            {
-                tracing::debug!(error = %e, coin = %flip.coin, "could not persist whale_consensus_flip");
+    // Persist flips and collect recipients first, then release the Postgres connection before async sends.
+    let mut dispatches: Vec<(crate::whale_hyperliquid::SmartMoneyConsensusFlip, std::collections::HashSet<String>)> =
+        Vec::with_capacity(flips.len());
+    {
+        let client_opt = state.work.get().await.ok();
+        for flip in flips {
+            if let Some(client) = client_opt.as_ref() {
+                let wc = flip.wallet_count as i32;
+                if let Err(e) = client
+                    .execute(
+                        "INSERT INTO whale_consensus_flip (at, coin, direction, wallet_count, total_usd, avg_smart_score, wallets)
+                         VALUES ($1, $2, $3, $4, $5, $6, $7)",
+                        &[&flip.at, &flip.coin, &flip.direction, &wc, &flip.total_usd, &flip.avg_smart_score, &flip.wallets],
+                    )
+                    .await
+                {
+                    tracing::debug!(error = %e, coin = %flip.coin, "could not persist whale_consensus_flip");
+                }
             }
-        }
-        let Some(notify) = &state.notify else { continue };
-        let mut recipients: std::collections::HashSet<String> = watchers
-            .get(&flip.coin)
-            .cloned()
-            .unwrap_or_default()
-            .into_iter()
-            .collect();
-        if let Some(client) = client_opt.as_ref() {
-            if let Ok(rows) = client
-                .query(
-                    "SELECT DISTINCT owner FROM whale_wallet_watch WHERE notify = TRUE AND wallet = ANY($1)",
-                    &[&flip.wallets],
-                )
-                .await
+            if state.notify.is_none() {
+                continue;
+            }
+            let mut recipients: std::collections::HashSet<String> = watchers
+                .get(&flip.coin)
+                .cloned()
+                .unwrap_or_default()
+                .into_iter()
+                .collect();
+            if let Some(client) = client_opt.as_ref()
+                && let Ok(rows) = client
+                    .query(
+                        "SELECT DISTINCT owner FROM whale_wallet_watch WHERE notify = TRUE AND wallet = ANY($1)",
+                        &[&flip.wallets],
+                    )
+                    .await
             {
                 for r in rows {
                     recipients.insert(r.get::<_, String>(0));
                 }
             }
+            dispatches.push((flip, recipients));
         }
+    }
+    let Some(notify) = &state.notify else { return };
+    for (flip, recipients) in dispatches {
         for own in recipients {
             let f_clone = flip.clone();
             notify
@@ -551,7 +561,10 @@ pub async fn query_consensus_flips(
         .await
     {
         Ok(r) => r,
-        Err(_) => return Ok(Vec::new()),
+        Err(e) => {
+            tracing::warn!(error = %e, "querying whale_consensus_flip failed");
+            return Ok(Vec::new());
+        }
     };
     Ok(rows
         .into_iter()
@@ -588,13 +601,17 @@ pub async fn handle_telegram_flips(state: &AppState, args: &str) -> String {
             hours = (d * 24).clamp(1, 168);
             continue;
         }
-        let up = tok.trim().to_ascii_uppercase();
-        if valid_coin(&up) {
+        if let Ok(h) = low.parse::<i64>() {
+            hours = h.clamp(1, 168);
+            continue;
+        }
+        let up = tok.trim().trim_start_matches('$').to_ascii_uppercase();
+        if valid_coin(&up) && up.chars().any(|c| c.is_ascii_alphabetic()) {
             coin_filter = Some(up);
         }
     }
     let since = now_ms() - hours * 3_600_000;
-    let flips = query_consensus_flips(&state.work, since, coin_filter.as_deref(), 10)
+    let flips = query_consensus_flips(&state.pool, since, coin_filter.as_deref(), 10)
         .await
         .unwrap_or_default();
     if flips.is_empty() {
@@ -2512,7 +2529,7 @@ pub async fn handle_telegram_chat(state: &AppState, chat_id: i64, owner: &str, r
             "/smart" | "/leaderboard" => crate::whale_wallet_watch::handle_telegram_smart(state, args),
             "/cohorts" | "/cohort" => crate::whale_wallet_watch::handle_telegram_cohorts(state, args),
             "/flips" | "/consensus" => handle_telegram_flips(state, args).await,
-            "/dex" => crate::whale_dex_intel::handle_telegram_dex(state, args).await,
+            "/dex" => crate::whale_dex_intel::handle_telegram_dex(state, owner, args).await,
             "/shadow" | "/shadows" => crate::whale_wallet_shadow::handle_telegram_shadow(state, owner, args).await,
             "/demote" => crate::whale_wallet_shadow::handle_telegram_demote(state, owner, args).await,
             "/eval" | "/decisions" | "/stats" => handle_telegram_eval(state, chat_id, &snap.last_coin, args).await,
@@ -2520,7 +2537,7 @@ pub async fn handle_telegram_chat(state: &AppState, chat_id: i64, owner: &str, r
             "/mm" | "/marketmaker" => handle_telegram_mm(state, args).await,
             "/ai" | "/aitrader" => handle_telegram_ai(state, &snap.last_coin, args).await,
             "/news" => crate::news::telegram_news(state, args).await,
-            "/digest" | "/daily" => crate::daily_report::build(state).await,
+            "/digest" | "/daily" => crate::daily_report::build_for_owner(state, Some(owner)).await,
             "/visual" | "/heatmap" => handle_telegram_visual(state, chat_id, &snap.last_coin, args).await,
             "/kill" | "/killswitch" => {
                 let reason = if args.trim().is_empty() {

@@ -1,6 +1,6 @@
 /// <reference lib="deno.ns" />
 import { assert, assertEquals } from 'jsr:@std/assert@1';
-import { canonicalCoin, DEFAULT_WALLET_BT_CONFIG, simulateWalletCopy, tradesToCsv } from './wallet-backtest.ts';
+import { canonicalCoin, DEFAULT_WALLET_BT_CONFIG, evaluateLeadLagCopyability, simulateWalletCopy, tradesToCsv } from './wallet-backtest.ts';
 import type { CandleTuple, WalletFill, WalletFillSeries } from './whale-intel-types.ts';
 
 function fill(time: number, coin: string, side: 'buy' | 'sell', dir: string, px: number, sz: number, startPosition: number): WalletFill {
@@ -240,4 +240,56 @@ Deno.test('wallet backtest reserves concurrent margin, handles low equity fixed_
   assert(csv.includes("'=CMD|calc"));
   assert(csv.includes("'+signal_close"));
   assert(csv.includes(',-102.00,'), 'numeric negatives stay numeric');
+});
+
+Deno.test('evaluateLeadLagCopyability differentiates sub-bar +1m/+5m lag and flags HFT or losing strategies', () => {
+  // Swing trade held 6h on a rising 1h candle series: +1m and +5m lag interpolate forward without stepping backward
+  const swingSeries: WalletFillSeries[] = [
+    {
+      wallet: '0x1111111111111111111111111111111111111111',
+      accountValue: 500_000,
+      fills: [
+        fill(1_700_000_000_000, 'BTC', 'buy', 'Open Long', 100, 10, 0),
+        fill(1_700_021_600_000, 'BTC', 'sell', 'Close Long', 112, 10, 10),
+      ],
+    },
+  ];
+  const candles: Record<string, CandleTuple[]> = {
+    BTC: [
+      [1_699_999_000_000, 98, 104, 97, 103],
+      [1_700_002_600_000, 103, 108, 102, 107],
+      [1_700_020_600_000, 111, 113, 110, 112],
+      [1_700_024_200_000, 112, 114, 111, 113],
+    ],
+  };
+  const swing = evaluateLeadLagCopyability(swingSeries, candles, {
+    ...DEFAULT_WALLET_BT_CONFIG,
+    slippageBps: 0,
+    feeBps: 0,
+  });
+  assertEquals(swing.label, 'High (Copyable)');
+  assert(!swing.hftWarning);
+  assert(swing.score >= 70);
+  // 1m and 5m returns must differ under sub-bar forward interpolation (not identical bar-open fallback!)
+  assert(swing.netPct1m > swing.netPct5m, `expected 1m (${swing.netPct1m}) > 5m (${swing.netPct5m})`);
+
+  // Losing strategy must NOT get High (Copyable)
+  const losingSeries: WalletFillSeries[] = [
+    {
+      wallet: '0x2222222222222222222222222222222222222222',
+      accountValue: 100_000,
+      fills: [
+        fill(1_700_000_000_000, 'BTC', 'buy', 'Open Long', 100, 10, 0),
+        fill(1_700_021_600_000, 'BTC', 'sell', 'Close Long', 92, 10, 10),
+      ],
+    },
+  ];
+  const losing = evaluateLeadLagCopyability(losingSeries, {}, DEFAULT_WALLET_BT_CONFIG);
+  assertEquals(losing.retention5mPct, 0);
+  assert(losing.label !== 'High (Copyable)');
+
+  // Empty strategy returns 'No trades' cleanly
+  const empty = evaluateLeadLagCopyability([], {}, DEFAULT_WALLET_BT_CONFIG);
+  assertEquals(empty.label, 'No trades');
+  assertEquals(empty.hftWarning, false);
 });

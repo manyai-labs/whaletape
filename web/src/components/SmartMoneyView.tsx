@@ -694,7 +694,8 @@ export default function SmartMoneyView(props: SmartMoneyViewProps) {
                         <Show
                           when={
                             props.onBacktestWallet &&
-                            (row.venue === 'hyperliquid-perp' || row.venue === 'gmx-perp' || row.venue === 'drift-perp')
+                            (row.venue === 'drift-perp' ||
+                              (row.isEvm && (row.venue === 'hyperliquid-perp' || row.venue === 'gmx-perp')))
                           }
                         >
                           <button
@@ -908,7 +909,8 @@ export default function SmartMoneyView(props: SmartMoneyViewProps) {
               const key = row.wallet.toLowerCase();
               const isOpen = () => expanded() === row.wallet;
               const isFollowed = () => followed().has(key);
-              const scoreCls = row.smartScore >= 75 ? 'high' : row.smartScore >= 50 ? 'mid' : '';
+              const shownScore = () =>
+                sort() === 'copyability' && row.copyabilityScore !== undefined ? row.copyabilityScore : row.smartScore;
               return (
                 <div class="sm-row-wrap" classList={{ open: isOpen() }}>
                   <div class="sm-row" onClick={() => void openInspector(row.wallet)}>
@@ -955,12 +957,11 @@ export default function SmartMoneyView(props: SmartMoneyViewProps) {
                       </span>
                     </div>
                     <span
-                      class={`sm-score num ${scoreCls}`}
+                      class="sm-score num"
+                      classList={{ high: shownScore() >= 75, mid: shownScore() >= 50 && shownScore() < 75 }}
                       data-tip={`Smart Score ${row.smartScore.toFixed(1)}/100 · Consistency ${(row.consistency * 100).toFixed(0)}%${row.copyabilityScore !== undefined ? ` · Copyability ${row.copyabilityScore.toFixed(0)}/100` : ''}`}
                     >
-                      {sort() === 'copyability' && row.copyabilityScore !== undefined
-                        ? row.copyabilityScore.toFixed(0)
-                        : row.smartScore.toFixed(0)}
+                      {shownScore().toFixed(0)}
                     </span>
                     <div class="sm-pnl num">
                       <span classList={{ bull: row.windowPnl > 0, bear: row.windowPnl < 0 }}>{fmtSigned(row.windowPnl)}</span>
@@ -993,7 +994,7 @@ export default function SmartMoneyView(props: SmartMoneyViewProps) {
                           data-tip="Simulate copy-trading this wallet in Strategy Tester"
                           onClick={(e) => {
                             e.stopPropagation();
-                            props.onBacktestWallet?.(row.wallet, row.displayName ?? undefined);
+                            props.onBacktestWallet?.(row.wallet, row.displayName ?? undefined, 'hyperliquid-perp');
                           }}
                         >
                           <Icon name="flask" size={11} />

@@ -835,8 +835,8 @@ pub fn handle_telegram_cohorts(state: &AppState, args: &str) -> String {
     let coin = args
         .split_whitespace()
         .next()
-        .map(|s| s.trim().to_ascii_uppercase())
-        .filter(|s| crate::whales::valid_coin(s));
+        .map(|s| s.trim().trim_start_matches('$').to_ascii_uppercase())
+        .filter(|s| crate::whales::valid_coin(s) && s.chars().any(|c| c.is_ascii_alphabetic()));
     let snap = hl.list_cohorts(coin.as_deref());
     let Some(arr) = snap["cohorts"].as_array() else {
         return "Dynamic cohorts are warming up — try again in a few seconds.".to_string();

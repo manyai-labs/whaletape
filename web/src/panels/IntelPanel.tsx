@@ -9,7 +9,7 @@
  *  6. Alerts     — Unified Telegram alerts manager for both tracked wallets (/follow) & coins (/watch)
  */
 
-import { createEffect, createMemo, createSignal, For, Match, onCleanup, Show, Switch } from 'solid-js';
+import { batch, createEffect, createMemo, createSignal, For, Match, onCleanup, Show, Switch } from 'solid-js';
 import { chartControllers } from '../app/ui';
 import '../components/intel.css';
 import { ExchangeLogo, exchangeOfVenue } from '../lib/exchanges';
@@ -104,6 +104,7 @@ export default function IntelPanel(props: { panel: IntelPanelState }) {
   const [hlSnap, setHlSnap] = createSignal<HlWhaleSnapshot | null>(null);
   const [signalsSnap, setSignalsSnap] = createSignal<WhaleSignalsSnapshot | null>(null);
   const [liqMap, setLiqMap] = createSignal<LiquidityMagnetMap | null>(null);
+  const [liqErr, setLiqErr] = createSignal<string | null>(null);
   const [walletWatches, setWalletWatches] = createSignal<WalletWatchesState | null>(null);
   const [coinWatches, setCoinWatches] = createSignal<WhaleWatchesState | null>(null);
   const [recentAlerts, setRecentAlerts] = createSignal<ConfluenceAlertRecord[]>([]);
@@ -120,6 +121,7 @@ export default function IntelPanel(props: { panel: IntelPanelState }) {
   const [btVenue, setBtVenue] = createSignal<BacktestVenue>('hyperliquid-perp');
 
   let disposed = false;
+  let liqSeq = 0;
   let jumpSeq = 0;
   let jumpTimer: ReturnType<typeof setTimeout> | undefined;
   onCleanup(() => {
@@ -134,30 +136,59 @@ export default function IntelPanel(props: { panel: IntelPanelState }) {
     onCleanup(() => held.release());
   });
 
-  // Poll Hyperliquid positions every 12s, and L2 walls/slicers only when Radar or Liquidity tab is open.
+  // Poll Hyperliquid positions independently every 12s (decoupled from coin/tab switches).
   createEffect(() => {
-    const c = coin();
-    const needsSignals = activeTab() === 'radar' || activeTab() === 'liquidity';
     let alive = true;
-    const load = () => {
+    const loadPos = () => {
       void fetchWhalePositions()
         .then((s) => {
           if (alive && s && Array.isArray(s.positions) && Array.isArray(s.orders)) setHlSnap(s);
         })
         .catch(() => {});
-      if (needsSignals) {
-        void fetchWhaleSignals(c)
-          .then((s) => {
-            if (alive && s && Array.isArray(s.slicers) && Array.isArray(s.walls)) setSignalsSnap(s);
+    };
+    loadPos();
+    const timer = setInterval(loadPos, 12_000);
+    onCleanup(() => {
+      alive = false;
+      clearInterval(timer);
+    });
+  });
+
+  // Poll L2 walls/slicers when Radar or Liquidity tab is open, and Liquidity Magnet Ladder when Liquidity tab is open.
+  createEffect(() => {
+    const c = coin();
+    const isLiquidity = activeTab() === 'liquidity';
+    const needsSignals = activeTab() === 'radar' || isLiquidity;
+    if (!needsSignals) return;
+    let alive = true;
+    if (isLiquidity) {
+      batch(() => {
+        setLiqMap((prev) => (prev?.coin === c ? prev : null));
+        setLiqErr(null);
+      });
+    }
+    const load = () => {
+      void fetchWhaleSignals(c)
+        .then((s) => {
+          if (alive && s && Array.isArray(s.slicers) && Array.isArray(s.walls)) setSignalsSnap(s);
+        })
+        .catch(() => {});
+      if (isLiquidity) {
+        const seq = ++liqSeq;
+        void fetchLiquidityMagnetMap(c)
+          .then((m) => {
+            if (alive && seq === liqSeq && m && m.coin === c && Array.isArray(m.asks) && Array.isArray(m.bids)) {
+              batch(() => {
+                setLiqMap(m);
+                setLiqErr(null);
+              });
+            }
           })
-          .catch(() => {});
-        if (activeTab() === 'liquidity') {
-          void fetchLiquidityMagnetMap(c)
-            .then((m) => {
-              if (alive && m && Array.isArray(m.asks) && Array.isArray(m.bids)) setLiqMap(m);
-            })
-            .catch(() => {});
-        }
+          .catch((e) => {
+            if (alive && seq === liqSeq) {
+              setLiqErr(e instanceof Error ? e.message : 'Could not load liquidity magnet ladder');
+            }
+          });
       }
     };
     load();
@@ -271,9 +302,11 @@ export default function IntelPanel(props: { panel: IntelPanelState }) {
   };
 
   const launchBacktest = (wallet: string, label?: string, venue: BacktestVenue = 'hyperliquid-perp') => {
-    setBtVenue(venue);
-    setBtSeed([{ wallet, label }]);
-    setTab('tester');
+    batch(() => {
+      setBtVenue(venue);
+      setBtSeed([{ wallet, label }]);
+      setTab('tester');
+    });
   };
 
   const pinOverlayToChart = (ov: WalletChartOverlay) => {
@@ -781,7 +814,26 @@ export default function IntelPanel(props: { panel: IntelPanelState }) {
               </div>
             </div>
 
-            <Show when={liqMap()}>
+            <Show
+              when={liqMap()}
+              fallback={
+                <div class="wi-card">
+                  <div class="wi-card-head">
+                    <span>Cross-Exchange Liquidity Magnet Ladder ({coin()})</span>
+                  </div>
+                  <Show
+                    when={liqErr()}
+                    fallback={
+                      <div class="wi-empty">
+                        Loading resting L2 walls &amp; Hyperliquid whale orders for {coin()}…
+                      </div>
+                    }
+                  >
+                    {(err) => <div class="wi-err">{err()}</div>}
+                  </Show>
+                </div>
+              }
+            >
               {(lm) => {
                 const maxUsd = createMemo(() => {
                   let mx = 1;
@@ -791,7 +843,9 @@ export default function IntelPanel(props: { panel: IntelPanelState }) {
                   return mx;
                 });
                 const totRest = () => lm().bidTotalUsd + lm().askTotalUsd;
-                const bidPct = () => (totRest() > 0 ? (lm().bidTotalUsd / totRest()) * 100 : 50);
+                const bidPct = () => (totRest() > 0 ? Math.max(0, Math.min(100, (lm().bidTotalUsd / totRest()) * 100)) : 50);
+                const fmtDist = (d: number) => `${d >= 0 ? '+' : ''}${d.toFixed(2)}%`;
+                const barW = (usd: number) => `${Math.max(0, Math.min(100, (usd / maxUsd()) * 100)).toFixed(1)}%`;
                 return (
                   <div class="wi-card">
                     <div class="wi-card-head">
@@ -814,7 +868,7 @@ export default function IntelPanel(props: { panel: IntelPanelState }) {
                         <Show when={lm().nearestAskMagnet}>
                           {(a) => (
                             <span>
-                              Near Ask: <strong class="bear">{formatPrice(a().price, priceDecimals(a().price))}</strong> (${formatTurnover(a().totalUsd)}, +{a().distancePct.toFixed(2)}%)
+                              Near Ask: <strong class="bear">{formatPrice(a().price, priceDecimals(a().price))}</strong> (${formatTurnover(a().totalUsd)}, {fmtDist(a().distancePct)})
                             </span>
                           )}
                         </Show>
@@ -822,7 +876,7 @@ export default function IntelPanel(props: { panel: IntelPanelState }) {
                         <Show when={lm().nearestBidMagnet}>
                           {(b) => (
                             <span>
-                              Near Bid: <strong class="bull">{formatPrice(b().price, priceDecimals(b().price))}</strong> (${formatTurnover(b().totalUsd)}, {b().distancePct.toFixed(2)}%)
+                              Near Bid: <strong class="bull">{formatPrice(b().price, priceDecimals(b().price))}</strong> (${formatTurnover(b().totalUsd)}, {fmtDist(b().distancePct)})
                             </span>
                           )}
                         </Show>
@@ -830,22 +884,28 @@ export default function IntelPanel(props: { panel: IntelPanelState }) {
                     </div>
                     <Show
                       when={lm().asks.length > 0 || lm().bids.length > 0}
-                      fallback={<div class="wi-empty">Aggregating resting L2 walls &amp; Hyperliquid whale orders for {lm().coin}…</div>}
+                      fallback={<div class="wi-empty">No large resting L2 walls or Hyperliquid whale limit orders active on {lm().coin} right now.</div>}
                     >
                       <div class="liq-ladder num">
                         <For each={[...lm().asks].reverse()}>
-                          {(lvl) => (
-                            <div class="liq-row ask" style={{ cursor: 'pointer' }} onClick={() => jumpToCoin(lm().coin)}>
-                              <div class="liq-row-bar" style={{ width: `${Math.min(100, (lvl.totalUsd / maxUsd()) * 100).toFixed(1)}%` }} />
-                              <strong class="bear">ASK</strong>
-                              <span>{formatPrice(lvl.price, priceDecimals(lvl.price))}</span>
-                              <span class="muted">+{lvl.distancePct.toFixed(2)}%</span>
-                              <strong>${formatTurnover(lvl.totalUsd)}</strong>
-                              <span class="muted" style={{ overflow: 'hidden', 'text-overflow': 'ellipsis', 'white-space': 'nowrap' }}>
-                                {lvl.venues.join(' + ')} · {lvl.topNote}
-                              </span>
-                            </div>
-                          )}
+                          {(lvl) => {
+                            const detail = `${lvl.venues.join(' + ')} · ${lvl.topNote}`;
+                            return (
+                              <button type="button" class="liq-row ask" onClick={() => jumpToCoin(lm().coin)}>
+                                <span class="liq-row-bar" aria-hidden="true" style={{ width: barW(lvl.totalUsd) }} />
+                                <strong class="bear">ASK</strong>
+                                <span>{formatPrice(lvl.price, priceDecimals(lvl.price))}</span>
+                                <span class="muted">{fmtDist(lvl.distancePct)}</span>
+                                <strong>${formatTurnover(lvl.totalUsd)}</strong>
+                                <span
+                                  class="muted liq-row-note"
+                                  title={detail}
+                                >
+                                  {detail}
+                                </span>
+                              </button>
+                            );
+                          }}
                         </For>
                         <Show when={lm().midPrice}>
                           {(mid) => (
@@ -856,18 +916,24 @@ export default function IntelPanel(props: { panel: IntelPanelState }) {
                           )}
                         </Show>
                         <For each={lm().bids}>
-                          {(lvl) => (
-                            <div class="liq-row bid" style={{ cursor: 'pointer' }} onClick={() => jumpToCoin(lm().coin)}>
-                              <div class="liq-row-bar" style={{ width: `${Math.min(100, (lvl.totalUsd / maxUsd()) * 100).toFixed(1)}%` }} />
-                              <strong class="bull">BID</strong>
-                              <span>{formatPrice(lvl.price, priceDecimals(lvl.price))}</span>
-                              <span class="muted">{lvl.distancePct.toFixed(2)}%</span>
-                              <strong>${formatTurnover(lvl.totalUsd)}</strong>
-                              <span class="muted" style={{ overflow: 'hidden', 'text-overflow': 'ellipsis', 'white-space': 'nowrap' }}>
-                                {lvl.venues.join(' + ')} · {lvl.topNote}
-                              </span>
-                            </div>
-                          )}
+                          {(lvl) => {
+                            const detail = `${lvl.venues.join(' + ')} · ${lvl.topNote}`;
+                            return (
+                              <button type="button" class="liq-row bid" onClick={() => jumpToCoin(lm().coin)}>
+                                <span class="liq-row-bar" aria-hidden="true" style={{ width: barW(lvl.totalUsd) }} />
+                                <strong class="bull">BID</strong>
+                                <span>{formatPrice(lvl.price, priceDecimals(lvl.price))}</span>
+                                <span class="muted">{fmtDist(lvl.distancePct)}</span>
+                                <strong>${formatTurnover(lvl.totalUsd)}</strong>
+                                <span
+                                  class="muted liq-row-note"
+                                  title={detail}
+                                >
+                                  {detail}
+                                </span>
+                              </button>
+                            );
+                          }}
                         </For>
                       </div>
                     </Show>

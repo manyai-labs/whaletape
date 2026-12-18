@@ -7,6 +7,7 @@ import type {
   CandleTuple,
   CoinBreakdown,
   EquityPoint,
+  LeadLagCopyability,
   WalletBacktestConfig,
   WalletBacktestReport,
   WalletCopyTrade,
@@ -100,8 +101,22 @@ function resolvePrice(
   if (!series || series.length === 0) return fallbackPx;
   const idx = lowerBoundTime(series, atMs);
   if (idx < series.length && series[idx]![0] === atMs) return series[idx]![1];
-  if (idx > 0) return series[idx - 1]![1];
-  return series[0]![1];
+  if (idx === 0) return series[0]![1];
+  const c = series[idx - 1]!;
+  const barMs = inferBarMs(series);
+  const barEnd = idx < series.length ? series[idx]![0] : c[0] + barMs;
+  if (atMs >= barEnd) return c[4];
+  const endPx = idx < series.length ? series[idx]![1] : c[4];
+  const fillT = atMs - lagMs;
+  // Interpolate forward from `fallbackPx` when fill occurred inside this bar so sub-bar lag never steps backward.
+  if (fillT >= c[0] && fillT < barEnd) {
+    const span = Math.max(1, barEnd - fillT);
+    const frac = clamp((atMs - fillT) / span, 0, 1);
+    return fallbackPx + frac * (endPx - fallbackPx);
+  }
+  const span = Math.max(1, barEnd - c[0]);
+  const frac = clamp((atMs - c[0]) / span, 0, 1);
+  return c[1] + frac * (endPx - c[1]);
 }
 
 function resolveBenchmarkPrice(series: readonly CandleTuple[] | undefined, atMs: number): number | null {
@@ -461,6 +476,58 @@ export function simulateWalletCopy(
     equityCurve: downsampleEquity(equityCurve, MAX_EQUITY_POINTS),
     byCoin,
     trades,
+  };
+}
+
+/** Pure 1:1 twin of backend `evaluate_lead_lag_copyability`: scores 0m -> +1m -> +5m return retention locally. */
+export function evaluateLeadLagCopyability(
+  wallets: readonly WalletFillSeries[],
+  candles: Readonly<Record<string, readonly CandleTuple[]>>,
+  baseCfg: WalletBacktestConfig,
+): LeadLagCopyability {
+  const r0 = simulateWalletCopy(wallets, candles, { ...baseCfg, lagMs: 0 });
+  const r1 = simulateWalletCopy(wallets, candles, { ...baseCfg, lagMs: 60_000 });
+  const r5 = simulateWalletCopy(wallets, candles, { ...baseCfg, lagMs: 300_000 });
+  const p0 = r0.summary.netProfitPct;
+  const p1 = r1.summary.netProfitPct;
+  const p5 = r5.summary.netProfitPct;
+  const avgHoldMs = r0.summary.avgHoldMs;
+
+  if (r0.summary.totalTrades === 0) {
+    return {
+      score: 0,
+      label: 'No trades',
+      netPct0m: 0,
+      netPct1m: 0,
+      netPct5m: 0,
+      retention5mPct: 0,
+      avgHoldMs: 0,
+      hftWarning: false,
+    };
+  }
+
+  let retention = 0;
+  if (p0 > 0.5 && p5 > 0) retention = clamp((p5 / p0) * 100, 0, 150);
+  else if (p0 > 0.5) retention = 0;
+  else if (p5 > 0.5) retention = 100;
+
+  const holdMin = avgHoldMs / 60_000;
+  const hftWarning = holdMin < 15 || (p0 > 1 && retention < 35);
+  const retPts = (clamp(retention, 0, 100) / 100) * 55;
+  const holdPts = clamp(holdMin / 120, 0, 1) * 25;
+  const profPts = p5 > 0 ? clamp((p5 / (p5 + 5)) * 20, 0, 20) : 0;
+  const score = Math.round(clamp(retPts + holdPts + profPts, 0, 100) * 10) / 10;
+  const label = hftWarning || score < 40 ? 'Low (Lag-Sensitive)' : score >= 70 && p5 > 0.5 ? 'High (Copyable)' : 'Moderate';
+
+  return {
+    score,
+    label,
+    netPct0m: finite(p0),
+    netPct1m: finite(p1),
+    netPct5m: finite(p5),
+    retention5mPct: Math.round(retention * 10) / 10,
+    avgHoldMs,
+    hftWarning,
   };
 }
 

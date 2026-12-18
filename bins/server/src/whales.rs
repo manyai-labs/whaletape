@@ -925,7 +925,11 @@ impl Whales {
     fn emit(&self, ev: WhaleEventRow) {
         // Detect Wall-Sweep Collision: when an aggressive whale sweep/print (>= $200K) hits within
         // 15bp of an opposite-side resting L2 wall (>= $500K), emit a high-signal absorption alert.
-        let collision = if (ev.kind == "sweep" || ev.kind == "print") && ev.usd >= WALL_SWEEP_MIN_USD {
+        // Exclude delayed 3s Hyperliquid position-poll diffs (`hlp:*`), which are not live orderbook sweeps.
+        let collision = if (ev.kind == "sweep" || ev.kind == "print")
+            && !ev.id.starts_with("hlp:")
+            && ev.usd >= WALL_SWEEP_MIN_USD
+        {
             let now = ev.at;
             let walls: Vec<ActiveWallSnapshot> = self
                 .books
@@ -2791,7 +2795,27 @@ mod tests {
 
         // Second sweep 5s later within same bucket MUST be suppressed by 20s cooldown.
         assert!(detect_wall_sweep_collision(&sweep, &walls, &mut cd, sweep.at + 5_000).is_none());
-        // After 25s cooldown expires, it fires again cleanly.
+        // Distinct wall at a different price level ($102,000) MUST NOT be suppressed by $100,000 bucket cooldown!
+        let far_walls = vec![ActiveWallSnapshot {
+            coin: "BTC",
+            market: "binance-perp:BTCUSDT",
+            side: "sell",
+            price: 102_000.0,
+            usd: 2_500_000.0,
+            peak_usd: 2_500_000.0,
+            filled_usd: 0.0,
+            dwell_s: 45,
+            moved_bins: 0,
+            status: "standing",
+        }];
+        let mut far_sweep = sweep.clone();
+        far_sweep.price = 101_950.0;
+        far_sweep.end_price = Some(102_020.0);
+        assert!(
+            detect_wall_sweep_collision(&far_sweep, &far_walls, &mut cd, sweep.at + 5_000).is_some(),
+            "distinct wall price bucket must fire independently"
+        );
+        // After 25s cooldown expires, original $100k bucket fires again cleanly.
         assert!(detect_wall_sweep_collision(&sweep, &walls, &mut cd, sweep.at + 25_000).is_some());
     }
 
@@ -2840,10 +2864,19 @@ mod tests {
                 "label": "BullWhale",
                 "orderType": "Limit",
             }),
+            json!({
+                "coin": "BTC",
+                "side": "sell",
+                "price": 98_500.0,
+                "usd": 5_000_000.0,
+                "label": "StopWhale",
+                "isTrigger": true,
+                "orderType": "Stop Market",
+            }),
         ];
         let map = aggregate_liquidity_magnets("BTC", 100_000.0, &l2, &hl_orders, 15.0);
         assert_eq!(map["coin"], "BTC");
-        assert_eq!(map["asks"].as_array().unwrap().len(), 1, "101000 & 101050 (5bp apart) must merge into 1 ask magnet");
+        assert_eq!(map["asks"].as_array().unwrap().len(), 1, "101000 & 101050 (5bp apart) must merge and ignore isTrigger stops");
         assert!((map["asks"][0]["totalUsd"].as_f64().unwrap() - 4_500_000.0).abs() < 1.0);
         assert_eq!(map["asks"][0]["venues"].as_array().unwrap().len(), 2);
         assert_eq!(map["bids"].as_array().unwrap().len(), 2);
@@ -2885,7 +2918,7 @@ pub fn detect_wall_sweep_collision(
         .max_by(|a, b| a.usd.total_cmp(&b.usd))?;
 
     let wall_is_bid = best.side == "buy";
-    let bucket = (best.price * 100.0 / (best.price * 0.0015).max(1e-6)).round() as i64;
+    let bucket = (best.price.ln() / 0.0015).round() as i64;
     let key = (ev.coin.clone(), wall_is_bid, bucket);
     if cooldowns
         .get(&key)
@@ -2967,6 +3000,9 @@ pub fn aggregate_liquidity_magnets(
         }
     }
     for o in hl_orders {
+        if o["isTrigger"].as_bool() == Some(true) {
+            continue;
+        }
         let px = o["price"].as_f64().unwrap_or(0.0);
         let usd = o["usd"].as_f64().unwrap_or(0.0);
         let side = o["side"].as_str().unwrap_or("");
@@ -2985,8 +3021,12 @@ pub fn aggregate_liquidity_magnets(
 
     let eff_mid = if mid_price.is_finite() && mid_price > 0.0 {
         mid_price
+    } else if !raw.is_empty() {
+        let mut pxs: Vec<f64> = raw.iter().map(|e| e.price).collect();
+        pxs.sort_by(f64::total_cmp);
+        pxs[pxs.len() / 2]
     } else {
-        raw.first().map(|e| e.price).unwrap_or(0.0)
+        0.0
     };
     let step = (eff_mid * (bucket_bp.clamp(2.0, 100.0) / 10_000.0)).max(1e-8);
 
@@ -3008,8 +3048,7 @@ pub fn aggregate_liquidity_magnets(
                 (e.price - centroid).abs() <= step
             }
         });
-        if merge_last {
-            let b = clusters.last_mut().unwrap();
+        if merge_last && let Some(b) = clusters.last_mut() {
             b.weighted_px_sum += e.price * e.usd;
             b.total_usd += e.usd;
             b.sources += 1;

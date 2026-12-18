@@ -8,7 +8,7 @@ import { formatPrice, formatTurnover, roughDecimals } from '../lib/format';
 import { Icon } from '../lib/icons';
 import { toast } from '../lib/toasts';
 import { formatAlertTime } from '../lib/timezone';
-import { DEFAULT_WALLET_BT_CONFIG, simulateWalletCopy, tradesToCsv } from '../lib/wallet-backtest';
+import { DEFAULT_WALLET_BT_CONFIG, evaluateLeadLagCopyability, simulateWalletCopy, tradesToCsv } from '../lib/wallet-backtest';
 import {
   buildBacktestOverlay,
   buildShadowEquityCurve,
@@ -192,6 +192,8 @@ function ShadowEquitySvg(props: { strat: ShadowStrategySummary; trades: readonly
       props.strat.createdAt,
       props.strat.mtmEquity,
       props.trades,
+      undefined,
+      props.strat.realizedPnlUsd,
     );
     const pts = series.points;
     if (pts.length < 2) return null;
@@ -199,8 +201,9 @@ function ShadowEquitySvg(props: { strat: ShadowStrategySummary; trades: readonly
     const H = 92;
     const padX = 6;
     const padY = 8;
-    let minY = props.strat.initialCapital;
-    let maxY = props.strat.initialCapital;
+    const init = Number.isFinite(props.strat.initialCapital) && props.strat.initialCapital > 0 ? props.strat.initialCapital : pts[0]!.equity;
+    let minY = init;
+    let maxY = init;
     for (const p of pts) {
       if (p.equity < minY) minY = p.equity;
       if (p.equity > maxY) maxY = p.equity;
@@ -214,17 +217,20 @@ function ShadowEquitySvg(props: { strat: ShadowStrategySummary; trades: readonly
     const eqLine = pts.map((p, i) => `${i === 0 ? 'M' : 'L'}${xOf(p.t, i).toFixed(1)},${yOf(p.equity).toFixed(1)}`).join(' ');
     const lastX = xOf(pts[pts.length - 1]!.t, pts.length - 1).toFixed(1);
     const area = `${eqLine} L${lastX},${(H - padY).toFixed(1)} L${padX},${(H - padY).toFixed(1)} Z`;
-    const baseY = yOf(props.strat.initialCapital);
+    const baseY = yOf(init);
     const lastEq = pts[pts.length - 1]!.equity;
+    const stratDd = Number.isFinite(props.strat.maxDrawdownPct) ? (props.strat.maxDrawdownPct ?? 0) : 0;
+    const displayMtm = Number.isFinite(props.strat.mtmEquity) ? props.strat.mtmEquity : lastEq;
     return {
       W,
       H,
       eqLine,
       area,
       baseY,
-      bull: lastEq >= props.strat.initialCapital,
+      bull: lastEq >= init,
+      displayMtm,
       peakEquity: series.peakEquity,
-      maxDrawdownPct: Math.max(series.maxDrawdownPct, props.strat.maxDrawdownPct ?? 0),
+      maxDrawdownPct: Math.max(series.maxDrawdownPct, stratDd),
       liveCount: series.liveCount,
       liveNotionalSum: series.liveNotionalSum,
     };
@@ -237,7 +243,7 @@ function ShadowEquitySvg(props: { strat: ShadowStrategySummary; trades: readonly
           <div class="wbt-legend num">
             <span>
               <strong classList={{ bull: g().bull, bear: !g().bull }}>
-                Live MTM ${formatTurnover(props.strat.mtmEquity)}
+                Live MTM ${formatTurnover(g().displayMtm)}
               </strong>
               {' · '}
               <span class="muted">Peak ${formatTurnover(g().peakEquity)}</span>
@@ -250,7 +256,13 @@ function ShadowEquitySvg(props: { strat: ShadowStrategySummary; trades: readonly
               </span>
             </Show>
           </div>
-          <svg class="exp-svg" style={{ height: '78px' }} viewBox={`0 0 ${g().W} ${g().H}`} preserveAspectRatio="none">
+          <svg
+            class="exp-svg"
+            style={{ height: '78px' }}
+            viewBox={`0 0 ${g().W} ${g().H}`}
+            preserveAspectRatio="none"
+            aria-hidden="true"
+          >
             <line
               x1="0"
               x2={g().W}
@@ -660,6 +672,7 @@ export default function WalletBacktestView(props: WalletBacktestViewProps) {
         if (expandedShadow() === id) setExpandedShadow(null);
         if (shadowTradesLoading() === id) setShadowTradesLoading(null);
         if (promotingId() === id) closePromoteForm();
+        if (walletChartOverlay()?.id === `sh:${id}`) clearWalletChartOverlay();
       });
     } catch (e) {
       if (!disposed) {
@@ -699,20 +712,30 @@ export default function WalletBacktestView(props: WalletBacktestViewProps) {
 
   const patchCfg = (patch: Partial<WalletBacktestConfig>) => setCfg((prev) => ({ ...prev, ...patch }));
 
+  const venueLabelText = createMemo(
+    () => BACKTEST_VENUES.find((v) => v.id === venue())?.label ?? 'Hyperliquid',
+  );
+
   const switchVenue = (nextVenue: BacktestVenue) => {
     if (venue() === nextVenue) return;
+    fetchSeq++;
     batch(() => {
       setVenue(nextVenue);
+      setLoading(false);
+      setError(null);
       setSelectedCohort(null);
       setCopyability(null);
-      // Clear incompatible addresses (e.g. Solana <-> EVM) when switching venues.
-      setBasket((prev) =>
-        prev.filter((w) => (nextVenue === 'drift-perp' ? SOL_RE.test(w.wallet) : EVM_RE.test(w.wallet))),
-      );
+      // Clear incompatible addresses (e.g. Solana <-> EVM) and clamp minConsensus when switching venues.
+      setBasket((prev) => {
+        const next = prev.filter((w) => (nextVenue === 'drift-perp' ? SOL_RE.test(w.wallet) : EVM_RE.test(w.wallet)));
+        const maxC = Math.max(1, next.length);
+        if (cfg().minConsensus > maxC) patchCfg({ minConsensus: maxC });
+        return next;
+      });
     });
   };
 
-  const addWallet = (wallet: string, label?: string) => {
+  const addWallet = (wallet: string, label?: string): boolean => {
     const isDrift = venue() === 'drift-perp';
     const clean = isDrift ? wallet.trim() : wallet.trim().toLowerCase();
     if (isDrift ? !SOL_RE.test(clean) : !EVM_RE.test(clean)) {
@@ -723,18 +746,19 @@ export default function WalletBacktestView(props: WalletBacktestViewProps) {
           ? 'Enter a valid Solana base58 pubkey for Drift.'
           : 'Enter a valid 42-character 0x EVM wallet address.',
       });
-      return;
+      return false;
     }
     const prev = basket();
-    if (prev.some((w) => w.wallet === clean)) return;
+    if (prev.some((w) => w.wallet === clean)) return true;
     if (prev.length >= 5) {
       toast({ tone: 'warn', title: 'Basket full', body: 'You can compare up to 5 wallets per backtest.' });
-      return;
+      return false;
     }
     batch(() => {
       setSelectedCohort(null);
       setBasket([...prev, { wallet: clean, label }]);
     });
+    return true;
   };
 
   const removeWallet = (wallet: string) => {
@@ -836,7 +860,12 @@ export default function WalletBacktestView(props: WalletBacktestViewProps) {
         if (disposed) return;
         setSuggestions(lb.rows);
         if (coh?.cohorts) setCohorts(coh.cohorts);
-        if (basket().length === 0 && (!props.initialWallets || props.initialWallets.length === 0) && lb.rows[0]) {
+        if (
+          venue() === 'hyperliquid-perp' &&
+          basket().length === 0 &&
+          (!props.initialWallets || props.initialWallets.length === 0) &&
+          lb.rows[0]
+        ) {
           const top = lb.rows[0];
           setBasket([{ wallet: top.wallet.toLowerCase(), label: top.displayName ?? undefined }]);
         }
@@ -879,6 +908,34 @@ export default function WalletBacktestView(props: WalletBacktestViewProps) {
       return simulateWalletCopy(series, rawCandles(), cfg());
     }
     return serverReport();
+  });
+
+  // Keep Lead-Lag Copyability synchronized locally when strategy config (mode/SL/TP/leverage/coins/consensus) changes.
+  const copyCfgSig = createMemo(() => {
+    const c = cfg();
+    return JSON.stringify({
+      initialCapital: c.initialCapital,
+      mode: c.mode,
+      sizing: c.sizing,
+      sizeValue: c.sizeValue,
+      leverage: c.leverage,
+      slippageBps: c.slippageBps,
+      feeBps: c.feeBps,
+      stopLossPct: c.stopLossPct,
+      takeProfitPct: c.takeProfitPct,
+      coins: c.coins,
+      minConsensus: c.minConsensus,
+      maxOpenPositions: c.maxOpenPositions,
+    });
+  });
+
+  const effectiveCopyability = createMemo<LeadLagCopyability | null>(() => {
+    const series = rawSeries();
+    if (series) {
+      copyCfgSig();
+      return evaluateLeadLagCopyability(series, rawCandles(), untrack(cfg));
+    }
+    return copyability();
   });
 
   const exportCsv = () => {
@@ -943,7 +1000,12 @@ export default function WalletBacktestView(props: WalletBacktestViewProps) {
             <span class="wi-seg">
               <For each={BACKTEST_VENUES}>
                 {(v) => (
-                  <button classList={{ on: venue() === v.id }} onClick={() => switchVenue(v.id)}>
+                  <button
+                    type="button"
+                    aria-pressed={venue() === v.id}
+                    classList={{ on: venue() === v.id }}
+                    onClick={() => switchVenue(v.id)}
+                  >
                     {v.label}
                   </button>
                 )}
@@ -952,7 +1014,12 @@ export default function WalletBacktestView(props: WalletBacktestViewProps) {
             <span class="wi-seg">
               <For each={LOOKBACKS}>
                 {(d) => (
-                  <button classList={{ on: days() === d }} onClick={() => setDays(d)}>
+                  <button
+                    type="button"
+                    aria-pressed={days() === d}
+                    classList={{ on: days() === d }}
+                    onClick={() => setDays(d)}
+                  >
                     {d}d
                   </button>
                 )}
@@ -984,7 +1051,18 @@ export default function WalletBacktestView(props: WalletBacktestViewProps) {
         </Show>
 
         <div class="wi-bar">
-          <For each={basket()} fallback={<span class="dim">Pick a Smart Money wallet or paste a 0x address.</span>}>
+          <For
+            each={basket()}
+            fallback={
+              <span class="dim">
+                {venue() === 'drift-perp'
+                  ? 'Paste a Solana Drift wallet pubkey or click Test from Multi-Venue Whales.'
+                  : venue() === 'gmx-perp'
+                    ? 'Paste an Arbitrum/Avalanche 0x GMX v2 wallet or click Test from Multi-Venue Whales.'
+                    : 'Pick a Smart Money wallet or paste a 0x address.'}
+              </span>
+            }
+          >
             {(w) => (
               <span class="wi-pill num" title={w.wallet}>
                 <span>{w.label ? `${w.label} (${shortWallet(w.wallet)})` : shortWallet(w.wallet)}</span>
@@ -1026,17 +1104,16 @@ export default function WalletBacktestView(props: WalletBacktestViewProps) {
             onInput={(e) => setManualAddr(e.currentTarget.value)}
             onKeyDown={(e) => {
               if (e.key === 'Enter' && manualAddr().trim()) {
-                addWallet(manualAddr());
-                setManualAddr('');
+                if (addWallet(manualAddr())) setManualAddr('');
               }
             }}
           />
           <button
+            type="button"
             class="wi-btn"
             onClick={() => {
               if (!manualAddr().trim()) return;
-              addWallet(manualAddr());
-              setManualAddr('');
+              if (addWallet(manualAddr())) setManualAddr('');
             }}
           >
             <Icon name="plus" size={11} /> Add
@@ -1242,8 +1319,8 @@ export default function WalletBacktestView(props: WalletBacktestViewProps) {
 
       <Show when={isStale() && !loading()}>
         <div class="wi-bar dim" style={{ 'font-size': '.65rem' }}>
-          <span>Wallet basket or lookback changed since the last fetch.</span>
-          <button class="wi-btn xs primary" onClick={() => void runFetch()} disabled={loading()}>
+          <span>Venue, wallet basket, or lookback changed since the last fetch.</span>
+          <button type="button" class="wi-btn xs primary" onClick={() => void runFetch()} disabled={loading()}>
             Refresh Backtest
           </button>
         </div>
@@ -1256,8 +1333,8 @@ export default function WalletBacktestView(props: WalletBacktestViewProps) {
         fallback={
           <div class="wi-empty">
             {loading()
-              ? 'Loading Hyperliquid historical fills and candles…'
-              : 'Select 1–5 Hyperliquid wallets and click Run Backtest to simulate historical copy-trading performance.'}
+              ? `Loading ${venueLabelText()} historical fills and candles…`
+              : `Select 1–5 ${venueLabelText()} wallets and click Run Backtest to simulate historical copy-trading performance.`}
           </div>
         }
       >
@@ -1312,35 +1389,43 @@ export default function WalletBacktestView(props: WalletBacktestViewProps) {
                 </div>
               </div>
 
-              <Show when={copyability()}>
-                {(cp) => (
-                  <div class="wi-card" style={{ padding: '6px 10px' }}>
-                    <div class="wi-bar num" style={{ 'justify-content': 'space-between', 'font-size': '.64rem' }}>
-                      <span style={{ display: 'inline-flex', 'align-items': 'center', gap: '6px', 'flex-wrap': 'wrap' }}>
-                        <strong>Lead-Lag Copyability:</strong>
-                        <span
-                          class="wi-badge"
-                          classList={{ bull: cp().score >= 70 && !cp().hftWarning, warn: cp().hftWarning || cp().score < 40 }}
-                        >
-                          {cp().score.toFixed(0)}/100 · {cp().label}
+              <Show when={effectiveCopyability()}>
+                {(cp) => {
+                  const hasTrades = () => cp().label !== 'No trades';
+                  return (
+                    <div class="wi-card" style={{ padding: '6px 10px' }}>
+                      <div class="wi-bar num" style={{ 'justify-content': 'space-between', 'font-size': '.64rem' }}>
+                        <span style={{ display: 'inline-flex', 'align-items': 'center', gap: '6px', 'flex-wrap': 'wrap' }}>
+                          <strong>Lead-Lag Copyability:</strong>
+                          <span
+                            class="wi-badge"
+                            classList={{
+                              bull: hasTrades() && cp().score >= 70 && !cp().hftWarning,
+                              warn: hasTrades() && (cp().hftWarning || cp().score < 40),
+                            }}
+                          >
+                            {hasTrades() ? `${cp().score.toFixed(0)}/100 · ${cp().label}` : cp().label}
+                          </span>
+                          <Show when={cp().hftWarning}>
+                            <span class="bear" style={{ 'font-size': '.61rem' }}>
+                              Edge decays rapidly with lag — HFT/scalp profile
+                            </span>
+                          </Show>
                         </span>
-                        <Show when={cp().hftWarning}>
-                          <span class="bear" style={{ 'font-size': '.61rem' }}>
-                            Edge decays rapidly with lag — HFT/scalp profile
+                        <Show when={hasTrades()}>
+                          <span class="muted">
+                            0m <strong classList={{ bull: cp().netPct0m > 0, bear: cp().netPct0m < 0 }}>{fmtPct(cp().netPct0m)}</strong>
+                            {' → +1m '}
+                            <strong classList={{ bull: cp().netPct1m > 0, bear: cp().netPct1m < 0 }}>{fmtPct(cp().netPct1m)}</strong>
+                            {' → +5m '}
+                            <strong classList={{ bull: cp().netPct5m > 0, bear: cp().netPct5m < 0 }}>{fmtPct(cp().netPct5m)}</strong>
+                            {` (${cp().retention5mPct.toFixed(0)}% retained)`}
                           </span>
                         </Show>
-                      </span>
-                      <span class="muted">
-                        0m <strong classList={{ bull: cp().netPct0m > 0, bear: cp().netPct0m < 0 }}>{fmtPct(cp().netPct0m)}</strong>
-                        {' → +1m '}
-                        <strong classList={{ bull: cp().netPct1m > 0, bear: cp().netPct1m < 0 }}>{fmtPct(cp().netPct1m)}</strong>
-                        {' → +5m '}
-                        <strong classList={{ bull: cp().netPct5m > 0, bear: cp().netPct5m < 0 }}>{fmtPct(cp().netPct5m)}</strong>
-                        {` (${cp().retention5mPct.toFixed(0)}% retained)`}
-                      </span>
+                      </div>
                     </div>
-                  </div>
-                )}
+                  );
+                }}
               </Show>
 
               <EquityCurveSvg curve={rep().equityCurve} initialCapital={s().initialCapital} benchmarkCoin={s().benchmarkCoin} />
@@ -1845,12 +1930,22 @@ export default function WalletBacktestView(props: WalletBacktestViewProps) {
                                         {(tr) => {
                                           const dec = roughDecimals(tr.entryPx);
                                           const canJump = tr.status === 'closed' && tr.closedAt !== null;
+                                          const liveUsd = Number.isFinite(tr.liveNotionalUsd) ? (tr.liveNotionalUsd ?? 0) : 0;
                                           return (
                                             <tr
                                               classList={{ clickable: canJump }}
+                                              tabIndex={canJump ? 0 : undefined}
+                                              role={canJump ? 'button' : undefined}
                                               title={canJump ? 'Click to jump chart to this shadow trade' : undefined}
                                               onClick={() => {
                                                 if (canJump && tr.closedAt !== null) {
+                                                  props.onJumpChart?.(tr.coin, tr.openedAt, tr.closedAt);
+                                                }
+                                              }}
+                                              onKeyDown={(e) => {
+                                                if (!canJump || tr.closedAt === null) return;
+                                                if (e.key === 'Enter' || e.key === ' ') {
+                                                  e.preventDefault();
                                                   props.onJumpChart?.(tr.coin, tr.openedAt, tr.closedAt);
                                                 }
                                               }}
@@ -1861,7 +1956,7 @@ export default function WalletBacktestView(props: WalletBacktestViewProps) {
                                                   {' '}
                                                   <span
                                                     class="wi-badge warn"
-                                                    title={`Dispatched to live_exec ($${(tr.liveNotionalUsd ?? 0).toFixed(0)}${tr.liveQty ? ` · qty ${tr.liveQty}` : ''}${tr.liveStopOrderId ? ` · SL ${tr.liveStopOrderId}` : ''})`}
+                                                    title={`Dispatched to live_exec ($${liveUsd.toFixed(0)}${tr.liveQty ? ` · qty ${tr.liveQty}` : ''}${tr.liveStopOrderId ? ` · SL ${tr.liveStopOrderId}` : ''})`}
                                                   >
                                                     EXEC
                                                   </span>

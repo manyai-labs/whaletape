@@ -634,6 +634,20 @@ async fn load_strategies_sql(
 ) -> anyhow::Result<Vec<ShadowStrategyRow>> {
     let client = pool.get().await?;
     let rows = match (owner_filter, active_only) {
+        (Some(own), true) => {
+            client
+                .query(
+                    "SELECT id, owner, name, wallets, mode, sizing, size_value, leverage, slippage_bps, fee_bps,
+                            stop_loss_pct, take_profit_pct, coins, min_consensus, initial_capital, equity, active, notify_telegram,
+                            cohort, cohort_coin, rebalance_hours, last_rebalanced_at,
+                            live_enabled, live_mode, live_max_notional_usd, live_daily_loss_cap_usd, promoted_at, created_at, updated_at
+                     FROM whale_shadow_strategy
+                     WHERE owner = $1 AND active = TRUE
+                     ORDER BY live_enabled DESC, updated_at DESC",
+                    &[&own],
+                )
+                .await?
+        }
         (Some(own), false) => {
             client
                 .query(
@@ -884,7 +898,7 @@ async fn evaluate_once(
         let mut strategies = load_strategies_sql(&state.work, None, true).await?;
         // Auto-demote any promoted strategy whose approved `live_mode` does not match the running
         // server `TRADOOR_LIVE_EXEC` mode (prevents dry_run/testnet promotions escalating into live mainnet!).
-        if let Ok(rebal_client) = state.work.get().await {
+        if let Ok(mut rebal_client) = state.work.get().await {
             for s in &mut strategies {
                 if s.live_enabled && s.live_mode.as_deref() != Some(cur_live_mode) {
                     let _ = rebal_client
@@ -905,23 +919,14 @@ async fn evaluate_once(
                     s.live_mode = None;
                 }
             }
-            // Auto-rebalance dynamic Smart Money cohort baskets when due (preserving configured min_consensus).
-            for idx in 0..strategies.len() {
-                let (sid, cid_opt, coin_opt, rebal_h, last_rebal) = {
-                    let s = &strategies[idx];
-                    (
-                        s.id,
-                        s.cohort.clone(),
-                        s.cohort_coin.clone(),
-                        s.rebalance_hours,
-                        s.last_rebalanced_at,
-                    )
-                };
-                if !should_rebalance_cohort(cid_opt.as_deref(), rebal_h, last_rebal, now) {
+            // Auto-rebalance dynamic Smart Money cohort baskets under the global advisory lock so
+            // concurrent `create_shadow_strategy` / `update_shadow_strategy` requests cannot overshoot `MAX_GLOBAL_SHADOW_WALLETS`.
+            for s in &mut strategies {
+                if !should_rebalance_cohort(s.cohort.as_deref(), s.rebalance_hours, s.last_rebalanced_at, now) {
                     continue;
                 }
-                let Some(cid) = cid_opt.as_deref() else { continue };
-                let Some(def) = hl.resolve_cohort(cid, coin_opt.as_deref()) else { continue };
+                let Some(cid) = s.cohort.as_deref() else { continue };
+                let Some(def) = hl.resolve_cohort(cid, s.cohort_coin.as_deref()) else { continue };
                 let next_wallets: Vec<String> = def
                     .wallets
                     .into_iter()
@@ -931,33 +936,51 @@ async fn evaluate_once(
                 if next_wallets.is_empty() {
                     continue;
                 }
-                // Check global active pin budget before updating wallets.
-                let mut projected: HashSet<String> = strategies
-                    .iter()
-                    .filter(|other| other.id != sid)
-                    .flat_map(|other| other.wallets.iter().cloned())
-                    .collect();
+                let Ok(tx) = rebal_client.transaction().await else { continue };
+                if tx
+                    .execute("SELECT pg_advisory_xact_lock($1)", &[&SHADOW_GLOBAL_LOCK_KEY])
+                    .await
+                    .is_err()
+                {
+                    continue;
+                }
+                let Ok(other_rows) = tx
+                    .query(
+                        "SELECT wallets FROM whale_shadow_strategy WHERE active = TRUE AND id <> $1",
+                        &[&s.id],
+                    )
+                    .await
+                else {
+                    continue;
+                };
+                let mut projected: HashSet<String> = HashSet::new();
+                for row in other_rows {
+                    let ws: Vec<String> = row.get(0);
+                    for w in ws {
+                        projected.insert(w);
+                    }
+                }
                 for w in &next_wallets {
                     projected.insert(w.clone());
                 }
                 if projected.len() > MAX_GLOBAL_SHADOW_WALLETS {
-                    tracing::debug!(strategy_id = sid, cohort = %cid, "skipping cohort rebalance: global wallet pool full");
+                    tracing::debug!(strategy_id = s.id, cohort = %cid, "skipping cohort rebalance: global wallet pool full");
                     continue;
                 }
-                if rebal_client
+                if tx
                     .execute(
                         "UPDATE whale_shadow_strategy
                          SET wallets = $2, last_rebalanced_at = $3, updated_at = $3
                          WHERE id = $1 AND active = TRUE",
-                        &[&sid, &next_wallets, &now],
+                        &[&s.id, &next_wallets, &now],
                     )
                     .await
                     .is_ok()
+                    && tx.commit().await.is_ok()
                 {
-                    let s = &mut strategies[idx];
                     if s.wallets != next_wallets {
                         tracing::info!(
-                            strategy_id = sid,
+                            strategy_id = s.id,
                             cohort = %cid,
                             wallets = next_wallets.len(),
                             "rebalanced dynamic Smart Money cohort shadow basket"
@@ -1118,7 +1141,7 @@ async fn evaluate_once(
                                 "closed live_exec position for shadow trade exit"
                             );
                             let live_scale = if trade.notional_usd > 0.0 && trade.live_notional_usd > 0.0 {
-                                (trade.live_notional_usd / trade.notional_usd).clamp(0.0, 1.0)
+                                (trade.live_notional_usd / trade.notional_usd).max(0.0)
                             } else {
                                 0.0
                             };
@@ -1135,7 +1158,7 @@ async fn evaluate_once(
                                 .query_one(
                                     "SELECT COALESCE(SUM(
                                          CASE WHEN notional_usd > 0 AND live_notional_usd > 0
-                                              THEN net_pnl_usd * LEAST(1.0, GREATEST(0.0, live_notional_usd / notional_usd))
+                                              THEN net_pnl_usd * GREATEST(0.0, live_notional_usd / notional_usd)
                                               ELSE 0.0 END
                                      ), 0.0)::double precision
                                      FROM whale_shadow_trade
@@ -1340,7 +1363,7 @@ async fn evaluate_once(
                                 .query_one(
                                     "SELECT COALESCE(SUM(
                                          CASE WHEN notional_usd > 0 AND live_notional_usd > 0
-                                              THEN net_pnl_usd * LEAST(1.0, GREATEST(0.0, live_notional_usd / notional_usd))
+                                              THEN net_pnl_usd * GREATEST(0.0, live_notional_usd / notional_usd)
                                               ELSE 0.0 END
                                      ), 0.0)::double precision
                                      FROM whale_shadow_trade
@@ -1386,14 +1409,23 @@ async fn evaluate_once(
                                     "promoted shadow strategy live_exec dispatch"
                                 );
                                 if matches!(rec.kind, ExecOutcomeKind::Submitted | ExecOutcomeKind::DryRunSimulated) {
-                                    let _ = client
+                                    if let Err(e) = client
                                         .execute(
                                             "UPDATE whale_shadow_trade
                                              SET live_submitted = TRUE, live_notional_usd = $2, live_qty = $3, live_stop_order_id = $4
                                              WHERE id = $1",
                                             &[&trade_id, &rec.notional_usd, &rec.quantity, &rec.stop_client_order_id],
                                         )
-                                        .await;
+                                        .await
+                                    {
+                                        tracing::error!(
+                                            strategy_id = strat.id,
+                                            trade_id,
+                                            coin = %coin,
+                                            error = %e,
+                                            "CRITICAL: failed to persist live_submitted attribution on whale_shadow_trade"
+                                        );
+                                    }
                                 } else if rec.kind == ExecOutcomeKind::Killed {
                                     strat.live_enabled = false;
                                     let _ = client
@@ -2203,7 +2235,7 @@ pub async fn demote_shadow_strategy(
 /// Telegram `/shadow [id]` — inspect the caller's Live Forward Shadow strategies and graduation gates.
 pub async fn handle_telegram_shadow(state: &AppState, owner_id: &str, args: &str) -> String {
     let now = now_ms();
-    let strategies = match load_strategies_sql(&state.work, Some(owner_id), false).await {
+    let strategies = match load_strategies_sql(&state.pool, Some(owner_id), false).await {
         Ok(s) => s,
         Err(_) => return "Could not load shadow strategies from Postgres right now.".to_string(),
     };
@@ -2212,10 +2244,10 @@ pub async fn handle_telegram_shadow(state: &AppState, owner_id: &str, args: &str
     }
     let live_snap = LiveExecSnapshot::from_executor(&state.live_exec);
     let ids: Vec<i64> = strategies.iter().map(|s| s.id).collect();
-    let open_trades = load_trades_for_strategies(&state.work, &ids, true)
+    let open_trades = load_trades_for_strategies(&state.pool, &ids, true)
         .await
         .unwrap_or_default();
-    let closed_stats = load_closed_stats_sql(&state.work, &ids)
+    let closed_stats = load_closed_stats_sql(&state.pool, &ids)
         .await
         .unwrap_or_default();
     let mut open_by_strat: HashMap<i64, Vec<ShadowTradeRow>> = HashMap::new();
@@ -2360,9 +2392,10 @@ pub async fn handle_telegram_demote(state: &AppState, owner_id: &str, args: &str
     }
 }
 
-/// Summary lines for `daily_report::build`: global active shadow strategies, promoted count & top R.
-pub async fn daily_digest_summary(state: &AppState) -> Vec<String> {
-    let Ok(strategies) = load_strategies_sql(&state.pool, None, true).await else {
+/// Summary lines for `daily_report`: active shadow strategies (scoped to `owner_filter` for tenant isolation),
+/// promoted count, and top R basket.
+pub async fn daily_digest_summary(state: &AppState, owner_filter: Option<&str>) -> Vec<String> {
+    let Ok(strategies) = load_strategies_sql(&state.pool, owner_filter, true).await else {
         return Vec::new();
     };
     if strategies.is_empty() {

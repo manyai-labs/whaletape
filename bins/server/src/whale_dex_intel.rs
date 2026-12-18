@@ -160,6 +160,10 @@ fn gmx_pool_for(market_addr: &str) -> Option<&'static GmxPool> {
     GMX_POOLS.iter().find(|p| p.address.eq_ignore_ascii_case(market_addr))
 }
 
+pub(crate) fn gmx_known_pool(market_addr: &str) -> Option<(String, i32)> {
+    gmx_pool_for(market_addr).map(|p| (p.coin.to_string(), p.token_decimals))
+}
+
 pub(crate) fn gmx_coin_label(market_addr: &str) -> (String, i32) {
     match gmx_pool_for(market_addr) {
         Some(p) => (p.coin.to_string(), p.token_decimals),
@@ -613,16 +617,18 @@ impl DexIntelService {
 
     async fn post_graphql(&self, url: &str, query: &str) -> anyhow::Result<Value> {
         let body = json!({ "query": query }).to_string();
-        let res = self
+        let resp = self
             .http
             .post(url)
             .header("content-type", "application/json")
             .body(body)
             .send()
             .await?
-            .error_for_status()?
-            .bytes()
-            .await?;
+            .error_for_status()?;
+        if resp.content_length().is_some_and(|n| n as usize > MAX_HTTP_BYTES) {
+            anyhow::bail!("upstream GraphQL content-length exceeds {MAX_HTTP_BYTES} byte cap");
+        }
+        let res = resp.bytes().await?;
         let parsed = decode_json_bytes(&res)?;
         if let Some(errs) = parsed.get("errors").and_then(Value::as_array).filter(|e| !e.is_empty()) {
             anyhow::bail!("graphql error: {}", errs[0]);
@@ -687,7 +693,7 @@ impl DexIntelService {
         }
     }
 
-    async fn fetch_gmx_profile(&self, addr: &str, now: i64) -> DexWalletProfile {
+    async fn fetch_gmx_profile(&self, addr: &str, now: i64) -> (DexWalletProfile, bool) {
         // GMX Subsquid stores EIP-55 checksummed addresses; query both EIP-55 and lowercase via `account_in`
         // in a single combined GraphQL call across Arbitrum + Avalanche.
         let checksummed = eip55_checksum(addr);
@@ -698,6 +704,7 @@ impl DexIntelService {
             self.post_graphql(GMX_ARB_URL, &query),
             self.post_graphql(GMX_AVAX_URL, &query),
         );
+        let upstream_ok = arb.is_ok() || avax.is_ok();
         let mut wins = 0u64;
         let mut losses = 0u64;
         let mut realized_pnl = 0.0f64;
@@ -730,75 +737,93 @@ impl DexIntelService {
         positions.sort_by(|a, b| b.notional_usd.total_cmp(&a.notional_usd));
         let unrealized_pnl: f64 = positions.iter().map(|p| p.unrealized_pnl).sum();
         let closed = wins.saturating_add(losses);
-        DexWalletProfile {
-            venue: "gmx-perp".to_string(),
-            wallet: addr.to_string(),
-            updated_at: now,
-            account_value_usd: (max_cap > 0.0).then_some(max_cap),
-            realized_pnl_usd: has_stats.then_some(realized_pnl),
-            unrealized_pnl_usd: unrealized_pnl,
-            total_volume_usd: (volume > 0.0).then_some(volume),
-            wins: (closed > 0).then_some(wins),
-            losses: (closed > 0).then_some(losses),
-            win_rate: (closed > 0).then(|| (wins as f64) / (closed as f64)),
-            positions,
-            note: Some("Live GMX v2 Arbitrum + Avalanche Subsquid state".into()),
-        }
+        let note = if upstream_ok {
+            "Live GMX v2 Arbitrum + Avalanche Subsquid state"
+        } else {
+            "GMX v2 Subsquid temporarily unavailable (showing cached fallback if present)"
+        };
+        (
+            DexWalletProfile {
+                venue: "gmx-perp".to_string(),
+                wallet: addr.to_string(),
+                updated_at: now,
+                account_value_usd: (max_cap > 0.0).then_some(max_cap),
+                realized_pnl_usd: has_stats.then_some(realized_pnl),
+                unrealized_pnl_usd: unrealized_pnl,
+                total_volume_usd: (volume > 0.0).then_some(volume),
+                wins: (closed > 0).then_some(wins),
+                losses: (closed > 0).then_some(losses),
+                win_rate: (closed > 0).then(|| (wins as f64) / (closed as f64)),
+                positions,
+                note: Some(note.into()),
+            },
+            upstream_ok,
+        )
     }
 
-    async fn fetch_lighter_profile(&self, idx: u64, canonical: &str, now: i64) -> DexWalletProfile {
+    async fn fetch_lighter_profile(&self, idx: u64, canonical: &str, now: i64) -> (DexWalletProfile, bool) {
         let url = format!("{LIGHTER_ACCOUNT_URL}?by=index&value={idx}");
         if let Ok(resp) = self.http.get(&url).send().await
             && resp.status().is_success()
+            && !resp.content_length().is_some_and(|n| n as usize > MAX_HTTP_BYTES)
             && let Ok(bytes) = resp.bytes().await
             && let Ok(body) = decode_json_bytes(&bytes)
             && let Some(prof) = parse_lighter_account(&body, canonical, now)
         {
-            return prof;
+            return (prof, true);
         }
-        DexWalletProfile {
-            venue: "lighter-perp".to_string(),
-            wallet: canonical.to_string(),
-            updated_at: now,
-            account_value_usd: None,
-            realized_pnl_usd: None,
-            unrealized_pnl_usd: 0.0,
-            total_volume_usd: None,
-            wins: None,
-            losses: None,
-            win_rate: None,
-            positions: Vec::new(),
-            note: Some("Lighter account state temporarily unavailable".into()),
-        }
+        (
+            DexWalletProfile {
+                venue: "lighter-perp".to_string(),
+                wallet: canonical.to_string(),
+                updated_at: now,
+                account_value_usd: None,
+                realized_pnl_usd: None,
+                unrealized_pnl_usd: 0.0,
+                total_volume_usd: None,
+                wins: None,
+                losses: None,
+                win_rate: None,
+                positions: Vec::new(),
+                note: Some("Lighter account state temporarily unavailable".into()),
+            },
+            false,
+        )
     }
 
-    async fn fetch_drift_profile(&self, addr: &str, now: i64) -> DexWalletProfile {
+    async fn fetch_drift_profile(&self, addr: &str, now: i64) -> (DexWalletProfile, bool) {
         let settle_url = format!("{DRIFT_REST}/user/{addr}/settlePnl?limit=100");
         let trades_url = format!("{DRIFT_REST}/user/{addr}/trades?limit=100");
         let fetch = |url: String| {
             let http = self.http.clone();
             async move {
-                let bytes = http
+                let resp = http
                     .get(&url)
                     .header("accept-encoding", "gzip")
                     .send()
                     .await
                     .ok()?
                     .error_for_status()
-                    .ok()?
-                    .bytes()
-                    .await
                     .ok()?;
+                if resp.content_length().is_some_and(|n| n as usize > MAX_HTTP_BYTES) {
+                    return None;
+                }
+                let bytes = resp.bytes().await.ok()?;
                 decode_json_bytes(&bytes).ok()
             }
         };
         let (settle, trades) = tokio::join!(fetch(settle_url), fetch(trades_url));
-        parse_drift_wallet(
+        let upstream_ok = settle.is_some() || trades.is_some();
+        let mut prof = parse_drift_wallet(
             &settle.unwrap_or_else(|| json!({})),
             &trades.unwrap_or_else(|| json!({})),
             addr,
             now,
-        )
+        );
+        if !upstream_ok {
+            prof.note = Some("Drift Velocity API temporarily unavailable".into());
+        }
+        (prof, upstream_ok)
     }
 
     pub async fn wallet_profile(
@@ -845,13 +870,14 @@ impl DexIntelService {
         let profile = if let Some(p) = cached {
             p
         } else {
-            let fetched = match v.as_str() {
+            let (fetched, upstream_ok) = match v.as_str() {
                 "gmx-perp" => self.fetch_gmx_profile(&normalized_wallet, now).await,
                 "lighter-perp" => self.fetch_lighter_profile(lighter_idx.unwrap_or(0), &normalized_wallet, now).await,
                 "drift-perp" => self.fetch_drift_profile(&normalized_wallet, now).await,
                 _ => unreachable!(),
             };
-            if let Ok(mut cache) = self.profile_cache.lock() {
+            // Only cache successful upstream responses so transient timeouts aren't pinned for 60s.
+            if upstream_ok && let Ok(mut cache) = self.profile_cache.lock() {
                 if cache.len() >= PROFILE_CACHE_MAX {
                     cache.retain(|_, (at, _)| at.elapsed() < PROFILE_CACHE_TTL);
                     if cache.len() >= PROFILE_CACHE_MAX
@@ -931,7 +957,7 @@ pub fn normalize_dex_venue(raw: &str) -> Option<&'static str> {
 }
 
 /// Telegram `/dex <gmx|lighter|drift> <address>` — inspect live cross-DEX positions & PnL.
-pub async fn handle_telegram_dex(state: &AppState, args: &str) -> String {
+pub async fn handle_telegram_dex(state: &AppState, owner_id: &str, args: &str) -> String {
     let mut parts = args.split_whitespace();
     let Some(raw_venue) = parts.next() else {
         return "Usage: /dex <gmx|lighter|drift> <wallet>\nExamples:\n• /dex gmx 0x...\n• /dex lighter lighter#1\n• /dex drift <solana-pubkey>".to_string();
@@ -942,7 +968,11 @@ pub async fn handle_telegram_dex(state: &AppState, args: &str) -> String {
     let Some(venue) = normalize_dex_venue(raw_venue) else {
         return format!("Unsupported venue '{raw_venue}'. Use gmx, lighter, or drift.");
     };
-    let val = match state.dex_intel.wallet_profile(&state.work, venue, raw_addr).await {
+    let rate_key = format!("tg_dex:{owner_id}");
+    if !state.limits.take(limits::LONG_SHORT, &rate_key) {
+        return "Too many /dex lookups — wait a few seconds and try again.".to_string();
+    }
+    let val = match state.dex_intel.wallet_profile(&state.pool, venue, raw_addr).await {
         Ok(v) => v,
         Err(ApiError(_, msg)) => return format!("DEX lookup rejected: {msg}"),
     };

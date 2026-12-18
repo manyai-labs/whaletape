@@ -1730,6 +1730,10 @@ async fn call_mcp_tool(state: &AppState, headers: &HeaderMap, name: &str, args: 
             Ok((serde_json::to_string_pretty(&res).unwrap_or_default(), res))
         }
         "get_dex_wallet_profile" => {
+            let client_key = crate::limits::client(headers).unwrap_or_else(|| "mcp_dex".to_string());
+            if !state.limits.take(crate::limits::LONG_SHORT, &client_key) {
+                return Err("rate limit exceeded for get_dex_wallet_profile; wait a moment".into());
+            }
             let raw_venue = args
                 .get("venue")
                 .and_then(Value::as_str)

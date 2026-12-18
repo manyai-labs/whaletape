@@ -160,7 +160,7 @@ pub fn hl_cloid(seed: u64, is_stop: bool) -> String {
     format!("0x7d0a{tag:02x}0000000000{seed:016x}")
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct LiveExecConfig {
     pub mode: ExecMode,
     pub venue: ExecVenue,
@@ -177,6 +177,24 @@ pub struct LiveExecConfig {
     pub hl_account_address: String,
     /// Optional Hyperliquid vault address (`TRADOOR_LIVE_HL_VAULT`).
     pub hl_vault_address: Option<String>,
+}
+
+impl std::fmt::Debug for LiveExecConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LiveExecConfig")
+            .field("mode", &self.mode)
+            .field("venue", &self.venue)
+            .field("allowlist", &self.allowlist)
+            .field("max_order_usd", &self.max_order_usd)
+            .field("max_total_usd", &self.max_total_usd)
+            .field("max_daily_loss_usd", &self.max_daily_loss_usd)
+            .field("api_key", &if self.api_key.is_empty() { "<empty>" } else { "<redacted>" })
+            .field("api_secret", &if self.api_secret.is_empty() { "<empty>" } else { "<redacted>" })
+            .field("hl_private_key", &if self.hl_private_key.is_empty() { "<empty>" } else { "<redacted>" })
+            .field("hl_account_address", &self.hl_account_address)
+            .field("hl_vault_address", &self.hl_vault_address)
+            .finish()
+    }
 }
 
 impl Default for LiveExecConfig {
@@ -291,6 +309,8 @@ impl LiveExecConfig {
                     Some("invalid TRADOOR_LIVE_HL_VAULT address")
                 } else if !self.hl_account_address.is_empty() && parse_hex_addr_20(&self.hl_account_address).is_none() {
                     Some("invalid TRADOOR_LIVE_HL_ACCOUNT address")
+                } else if self.hl_account_address.is_empty() && self.hl_vault_address.is_none() {
+                    Some("missing TRADOOR_LIVE_HL_ACCOUNT (or TRADOOR_LIVE_HL_VAULT) for Hyperliquid position/PnL reconciliation")
                 } else {
                     None
                 }
@@ -450,7 +470,7 @@ fn symbol_for_coin(coin: &str) -> String {
 }
 
 /// Hyperliquid perpetual coin naming preserves `k`-prefixed coins (`kPEPE`, `kSHIB`, `kBONK`)
-/// and native symbols (`HYPE`, `PURR`, `BTC`, `ETH`, `SOL`).
+/// including mapping Binance/canonical `1000PEPE` -> `kPEPE`, and native symbols (`HYPE`, `BTC`).
 pub fn hl_coin_name(coin: &str) -> String {
     let t = coin.trim();
     let stripped = t
@@ -458,16 +478,13 @@ pub fn hl_coin_name(coin: &str) -> String {
         .or_else(|| t.strip_suffix("usdt"))
         .filter(|s| !s.is_empty())
         .unwrap_or(t);
-    if let Some(rest) = stripped.strip_prefix('k').or_else(|| stripped.strip_prefix('K'))
-        && !rest.is_empty()
-        && matches!(
-            rest.to_ascii_uppercase().as_str(),
-            "PEPE" | "SHIB" | "BONK" | "FLOKI" | "LUNC" | "NEIRO" | "DOGS"
-        )
+    let up = stripped.to_ascii_uppercase();
+    if let Some(rest) = up.strip_prefix("1000").or_else(|| up.strip_prefix('K'))
+        && matches!(rest, "PEPE" | "SHIB" | "BONK" | "FLOKI" | "LUNC" | "NEIRO" | "DOGS")
     {
-        return format!("k{}", rest.to_ascii_uppercase());
+        return format!("k{rest}");
     }
-    stripped.to_ascii_uppercase()
+    up
 }
 
 fn venue_symbol_for_coin(venue: ExecVenue, coin: &str) -> String {
@@ -498,10 +515,23 @@ fn price_decimals(px: f64) -> usize {
 }
 
 /// Validates risk & stop invariants and produces a paired entry + exchange-side `STOP_MARKET` plan.
+#[allow(dead_code)]
 pub fn build_entry_and_stop_orders(
     req: &SignalOrderRequest,
     max_order_usd: f64,
     now_ms: i64,
+) -> Result<OrderPlan, String> {
+    build_entry_and_stop_orders_for_venue(req, max_order_usd, now_ms, ExecVenue::Binance)
+}
+
+/// Venue-aware order planner: Binance USD-M enforces `$5` minimum and Binance lot decimals;
+/// Hyperliquid enforces `$10` minimum and 5-decimal BTC-compatible micro-capital pre-planning
+/// (exact `szDecimals` from `/info` `meta` is enforced again before signing).
+pub fn build_entry_and_stop_orders_for_venue(
+    req: &SignalOrderRequest,
+    max_order_usd: f64,
+    now_ms: i64,
+    venue: ExecVenue,
 ) -> Result<OrderPlan, String> {
     if !req.entry_price.is_finite() || req.entry_price <= 0.0 {
         return Err("invalid entry_price".into());
@@ -534,11 +564,21 @@ pub fn build_entry_and_stop_orders(
         .filter(|v| v.is_finite() && *v > 0.0)
         .map_or(max_order_usd, |ov| ov.min(max_order_usd));
     let notional_usd = (effective_cap * req.risk_mult.min(1.0)).min(effective_cap);
-    if notional_usd < 5.0 {
-        return Err(format!("notional ${notional_usd:.2} below $5 exchange minimum"));
+    let min_notional = match venue {
+        ExecVenue::Binance => 5.0,
+        ExecVenue::Hyperliquid => 10.0,
+    };
+    if notional_usd < min_notional {
+        return Err(format!(
+            "notional ${notional_usd:.2} below ${min_notional:.0} {} minimum",
+            venue.as_str()
+        ));
     }
-    let symbol = symbol_for_coin(&req.coin);
-    let qdec = qty_decimals(&symbol);
+    let symbol = venue_symbol_for_coin(venue, &req.coin);
+    let qdec = match venue {
+        ExecVenue::Binance => qty_decimals(&symbol),
+        ExecVenue::Hyperliquid => 5,
+    };
     let scale = 10_f64.powi(qdec as i32);
     let raw_qty = ((notional_usd / req.entry_price) * scale).floor() / scale;
     if raw_qty <= 0.0 {
@@ -623,12 +663,15 @@ struct LiveExecRuntime {
     last_reconcile: Option<ReconcileReport>,
 }
 
+type HlMetaCache = (i64, HashMap<String, (u32, u32)>);
+
 pub struct LiveExecutor {
     cfg: LiveExecConfig,
     killed: AtomicBool,
     killed_at: AtomicI64,
     hl_nonce: AtomicU64,
-    hl_meta: tokio::sync::RwLock<(i64, HashMap<String, (u32, u32)>)>,
+    hl_meta: tokio::sync::RwLock<HlMetaCache>,
+    submit_lock: tokio::sync::Mutex<()>,
     rt: Mutex<LiveExecRuntime>,
     http: reqwest::Client,
 }
@@ -665,6 +708,7 @@ impl LiveExecutor {
             killed_at: AtomicI64::new(0),
             hl_nonce: AtomicU64::new(now.max(0) as u64),
             hl_meta: tokio::sync::RwLock::new((0, HashMap::new())),
+            submit_lock: tokio::sync::Mutex::new(()),
             rt: Mutex::new(LiveExecRuntime {
                 kill_reason: None,
                 day_bucket: now.div_euclid(DAY_MS),
@@ -689,6 +733,11 @@ impl LiveExecutor {
     }
 
     fn hl_query_user(&self) -> Option<String> {
+        if let Some(vault) = self.cfg.hl_vault_address.as_deref()
+            && parse_hex_addr_20(vault).is_some()
+        {
+            return Some(vault.to_ascii_lowercase());
+        }
         if !self.cfg.hl_account_address.is_empty() && parse_hex_addr_20(&self.cfg.hl_account_address).is_some() {
             return Some(self.cfg.hl_account_address.to_ascii_lowercase());
         }
@@ -1061,7 +1110,7 @@ impl LiveExecutor {
             return rec;
         }
 
-        let mut plan = match build_entry_and_stop_orders(req, self.cfg.max_order_usd, now) {
+        let mut plan = match build_entry_and_stop_orders_for_venue(req, self.cfg.max_order_usd, now, self.cfg.venue) {
             Ok(p) => p,
             Err(reason) => {
                 let rec = ExecActionRecord::simple(
@@ -1082,6 +1131,22 @@ impl LiveExecutor {
             let seed = self.hl_next_nonce();
             plan.client_order_id = hl_cloid(seed, false);
             plan.stop_client_order_id = hl_cloid(seed, true);
+        }
+
+        // Serialize order admission & exchange submission so concurrent signals cannot breach `max_total_usd`.
+        let _submit_guard = self.submit_lock.lock().await;
+        if self.is_killed() {
+            let rec = ExecActionRecord::simple(
+                now,
+                ExecOutcomeKind::Killed,
+                req.source.clone(),
+                plan.symbol,
+                req.side.clone(),
+                0.0,
+                "kill switch is engaged".into(),
+            );
+            self.record_action(rec.clone());
+            return rec;
         }
 
         // Check total live notional & daily loss ceiling atomically before sending.
@@ -1448,9 +1513,10 @@ impl LiveExecutor {
                     return rec;
                 }
                 let statuses = resp["response"]["data"]["statuses"].as_array();
-                let entry_err = statuses.and_then(|a| a.first()).and_then(|s| s["error"].as_str());
-                let entry_filled = statuses.and_then(|a| a.first()).is_some_and(|s| s.get("filled").is_some());
-                let stop_err = statuses.and_then(|a| a.get(1)).and_then(|s| s["error"].as_str());
+                let entry_st = statuses.and_then(|a| a.first());
+                let stop_st = statuses.and_then(|a| a.get(1));
+                let entry_err = entry_st.and_then(|s| s["error"].as_str());
+                let entry_filled = entry_st.and_then(|s| s.get("filled"));
                 if let Some(e) = entry_err {
                     let rec = ExecActionRecord::simple(
                         now,
@@ -1464,7 +1530,7 @@ impl LiveExecutor {
                     self.record_action(rec.clone());
                     return rec;
                 }
-                if !entry_filled {
+                let Some(filled_obj) = entry_filled else {
                     let rec = ExecActionRecord::simple(
                         now,
                         ExecOutcomeKind::Failed,
@@ -1476,26 +1542,71 @@ impl LiveExecutor {
                     );
                     self.record_action(rec.clone());
                     return rec;
-                }
-                if let Some(se) = stop_err {
-                    // Entry filled without stop protection -> emergency reduce-only IOC flatten + kill switch!
-                    let flat_px_w = hl_sign::to_wire(hl_sign::round_price(stop_lim_px, sz_dec));
-                    let (fp, fj) = build_hl_reduce_close_action(asset_id, !is_buy, &flat_px_w, &qty_w);
-                    let _ = self.hl_post_signed(base_url, &fp, fj).await;
-                    let _ = self.engage_kill_switch(&format!("hl_stop_failed_flattened_{}: {se}", plan.symbol));
+                };
+                // Parse actual filled quantity & average fill price (handles partial IOC fills accurately).
+                let filled_sz = filled_obj["totalSz"]
+                    .as_str()
+                    .and_then(|s| s.parse::<f64>().ok())
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                    .unwrap_or(raw_sz);
+                let filled_avg_px = filled_obj["avgPx"]
+                    .as_str()
+                    .and_then(|s| s.parse::<f64>().ok())
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                    .unwrap_or(req.entry_price);
+                let filled_notional = filled_sz * filled_avg_px;
+                let filled_qty_w = hl_sign::to_wire(hl_sign::round_size(filled_sz, sz_dec).max(filled_sz));
+
+                // Require explicit confirmation that the paired stop-loss order is resting or waitingForTrigger.
+                let stop_ok = stop_st.is_some_and(|s| {
+                    s.get("error").is_none()
+                        && (s.get("resting").is_some() || s.get("waitingForTrigger").is_some())
+                });
+                if !stop_ok {
+                    let stop_detail = stop_st
+                        .and_then(|s| s["error"].as_str().map(str::to_string).or_else(|| Some(s.to_string())))
+                        .unwrap_or_else(|| "missing stop status in HL response".to_string());
+                    let flat_px = if is_buy {
+                        filled_avg_px * (1.0 - HL_CLOSE_SLIPPAGE_PCT)
+                    } else {
+                        filled_avg_px * (1.0 + HL_CLOSE_SLIPPAGE_PCT)
+                    };
+                    let flat_px_w = hl_sign::to_wire(hl_sign::round_price(flat_px, sz_dec));
+                    let (fp, fj) = build_hl_reduce_close_action(asset_id, !is_buy, &flat_px_w, &filled_qty_w);
+                    let flat_outcome = match self.hl_post_signed(base_url, &fp, fj).await {
+                        Ok(fresp) => {
+                            let ok = fresp["status"].as_str() == Some("ok")
+                                && fresp["response"]["data"]["statuses"]
+                                    .as_array()
+                                    .and_then(|a| a.first())
+                                    .is_some_and(|s| s.get("filled").is_some());
+                            if ok {
+                                "emergency flatten FILLED".to_string()
+                            } else {
+                                let msg = format!("emergency flatten UNCONFIRMED: {}", fresp.to_string().chars().take(120).collect::<String>());
+                                tracing::error!(symbol = %plan.symbol, qty = %filled_qty_w, detail = %msg, "CRITICAL: HL emergency flatten did not confirm fill");
+                                msg
+                            }
+                        }
+                        Err(ferr) => {
+                            tracing::error!(symbol = %plan.symbol, qty = %filled_qty_w, error = %ferr, "CRITICAL: HL emergency flatten transport error");
+                            format!("emergency flatten FAILED: {ferr}")
+                        }
+                    };
+                    let _ = self.engage_kill_switch(&format!("hl_stop_unconfirmed_{}: {stop_detail}", plan.symbol));
                     let rec = ExecActionRecord::simple(
                         now,
                         ExecOutcomeKind::Failed,
                         req.source.clone(),
                         plan.symbol.clone(),
                         req.side.clone(),
-                        eff_notional,
-                        format!("HL stop failed after fill; emergency flatten attempted & kill switch engaged: {se}"),
+                        filled_notional,
+                        format!("HL stop unconfirmed after fill ({stop_detail}); {flat_outcome} & kill switch engaged"),
                     );
                     self.record_action(rec.clone());
                     return rec;
                 }
-                let signed = if is_buy { eff_notional } else { -eff_notional };
+                let signed = if is_buy { filled_notional } else { -filled_notional };
                 if let Ok(mut rt) = self.rt.lock() {
                     *rt.tracked_positions.entry(plan.symbol.clone()).or_insert(0.0) += signed;
                 }
@@ -1505,9 +1616,9 @@ impl LiveExecutor {
                     source: req.source.clone(),
                     symbol: plan.symbol.clone(),
                     side: req.side.clone(),
-                    notional_usd: eff_notional,
-                    detail: format!("HL submitted IOC entry + normalTpsl SL @ {stop_trig_w}"),
-                    quantity: Some(qty_w),
+                    notional_usd: filled_notional,
+                    detail: format!("HL submitted IOC entry @ {filled_avg_px:.4} + normalTpsl SL @ {stop_trig_w}"),
+                    quantity: Some(filled_qty_w),
                     stop_client_order_id: Some(plan.stop_client_order_id.clone()),
                 };
                 self.record_action(rec.clone());
@@ -1569,25 +1680,7 @@ impl LiveExecutor {
                 return rec;
             }
         };
-        // 1. Best-effort cancel of paired SL by cloid
-        if let Some(cid) = stop_cloid.filter(|s| s.starts_with("0x")) {
-            let cp = MsgPack::Map(vec![
-                ("type", MsgPack::Str("cancelByCloid")),
-                (
-                    "cancels",
-                    MsgPack::Arr(vec![MsgPack::Map(vec![
-                        ("asset", MsgPack::Uint(asset_id as u64)),
-                        ("cloid", MsgPack::Str(cid)),
-                    ])]),
-                ),
-            ]);
-            let cj = json!({
-                "type": "cancelByCloid",
-                "cancels": [{ "asset": asset_id, "cloid": cid }]
-            });
-            let _ = self.hl_post_signed(base_url, &cp, cj).await;
-        }
-        // 2. Submit reduce-only IOC market close
+        // 1. Validate live_qty and fetch fresh Hyperliquid mid price BEFORE touching the protective SL.
         let Some(qty_str) = live_qty.map(str::trim).filter(|s| !s.is_empty()) else {
             let rec = ExecActionRecord::simple(
                 now,
@@ -1602,27 +1695,56 @@ impl LiveExecutor {
             return rec;
         };
         let qty_f = qty_str.parse::<f64>().unwrap_or(0.0);
-        let est_px = if qty_f > 0.0 && live_notional_usd > 0.0 {
+        let fallback_px = if qty_f > 0.0 && live_notional_usd > 0.0 {
             live_notional_usd / qty_f
         } else {
             1.0
         };
+        let live_mid = self
+            .hl_post_json(&format!("{base_url}/info"), &json!({ "type": "allMids" }))
+            .await
+            .ok()
+            .and_then(|v| v.get(coin).and_then(|p| p.as_str()).and_then(|s| s.parse::<f64>().ok()))
+            .filter(|p| p.is_finite() && *p > 0.0)
+            .unwrap_or(fallback_px);
         let close_is_buy = !was_long;
         let close_px = if close_is_buy {
-            est_px * (1.0 + HL_CLOSE_SLIPPAGE_PCT)
+            live_mid * (1.0 + HL_CLOSE_SLIPPAGE_PCT)
         } else {
-            est_px * (1.0 - HL_CLOSE_SLIPPAGE_PCT)
+            live_mid * (1.0 - HL_CLOSE_SLIPPAGE_PCT)
         };
         let close_px_w = hl_sign::to_wire(hl_sign::round_price(close_px, sz_dec));
         let (ap, aj) = build_hl_reduce_close_action(asset_id, close_is_buy, &close_px_w, qty_str);
         match self.hl_post_signed(base_url, &ap, aj).await {
             Ok(resp) => {
-                let err_msg = resp["response"]["data"]["statuses"]
+                let first_st = resp["response"]["data"]["statuses"]
                     .as_array()
-                    .and_then(|a| a.first())
-                    .and_then(|s| s["error"].as_str());
-                let already_flat = err_msg.is_some_and(|e| e.to_ascii_lowercase().contains("reduce only"));
-                if resp["status"].as_str() == Some("ok") && (err_msg.is_none() || already_flat) {
+                    .and_then(|a| a.first());
+                let err_msg = first_st.and_then(|s| s["error"].as_str());
+                let filled = first_st.is_some_and(|s| s.get("filled").is_some());
+                let already_flat = err_msg.is_some_and(|e| {
+                    let low = e.to_ascii_lowercase();
+                    low.contains("reduce only") || low.contains("zero position")
+                });
+                if resp["status"].as_str() == Some("ok") && (filled || already_flat) {
+                    // 2. Only cancel paired SL AFTER reduce-only close is confirmed filled (or already flat).
+                    if let Some(cid) = stop_cloid.filter(|s| s.starts_with("0x")) {
+                        let cp = MsgPack::Map(vec![
+                            ("type", MsgPack::Str("cancelByCloid")),
+                            (
+                                "cancels",
+                                MsgPack::Arr(vec![MsgPack::Map(vec![
+                                    ("asset", MsgPack::Uint(asset_id as u64)),
+                                    ("cloid", MsgPack::Str(cid)),
+                                ])]),
+                            ),
+                        ]);
+                        let cj = json!({
+                            "type": "cancelByCloid",
+                            "cancels": [{ "asset": asset_id, "cloid": cid }]
+                        });
+                        let _ = self.hl_post_signed(base_url, &cp, cj).await;
+                    }
                     if live_notional_usd.is_finite()
                         && live_notional_usd > 0.0
                         && let Ok(mut rt) = self.rt.lock()
@@ -1640,7 +1762,7 @@ impl LiveExecutor {
                         coin.into(),
                         close_side.into(),
                         live_notional_usd.max(0.0),
-                        format!("HL reduceOnly IOC close qty={qty_str}"),
+                        format!("HL reduceOnly IOC close qty={qty_str} @ mid~{live_mid:.4}"),
                     );
                     self.record_action(rec.clone());
                     rec
@@ -1652,7 +1774,10 @@ impl LiveExecutor {
                         coin.into(),
                         close_side.into(),
                         live_notional_usd.max(0.0),
-                        format!("HL close rejected: {}", err_msg.unwrap_or("unknown error")),
+                        format!(
+                            "HL close did not fill (SL preserved): {}",
+                            err_msg.unwrap_or("unfilled IOC")
+                        ),
                     );
                     self.record_action(rec.clone());
                     rec
@@ -2296,6 +2421,8 @@ mod tests {
         assert_eq!(ExecVenue::parse("binance"), ExecVenue::Binance);
         assert_eq!(hl_coin_name("HYPE"), "HYPE");
         assert_eq!(hl_coin_name("kpepe"), "kPEPE");
+        assert_eq!(hl_coin_name("1000PEPE"), "kPEPE");
+        assert_eq!(hl_coin_name("1000SHIBUSDT"), "kSHIB");
         assert_eq!(hl_coin_name("BTCUSDT"), "BTC");
 
         // Testnet with missing/bad private key MUST refuse to arm.
@@ -2308,13 +2435,29 @@ mod tests {
         };
         assert!(bad_cfg.arm_block_reason().is_some());
 
-        // Valid Anvil dev key derives known address 0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266 and arms testnet.
+        // Valid Anvil dev key without TRADOOR_LIVE_HL_ACCOUNT/VAULT MUST refuse to arm on Testnet/Live.
         let dev_key = "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80";
+        let missing_acct_cfg = LiveExecConfig {
+            mode: ExecMode::Testnet,
+            venue: ExecVenue::Hyperliquid,
+            allowlist: ["wallet_shadow".into()].into_iter().collect(),
+            hl_private_key: dev_key.into(),
+            ..Default::default()
+        };
+        assert!(missing_acct_cfg.arm_block_reason().is_some());
+
+        // Debug output MUST redact private keys and API secrets.
+        let dbg = format!("{missing_acct_cfg:?}");
+        assert!(!dbg.contains("ac0974bec39a"), "Debug leaked hl_private_key: {dbg}");
+        assert!(dbg.contains("<redacted>"));
+
+        // With explicit master account address, Testnet arms cleanly and derives known signer address.
         let good_cfg = LiveExecConfig {
             mode: ExecMode::Testnet,
             venue: ExecVenue::Hyperliquid,
             allowlist: ["wallet_shadow".into()].into_iter().collect(),
             hl_private_key: dev_key.into(),
+            hl_account_address: "0x70997970C51812dc3A010C7d01b50e0d17dc79C8".into(),
             ..Default::default()
         };
         assert_eq!(good_cfg.arm_block_reason(), None);
@@ -2322,6 +2465,10 @@ mod tests {
         assert_eq!(
             exec_test.hl_signer_address().as_deref(),
             Some("0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266")
+        );
+        assert_eq!(
+            exec_test.hl_query_user().as_deref(),
+            Some("0x70997970c51812dc3a010c7d01b50e0d17dc79c8")
         );
         let st = exec_test.status_json();
         assert_eq!(st["venue"], "hyperliquid");
@@ -2339,7 +2486,7 @@ mod tests {
         let sig = tradoor_trade::sign(&digest, &key_bytes).unwrap();
         assert!(sig[64] == 27 || sig[64] == 28);
 
-        // DryRun on Hyperliquid venue executes HL-native coin HYPE & releases tracked notional cleanly.
+        // DryRun on Hyperliquid venue executes HL-native coin HYPE AND $50 micro-capital BTC cleanly!
         let dry_hl = LiveExecutor::new(LiveExecConfig {
             mode: ExecMode::DryRun,
             venue: ExecVenue::Hyperliquid,
@@ -2348,6 +2495,23 @@ mod tests {
             max_total_usd: 200.0,
             ..Default::default()
         });
+        let btc_micro = SignalOrderRequest {
+            source: "wallet_shadow".into(),
+            coin: "BTC".into(),
+            side: "long".into(),
+            entry_price: 90_000.0,
+            stop_price: 88_200.0,
+            risk_mult: 1.0,
+            paper_trade_id: Some(8),
+            max_notional_override_usd: Some(50.0),
+        };
+        let r_btc = dry_hl.submit_signal(&btc_micro).await;
+        assert_eq!(r_btc.kind, ExecOutcomeKind::DryRunSimulated, "$50 BTC must work on HL 5-decimal sizing");
+        assert_eq!(r_btc.symbol, "BTC");
+        let _ = dry_hl
+            .close_signal_position("wallet_shadow", "BTC", "long", r_btc.notional_usd, r_btc.quantity.as_deref(), r_btc.stop_client_order_id.as_deref())
+            .await;
+
         let hype_req = SignalOrderRequest {
             source: "wallet_shadow".into(),
             coin: "HYPE".into(),

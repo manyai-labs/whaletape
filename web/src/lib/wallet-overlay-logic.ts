@@ -362,18 +362,25 @@ export interface ShadowEquitySeries {
   liveNotionalSum: number;
 }
 
-/** Build a chronological MTM equity & drawdown curve from a shadow strategy's trade ledger. */
+/** Build a chronological MTM equity & drawdown curve from a shadow strategy's trade ledger.
+ *  When `realizedPnlUsd` is provided and older trades were truncated by the 500-row API cap,
+ *  anchors the visible curve's starting point so the curve ends cleanly at `mtmEquity`. */
 export function buildShadowEquityCurve(
   initialCapital: number,
   createdAt: number,
   mtmEquity: number,
   trades: readonly ShadowTradeItem[],
   nowMs = Date.now(),
+  realizedPnlUsd?: number,
 ): ShadowEquitySeries {
   const init = Number.isFinite(initialCapital) && initialCapital > 0 ? initialCapital : 10_000;
+  const safeNow = Number.isFinite(nowMs) && nowMs > 0 ? nowMs : Date.now();
+  const safeTs = (ts: number | null | undefined, fallback: number): number =>
+    typeof ts === 'number' && Number.isFinite(ts) && ts > 0 ? ts : fallback;
+
   const closed = [...trades]
     .filter((t) => t.status === 'closed' && Number.isFinite(t.netPnlUsd))
-    .sort((a, b) => (a.closedAt ?? a.openedAt) - (b.closedAt ?? b.openedAt) || a.id - b.id);
+    .sort((a, b) => safeTs(a.closedAt ?? a.openedAt, 0) - safeTs(b.closedAt ?? b.openedAt, 0) || a.id - b.id);
 
   let liveCount = 0;
   let liveNotionalSum = 0;
@@ -384,18 +391,27 @@ export function buildShadowEquityCurve(
     }
   }
 
-  const startT = Number.isFinite(createdAt) && createdAt > 0 ? createdAt : (closed[0]?.openedAt ?? nowMs - 60_000);
-  const points: EquityPoint[] = [{ t: startT, equity: init, drawdownPct: 0, benchmarkEquity: null }];
-  let eq = init;
-  let peak = init;
-  let maxDdPct = 0;
+  const closedSum = closed.reduce((s, t) => s + t.netPnlUsd, 0);
+  const startEq =
+    realizedPnlUsd !== undefined && Number.isFinite(realizedPnlUsd) && Math.abs(realizedPnlUsd - closedSum) > 0.01
+      ? Math.max(0, init + (realizedPnlUsd - closedSum))
+      : init;
+
+  const firstClosedT = closed[0] ? safeTs(closed[0].openedAt, safeNow - 60_000) : safeNow - 60_000;
+  const startT = Number.isFinite(createdAt) && createdAt > 0 ? createdAt : firstClosedT;
+  const points: EquityPoint[] = [{ t: startT, equity: startEq, drawdownPct: 0, benchmarkEquity: null }];
+  let eq = startEq;
+  let peak = Math.max(init, startEq);
+  let maxDdPct = peak > 0 ? Math.max(0, ((peak - eq) / peak) * 100) : 0;
 
   for (const t of closed) {
     eq = Math.max(0, eq + t.netPnlUsd);
     if (eq > peak) peak = eq;
     const ddPct = peak > 0 ? ((peak - eq) / peak) * 100 : 0;
     if (ddPct > maxDdPct) maxDdPct = ddPct;
-    const ts = Math.max(points[points.length - 1]!.t, t.closedAt ?? t.openedAt);
+    const prevT = points[points.length - 1]!.t;
+    const rawT = safeTs(t.closedAt ?? t.openedAt, prevT);
+    const ts = Math.max(prevT, rawT);
     points.push({ t: ts, equity: eq, drawdownPct: ddPct, benchmarkEquity: null });
   }
 
@@ -403,7 +419,7 @@ export function buildShadowEquityCurve(
   if (curMtm > peak) peak = curMtm;
   const curDdPct = peak > 0 ? ((peak - curMtm) / peak) * 100 : 0;
   if (curDdPct > maxDdPct) maxDdPct = curDdPct;
-  const endT = Math.max(points[points.length - 1]!.t + 1, nowMs);
+  const endT = Math.max(points[points.length - 1]!.t + 1, safeNow);
   points.push({ t: endT, equity: curMtm, drawdownPct: curDdPct, benchmarkEquity: null });
 
   return {
@@ -424,19 +440,20 @@ export function buildShadowTradesOverlay(
 ): WalletChartOverlay {
   const closedAsCopy: WalletCopyTrade[] = [];
   const openLevels: WalletOverlayLevel[] = [];
-  const counts = new Map<string, number>();
+  const openCounts = new Map<string, number>();
 
   for (const t of trades) {
     const coin = canonicalCoin(t.coin);
     if (!coin || !Number.isFinite(t.entryPx) || t.entryPx <= 0) continue;
-    counts.set(coin, (counts.get(coin) ?? 0) + 1);
     if (t.status === 'closed' && t.exitPx !== null && Number.isFinite(t.exitPx) && t.exitPx > 0) {
+      const opened = Number.isFinite(t.openedAt) ? t.openedAt : 0;
+      const closed = t.closedAt !== null && Number.isFinite(t.closedAt) ? Math.max(opened, t.closedAt) : opened;
       closedAsCopy.push({
         id: t.id,
         coin,
         side: t.side,
-        entryTime: t.openedAt,
-        exitTime: t.closedAt ?? t.openedAt,
+        entryTime: opened,
+        exitTime: closed,
         entryPx: t.entryPx,
         exitPx: t.exitPx,
         notionalUsd: t.notionalUsd,
@@ -449,6 +466,7 @@ export function buildShadowTradesOverlay(
         sourceWallet: t.sourceWallets[0] ?? '',
       });
     } else if (t.status === 'open') {
+      openCounts.set(coin, (openCounts.get(coin) ?? 0) + 1);
       openLevels.push({
         coin,
         side: t.side,
@@ -465,7 +483,7 @@ export function buildShadowTradesOverlay(
   let focusCoin = base.focusCoin;
   if (!focusCoin && openLevels[0]) {
     let best = -1;
-    for (const [c, cnt] of counts.entries()) {
+    for (const [c, cnt] of openCounts.entries()) {
       if (cnt > best) {
         best = cnt;
         focusCoin = c;
@@ -479,11 +497,20 @@ export function buildShadowTradesOverlay(
   };
 }
 
-/** Export Live Forward Shadow trades to RFC-4180 CSV with spreadsheet formula neutralization. */
+/** Export Live Forward Shadow trades to RFC-4180 CSV with spreadsheet formula neutralization (CWE-1236). */
 export function shadowTradesToCsv(trades: readonly ShadowTradeItem[]): string {
   const safe = (raw: string): string => {
-    const t = /^[=+\-@\t\r]/.test(raw) ? `'${raw}` : raw;
+    const t = /^[\s\t\r\n]*[=+\-@|]|^[\t\r\n]/.test(raw) ? `'${raw}` : raw;
     return /[",\n\r]/.test(t) ? `"${t.replaceAll('"', '""')}"` : t;
+  };
+  const safeIso = (ms: number | null | undefined): string => {
+    if (typeof ms !== 'number' || !Number.isFinite(ms)) return '';
+    const d = new Date(ms);
+    return Number.isNaN(d.getTime()) ? '' : d.toISOString();
+  };
+  const safeNum = (v: number | null | undefined, digits: number, blankIfNull = false): string => {
+    if (v === null || v === undefined) return blankIfNull ? '' : (0).toFixed(digits);
+    return Number.isFinite(v) ? v.toFixed(digits) : blankIfNull ? '' : (0).toFixed(digits);
   };
   const header = [
     'id',
@@ -505,23 +532,23 @@ export function shadowTradesToCsv(trades: readonly ShadowTradeItem[]): string {
   ].join(',');
   const rows = trades.map((t) =>
     [
-      t.id,
-      safe(t.coin),
-      t.side,
-      t.status,
-      new Date(t.openedAt).toISOString(),
-      t.closedAt ? new Date(t.closedAt).toISOString() : '',
-      t.entryPx.toFixed(6),
-      t.exitPx !== null ? t.exitPx.toFixed(6) : '',
-      t.notionalUsd.toFixed(2),
-      t.netPnlUsd.toFixed(2),
-      t.returnPct.toFixed(2),
-      t.rMultiple !== null ? t.rMultiple.toFixed(2) : '',
-      safe(t.exitReason ?? ''),
+      Number.isFinite(t.id) ? String(t.id) : '',
+      safe(String(t.coin ?? '')),
+      safe(String(t.side ?? '')),
+      safe(String(t.status ?? '')),
+      safeIso(t.openedAt),
+      t.closedAt !== null && t.closedAt !== undefined ? safeIso(t.closedAt) : '',
+      safeNum(t.entryPx, 6),
+      safeNum(t.exitPx, 6, true),
+      safeNum(t.notionalUsd, 2),
+      safeNum(t.netPnlUsd, 2),
+      safeNum(t.returnPct, 2),
+      safeNum(t.rMultiple, 2, true),
+      safe(String(t.exitReason ?? '')),
       t.liveSubmitted ? 'true' : 'false',
-      (t.liveNotionalUsd ?? 0).toFixed(2),
-      safe(t.liveStopOrderId ?? ''),
+      safeNum(t.liveNotionalUsd ?? 0, 2),
+      safe(String(t.liveStopOrderId ?? '')),
     ].join(','),
   );
-  return [header, ...rows].join('\n');
+  return `${[header, ...rows].join('\n')}\n`;
 }

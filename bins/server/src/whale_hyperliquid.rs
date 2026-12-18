@@ -260,15 +260,16 @@ pub fn compute_copyability_score(
 ) -> (f64, &'static str) {
     let eff_pnl = if month.vlm > 10_000.0 { month.pnl } else { all_time.pnl };
     let eff_vlm = if month.vlm > 10_000.0 { month.vlm } else { all_time.vlm };
-    if !eff_pnl.is_finite() || !eff_vlm.is_finite() || eff_vlm <= 0.0 || eff_pnl <= 0.0 {
+    if !eff_pnl.is_finite() || !eff_vlm.is_finite() || eff_vlm < 10_000.0 || eff_pnl <= 0.0 {
         return (0.0, "unprofitable");
     }
     let edge_bps = (eff_pnl / eff_vlm) * 10_000.0;
-    let turnover = if account_value > 1_000.0 {
-        eff_vlm / account_value
+    let equity_base = if account_value.is_finite() && account_value > 0.0 {
+        account_value.max(100.0)
     } else {
-        eff_vlm / 50_000.0
+        50_000.0
     };
+    let turnover = eff_vlm / equity_base;
     let style = if turnover > 200.0 || edge_bps < 4.0 {
         "hft_mm"
     } else if turnover <= 45.0 && edge_bps >= 20.0 {
@@ -1592,6 +1593,7 @@ impl TrackerState {
             "roi" => "roi",
             "volume" | "vlm" => "volume",
             "accountValue" | "equity" => "accountValue",
+            "copyability" => "copyability",
             _ => "score",
         };
         let cap = limit.clamp(1, 100);
@@ -4077,5 +4079,39 @@ mod tests {
         let (sc_lose, style_lose) = compute_copyability_score(1_000_000.0, &losing, &losing);
         assert_eq!(style_lose, "unprofitable");
         assert_eq!(sc_lose, 0.0);
+
+        // Micro-volume dust (<$10k) and micro-account turnover must not be inflated.
+        let dust = WindowPerf { pnl: 50.0, roi: 0.5, vlm: 500.0 };
+        assert_eq!(compute_copyability_score(100.0, &dust, &dust), (0.0, "unprofitable"));
+
+        // leaderboard_snapshot(sort="copyability") must honor "copyability" sort key and rank swing whale #1.
+        let mut state = TrackerState::new(1_000);
+        state.apply_leaderboard_full(
+            vec![
+                SmartWalletEntry {
+                    address: wallet_addr(1),
+                    display_name: Some("HftBot".into()),
+                    account_value: 1_000_000.0,
+                    windows: WindowPerformances { day: hft_m, week: hft_m, month: hft_m, all_time: hft_m },
+                    smart_score: 95.0,
+                    consistency: 1.0,
+                },
+                SmartWalletEntry {
+                    address: wallet_addr(2),
+                    display_name: Some("SwingWhale".into()),
+                    account_value: 1_000_000.0,
+                    windows: WindowPerformances { day: swing_m, week: swing_m, month: swing_m, all_time: swing_m },
+                    smart_score: 75.0,
+                    consistency: 0.75,
+                },
+            ],
+            2_000,
+        );
+        let snap = state.leaderboard_snapshot("month", "copyability", 0.0, 10, None);
+        assert_eq!(snap["sort"], "copyability");
+        assert_eq!(snap["rows"][0]["displayName"], "SwingWhale");
+        assert_eq!(snap["rows"][0]["traderStyle"], "swing");
+        assert_eq!(snap["rows"][1]["displayName"], "HftBot");
+        assert_eq!(snap["rows"][1]["traderStyle"], "hft_mm");
     }
 }

@@ -196,4 +196,27 @@ Deno.test('shadow equity curve, chart overlay, and CSV export track live attribu
   const csv = shadowTradesToCsv(trades);
   assert(csv.includes('live_submitted,live_notional_usd,live_stop_order_id'));
   assert(csv.includes('true,75.00,st-99'));
+  assert(csv.endsWith('\n'));
+
+  // Anchored curve when >500 trades were truncated (realizedPnlUsd = +1500 vs visible closed sum -120)
+  const anchored = buildShadowEquityCurve(10_000, Number.NaN, 11_500, trades, 1_700_020_000_000, 1_500);
+  assertEquals(anchored.points[0]!.equity, 11_620);
+  assertEquals(anchored.points[anchored.points.length - 1]!.equity, 11_500);
+  assert(anchored.points.every((p) => Number.isFinite(p.t) && Number.isFinite(p.equity)));
+
+  // CSV formula neutralization (leading space, pipe, tab, non-finite timestamp/number)
+  const hostileCsv = shadowTradesToCsv([
+    {
+      ...trades[0]!,
+      coin: ' =HYPERLINK("http://evil")',
+      openedAt: Number.NaN,
+      closedAt: Number.POSITIVE_INFINITY,
+      exitPx: Number.NaN,
+      exitReason: '|cmd',
+      liveStopOrderId: '\t+1+1',
+    },
+  ]);
+  assert(hostileCsv.includes(`"' =HYPERLINK(""http://evil"")"`), `expected sanitized coin in ${hostileCsv}`);
+  assert(hostileCsv.includes("'|cmd"));
+  assert(hostileCsv.includes(`"'\t+1+1"`));
 });

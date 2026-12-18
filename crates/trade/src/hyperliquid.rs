@@ -62,9 +62,12 @@ pub fn pack_msgpack(v: &MsgPack<'_>, out: &mut Vec<u8>) {
             } else if n <= 0xff {
                 out.push(0xd9);
                 out.push(n as u8);
-            } else {
+            } else if n <= 0xffff {
                 out.push(0xda);
                 out.extend_from_slice(&(n as u16).to_be_bytes());
+            } else {
+                out.push(0xdb);
+                out.extend_from_slice(&(n as u32).to_be_bytes());
             }
             out.extend_from_slice(s.as_bytes());
         }
@@ -89,9 +92,12 @@ pub fn pack_msgpack(v: &MsgPack<'_>, out: &mut Vec<u8>) {
             let n = items.len();
             if n < 16 {
                 out.push(0x90 | n as u8);
-            } else {
+            } else if n <= 0xffff {
                 out.push(0xdc);
                 out.extend_from_slice(&(n as u16).to_be_bytes());
+            } else {
+                out.push(0xdd);
+                out.extend_from_slice(&(n as u32).to_be_bytes());
             }
             for item in items {
                 pack_msgpack(item, out);
@@ -101,9 +107,12 @@ pub fn pack_msgpack(v: &MsgPack<'_>, out: &mut Vec<u8>) {
             let n = entries.len();
             if n < 16 {
                 out.push(0x80 | n as u8);
-            } else {
+            } else if n <= 0xffff {
                 out.push(0xde);
                 out.extend_from_slice(&(n as u16).to_be_bytes());
+            } else {
+                out.push(0xdf);
+                out.extend_from_slice(&(n as u32).to_be_bytes());
             }
             for (k, val) in entries {
                 pack_msgpack(&MsgPack::Str(k), out);
