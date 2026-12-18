@@ -810,6 +810,15 @@ enum PollJob {
     OpenOrders(String),
 }
 
+#[derive(Clone, Debug)]
+struct RecordedFlip {
+    at: i64,
+    coin: String,
+    direction: &'static str,
+    wallet: String,
+    usd: f64,
+}
+
 struct TrackerState {
     wallets: HashMap<String, TrackedWallet>,
     hlp: Option<HlpSummary>,
@@ -817,6 +826,7 @@ struct TrackerState {
     leaderboard_updated_at: i64,
     last_mark_px: HashMap<String, (f64, i64)>,
     consensus_flip_cooldown: HashMap<(String, String), i64>,
+    recent_flips: VecDeque<RecordedFlip>,
     recent_changes: VecDeque<WhaleEventRow>,
     updated_at: i64,
     seq: u64,
@@ -831,6 +841,7 @@ impl TrackerState {
             leaderboard_updated_at: 0,
             last_mark_px: HashMap::new(),
             consensus_flip_cooldown: HashMap::new(),
+            recent_flips: VecDeque::with_capacity(MAX_RECENT_CHANGES),
             recent_changes: VecDeque::with_capacity(MAX_RECENT_CHANGES),
             updated_at: 0,
             seq: 0,
@@ -1280,6 +1291,17 @@ impl TrackerState {
                         let side = if delta_szi > 0.0 { "buy" } else { "sell" };
                         let same_dir = (old.szi > 0.0) == (new.szi > 0.0);
                         let action = if !same_dir {
+                            let flip_dir = if new.szi > 0.0 { "long" } else { "short" };
+                            if self.recent_flips.len() >= MAX_RECENT_CHANGES {
+                                self.recent_flips.pop_back();
+                            }
+                            self.recent_flips.push_front(RecordedFlip {
+                                at: now,
+                                coin: coin.clone(),
+                                direction: flip_dir,
+                                wallet: addr.to_string(),
+                                usd: delta_usd,
+                            });
                             if new.szi > 0.0 { "Flipped Long" } else { "Flipped Short" }
                         } else if new.szi.abs() > old.szi.abs() {
                             if new.szi > 0.0 { "Long" } else { "Short" }
@@ -1744,33 +1766,25 @@ impl TrackerState {
         let cutoff = now.saturating_sub(window_ms);
 
         // (coin, direction) -> wallet -> (max_usd, score, latest_at)
+        // Uses structured `recent_flips` recorded directly on side-change transitions (immune to displayName spoofing).
         let mut groups: HashMap<(String, String), HashMap<String, (f64, f64, i64)>> = HashMap::new();
-        for ev in &self.recent_changes {
-            if ev.at < cutoff {
+        for fl in &self.recent_flips {
+            if fl.at < cutoff {
                 continue;
             }
-            let Some(addr) = ev.wallet.as_deref() else { continue };
-            if addr == HLP_VAULT_ADDRESS {
+            if fl.wallet == HLP_VAULT_ADDRESS {
                 continue;
             }
-            let Some(sc) = score_by_addr.get(addr).copied().filter(|&s| s >= 55.0) else {
-                continue;
-            };
-            let Some(lbl) = ev.label.as_deref() else { continue };
-            let dir = if lbl.contains(" Flipped Long $") {
-                "long"
-            } else if lbl.contains(" Flipped Short $") {
-                "short"
-            } else {
+            let Some(sc) = score_by_addr.get(fl.wallet.as_str()).copied().filter(|&s| s >= 55.0) else {
                 continue;
             };
             let entry = groups
-                .entry((ev.coin.clone(), dir.to_string()))
+                .entry((fl.coin.clone(), fl.direction.to_string()))
                 .or_default()
-                .entry(addr.to_string())
-                .or_insert((0.0, sc, ev.at));
-            entry.0 = entry.0.max(ev.usd);
-            entry.2 = entry.2.max(ev.at);
+                .entry(fl.wallet.clone())
+                .or_insert((0.0, sc, fl.at));
+            entry.0 = entry.0.max(fl.usd);
+            entry.2 = entry.2.max(fl.at);
         }
 
         const FLIP_COOLDOWN_MS: i64 = 15 * 60_000;

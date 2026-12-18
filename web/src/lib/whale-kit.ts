@@ -7,7 +7,7 @@
  *  - IndexedDB ring hydration & cross-tab sync via `whale-store.ts`.
  *  - Optional rate-limited audio/desktop alerts via lazy `alert-ring.ts`.
  */
-import { createSignal, type Accessor } from 'solid-js';
+import { createSignal, untrack, type Accessor } from 'solid-js';
 import { createStore } from 'solid-js/store';
 import type { SocketState } from '../engine/streams';
 import { catalog, json as apiJson, type Product } from './api';
@@ -443,21 +443,29 @@ function openCoinWatcher(coin: string, anchorMarket: string): CoinWatcher {
     .catch(() => {});
 
   // 4) Server live SSE stream (carries server-detected Binance L2 walls/spoofs & region-blocked venues).
+  // Deferred onto a microtask so any sibling idle coin watchers finish reclaiming before opening a new SSE slot.
   if (typeof EventSource !== 'undefined') {
-    const es = new EventSource(`/api/whales/live?coin=${encodeURIComponent(coin)}`);
-    es.addEventListener('open', () => {
-      if (!closed) setServerLive(true);
-    });
-    es.addEventListener('whale', (e) => {
+    let es: EventSource | null = null;
+    queueMicrotask(() => {
       if (closed) return;
-      try {
-        const parsed = JSON.parse((e as MessageEvent).data) as unknown;
-        if (isValidEvent(parsed)) ingest([parsed], true);
-      } catch {
-        // ignore malformed frame
-      }
+      es = new EventSource(`/api/whales/live?coin=${encodeURIComponent(coin)}`);
+      es.addEventListener('open', () => {
+        if (!closed) setServerLive(true);
+      });
+      es.addEventListener('whale', (e) => {
+        if (closed) return;
+        try {
+          const parsed = JSON.parse((e as MessageEvent).data) as unknown;
+          if (isValidEvent(parsed)) ingest([parsed], true);
+        } catch {
+          // ignore malformed frame
+        }
+      });
     });
-    offs.push(() => es.close());
+    offs.push(() => {
+      es?.close();
+      es = null;
+    });
   }
 
   return {
@@ -473,29 +481,42 @@ function openCoinWatcher(coin: string, anchorMarket: string): CoinWatcher {
   };
 }
 
+let reclaimScheduled = false;
+function scheduleIdleWatcherReclaim(keepCoin: string): void {
+  if (reclaimScheduled) return;
+  reclaimScheduled = true;
+  queueMicrotask(() => {
+    reclaimScheduled = false;
+    untrack(() => {
+      for (const [idleCoin, idle] of coinWatchers) {
+        if (idle.users === 0 && idleCoin !== keepCoin) {
+          clearTimeout(idle.linger);
+          idle.close();
+          coinWatchers.delete(idleCoin);
+        }
+      }
+    });
+  });
+}
+
 /**
  * Hold cross-venue whale watching (prints, sweeps & big liquidations) for `market`'s coin.
- * Returns the resolved venue accessor and a release callback (with 5m linger on last user).
+ * Returns the resolved venue accessor and a release callback (with 5s linger on last user).
  */
 export function holdWhaleCoin(market: string, coinHint?: string): { coin: string; venues: Accessor<CoinVenueInfo[]>; release(): void } {
-  void hydrateWhales();
   const coin = coinHint || whaleCoinOf(market);
-  let w = coinWatchers.get(coin);
-  if (!w) {
-    // Reclaim idle coin watchers immediately before opening a new one so switching symbols
-    // never piles up lingering SSE streams against HTTP/1.1 browser connection caps.
-    for (const [idleCoin, idle] of coinWatchers) {
-      if (idle.users === 0 && idleCoin !== coin) {
-        clearTimeout(idle.linger);
-        idle.close();
-        coinWatchers.delete(idleCoin);
-      }
+  const w = untrack(() => {
+    void hydrateWhales();
+    let existing = coinWatchers.get(coin);
+    if (!existing) {
+      scheduleIdleWatcherReclaim(coin);
+      existing = openCoinWatcher(coin, market);
+      coinWatchers.set(coin, existing);
     }
-    w = openCoinWatcher(coin, market);
-    coinWatchers.set(coin, w);
-  }
-  clearTimeout(w.linger);
-  w.users += 1;
+    clearTimeout(existing.linger);
+    existing.users += 1;
+    return existing;
+  });
   let released = false;
   return {
     coin,
@@ -508,8 +529,11 @@ export function holdWhaleCoin(market: string, coinHint?: string): { coin: string
       cur.users = Math.max(0, cur.users - 1);
       if (cur.users > 0) return;
       cur.linger = setTimeout(() => {
-        cur.close();
-        coinWatchers.delete(coin);
+        if (cur.users > 0 || coinWatchers.get(coin) !== cur) return;
+        untrack(() => {
+          cur.close();
+          coinWatchers.delete(coin);
+        });
       }, LINGER_MS);
     },
   };

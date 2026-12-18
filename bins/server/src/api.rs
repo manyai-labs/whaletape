@@ -400,10 +400,8 @@ struct PositionsQuery {
 
 async fn whale_positions(State(state): State<AppState>, Query(q): Query<PositionsQuery>) -> ApiResult<Json<serde_json::Value>> {
     let coin = q.coin.as_deref().map(|s| s.trim().to_ascii_uppercase()).filter(|s| !s.is_empty());
-    if let Some(c) = &coin {
-        if !whales::valid_coin(c) {
-            return Err(ApiError::bad_request("coin must be 1 to 20 uppercase letters/digits, like BTC"));
-        }
+    if let Some(c) = &coin && !whales::valid_coin(c) {
+        return Err(ApiError::bad_request("coin must be 1 to 20 uppercase letters/digits, like BTC"));
     }
     let Some(hl) = state.hl_whales.as_ref() else {
         return Ok(Json(json!({ "trackedWallets": 0, "updatedAt": 0, "hlp": null, "positions": [], "orders": [], "coinExposure": [], "recentChanges": [] })));
@@ -444,16 +442,25 @@ async fn whale_leaderboard(
 async fn whale_cohorts(
     State(state): State<AppState>,
     Query(q): Query<PositionsQuery>,
-) -> Json<serde_json::Value> {
+) -> ApiResult<Json<serde_json::Value>> {
+    let coin_opt = match q.coin.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(c) => {
+            if !whales::valid_coin(c) {
+                return Err(ApiError::bad_request("invalid coin ticker"));
+            }
+            Some(c)
+        }
+        None => None,
+    };
     let Some(hl) = state.hl_whales.as_ref() else {
-        return Json(json!({
+        return Ok(Json(json!({
             "updatedAt": 0,
             "totalIndexed": 0,
-            "coin": q.coin.unwrap_or_else(|| "BTC".into()),
+            "coin": coin_opt.unwrap_or("BTC"),
             "cohorts": [],
-        }));
+        })));
     };
-    Json(hl.list_cohorts(q.coin.as_deref()))
+    Ok(Json(hl.list_cohorts(coin_opt)))
 }
 
 #[derive(serde::Deserialize)]
@@ -720,6 +727,13 @@ async fn whale_leaderboard_multi(
                 coins_count: d.open_positions.max(1) as i64,
             });
         }
+        // Re-sort combined rows so supplemented GMX v2 whales are never truncated past `limit`.
+        raw_rows.sort_by(|a, b| {
+            b.total_usd
+                .total_cmp(&a.total_usd)
+                .then_with(|| b.last_at.cmp(&a.last_at))
+                .then_with(|| a.wallet.cmp(&b.wallet))
+        });
     }
     let mut venues: Vec<serde_json::Value> = venue_pg
         .into_iter()

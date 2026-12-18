@@ -84,7 +84,7 @@ export interface WalletRecentEvent {
   price: number;
   qty: number;
   usd: number;
-  label?: string;
+  label?: string | null;
 }
 
 export interface WalletProfileSnapshot {

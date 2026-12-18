@@ -205,6 +205,8 @@
   position: absolute;
   bottom: 8px;
   left: 46px;
+  max-width: calc(100% - 54px);
+  overflow: hidden;
   z-index: 6;
   pointer-events: auto;
   display: inline-flex;
@@ -220,8 +222,8 @@
   color: var(--text);
   box-shadow: 0 1px 6px #0006;
 }
-.wh-wov-star { color: var(--primary); font-weight: 700; }
-.wh-wov-title { font-weight: 700; max-width: 150px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.wh-wov-star { color: var(--primary); font-weight: 700; flex-shrink: 0; }
+.wh-wov-title { font-weight: 700; min-width: 0; flex: 0 1 auto; max-width: 150px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .wh-wov-clear {
   display: inline-flex;
   align-items: center;

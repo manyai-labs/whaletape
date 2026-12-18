@@ -35,6 +35,8 @@ pub const PROMO_MIN_SL_PCT: f64 = 0.2;
 pub const PROMO_MAX_SL_PCT: f64 = 5.0;
 const DAY_MS: i64 = 86_400_000;
 const MAX_GLOBAL_SHADOW_WALLETS: usize = 24;
+const MAX_GLOBAL_ACTIVE_STRATEGIES: i64 = 150;
+const SHADOW_GLOBAL_LOCK_KEY: i64 = 7_100_001;
 const MAX_OPEN_SHADOW_TRADES: usize = 6;
 const TICK_INTERVAL: Duration = Duration::from_secs(30);
 const INITIAL_DELAY: Duration = Duration::from_secs(15);
@@ -52,6 +54,8 @@ pub struct ClosedTradeStats {
     pub wins: usize,
     pub realized_pnl: f64,
     pub total_r: f64,
+    /// True historical peak-to-trough max drawdown percentage across closed equity curve (0..=100).
+    pub max_drawdown_pct: f64,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -80,6 +84,7 @@ pub struct ShadowStrategyRow {
     pub rebalance_hours: i32,
     pub last_rebalanced_at: i64,
     pub live_enabled: bool,
+    pub live_mode: Option<String>,
     pub live_max_notional_usd: f64,
     pub live_daily_loss_cap_usd: f64,
     pub promoted_at: Option<i64>,
@@ -149,16 +154,28 @@ pub fn evaluate_promotion_readiness(
     } else {
         0.0
     };
-    let drawdown_pct = if strat.initial_capital > 0.0 && strat.equity < strat.initial_capital {
+    let eq_dd_pct = if strat.initial_capital.is_finite()
+        && strat.initial_capital > 0.0
+        && strat.equity.is_finite()
+        && strat.equity < strat.initial_capital
+    {
         ((strat.initial_capital - strat.equity) / strat.initial_capital) * 100.0
     } else {
         0.0
+    };
+    let drawdown_pct = if closed.max_drawdown_pct.is_finite() {
+        closed.max_drawdown_pct.max(eq_dd_pct).clamp(0.0, 100.0)
+    } else {
+        100.0
     };
 
     let trades_ok = closed.closed_n >= PROMO_MIN_CLOSED_TRADES;
     let r_ok = closed.total_r.is_finite() && closed.total_r >= PROMO_MIN_TOTAL_R;
     let wr_ok = closed.closed_n > 0 && win_rate >= PROMO_MIN_WIN_RATE;
-    let pnl_dd_ok = closed.realized_pnl > 0.0 && drawdown_pct <= PROMO_MAX_DRAWDOWN_PCT;
+    let pnl_dd_ok = closed.realized_pnl.is_finite()
+        && strat.equity.is_finite()
+        && closed.realized_pnl > 0.0
+        && drawdown_pct <= PROMO_MAX_DRAWDOWN_PCT;
     let sl_ok = strat
         .stop_loss_pct
         .is_some_and(|sl| sl.is_finite() && (PROMO_MIN_SL_PCT..=PROMO_MAX_SL_PCT).contains(&sl));
@@ -276,6 +293,12 @@ pub struct ShadowTradeRow {
     pub r_multiple: Option<f64>,
     pub exit_reason: Option<String>,
     pub source_wallets: Vec<String>,
+    pub live_submitted: bool,
+    pub live_notional_usd: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub live_qty: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub live_stop_order_id: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -613,7 +636,7 @@ async fn load_strategies_sql(
                     "SELECT id, owner, name, wallets, mode, sizing, size_value, leverage, slippage_bps, fee_bps,
                             stop_loss_pct, take_profit_pct, coins, min_consensus, initial_capital, equity, active, notify_telegram,
                             cohort, cohort_coin, rebalance_hours, last_rebalanced_at,
-                            live_enabled, live_max_notional_usd, live_daily_loss_cap_usd, promoted_at, created_at, updated_at
+                            live_enabled, live_mode, live_max_notional_usd, live_daily_loss_cap_usd, promoted_at, created_at, updated_at
                      FROM whale_shadow_strategy
                      WHERE owner = $1
                      ORDER BY updated_at DESC",
@@ -627,10 +650,10 @@ async fn load_strategies_sql(
                     "SELECT id, owner, name, wallets, mode, sizing, size_value, leverage, slippage_bps, fee_bps,
                             stop_loss_pct, take_profit_pct, coins, min_consensus, initial_capital, equity, active, notify_telegram,
                             cohort, cohort_coin, rebalance_hours, last_rebalanced_at,
-                            live_enabled, live_max_notional_usd, live_daily_loss_cap_usd, promoted_at, created_at, updated_at
+                            live_enabled, live_mode, live_max_notional_usd, live_daily_loss_cap_usd, promoted_at, created_at, updated_at
                      FROM whale_shadow_strategy
                      WHERE active = TRUE
-                     ORDER BY updated_at DESC
+                     ORDER BY live_enabled DESC, updated_at DESC
                      LIMIT 200",
                     &[],
                 )
@@ -642,9 +665,9 @@ async fn load_strategies_sql(
                     "SELECT id, owner, name, wallets, mode, sizing, size_value, leverage, slippage_bps, fee_bps,
                             stop_loss_pct, take_profit_pct, coins, min_consensus, initial_capital, equity, active, notify_telegram,
                             cohort, cohort_coin, rebalance_hours, last_rebalanced_at,
-                            live_enabled, live_max_notional_usd, live_daily_loss_cap_usd, promoted_at, created_at, updated_at
+                            live_enabled, live_mode, live_max_notional_usd, live_daily_loss_cap_usd, promoted_at, created_at, updated_at
                      FROM whale_shadow_strategy
-                     ORDER BY updated_at DESC
+                     ORDER BY live_enabled DESC, updated_at DESC
                      LIMIT 200",
                     &[],
                 )
@@ -677,11 +700,12 @@ async fn load_strategies_sql(
             rebalance_hours: r.get(20),
             last_rebalanced_at: r.get(21),
             live_enabled: r.get(22),
-            live_max_notional_usd: r.get(23),
-            live_daily_loss_cap_usd: r.get(24),
-            promoted_at: r.get(25),
-            created_at: r.get(26),
-            updated_at: r.get(27),
+            live_mode: r.get(23),
+            live_max_notional_usd: r.get(24),
+            live_daily_loss_cap_usd: r.get(25),
+            promoted_at: r.get(26),
+            created_at: r.get(27),
+            updated_at: r.get(28),
         })
         .collect())
 }
@@ -697,13 +721,15 @@ async fn load_trades_for_strategies(
     let client = pool.get().await?;
     let sql = if open_only {
         "SELECT id, strategy_id, coin, side, status, opened_at, closed_at, entry_px, exit_px,
-                notional_usd, margin_usd, fees_usd, slippage_usd, net_pnl_usd, return_pct, r_multiple, exit_reason, source_wallets
+                notional_usd, margin_usd, fees_usd, slippage_usd, net_pnl_usd, return_pct, r_multiple, exit_reason, source_wallets,
+                live_submitted, live_notional_usd, live_qty, live_stop_order_id
          FROM whale_shadow_trade
          WHERE strategy_id = ANY($1) AND status = 'open'
          ORDER BY opened_at DESC"
     } else {
         "SELECT id, strategy_id, coin, side, status, opened_at, closed_at, entry_px, exit_px,
-                notional_usd, margin_usd, fees_usd, slippage_usd, net_pnl_usd, return_pct, r_multiple, exit_reason, source_wallets
+                notional_usd, margin_usd, fees_usd, slippage_usd, net_pnl_usd, return_pct, r_multiple, exit_reason, source_wallets,
+                live_submitted, live_notional_usd, live_qty, live_stop_order_id
          FROM whale_shadow_trade
          WHERE strategy_id = ANY($1)
          ORDER BY opened_at DESC
@@ -731,6 +757,10 @@ async fn load_trades_for_strategies(
             r_multiple: r.get(15),
             exit_reason: r.get(16),
             source_wallets: r.get(17),
+            live_submitted: r.get(18),
+            live_notional_usd: r.get(19),
+            live_qty: r.get(20),
+            live_stop_order_id: r.get(21),
         })
         .collect())
 }
@@ -745,13 +775,38 @@ async fn load_closed_stats_sql(
     let client = pool.get().await?;
     let rows = client
         .query(
-            "SELECT strategy_id,
+            "WITH ordered AS (
+                 SELECT t.strategy_id,
+                        t.net_pnl_usd,
+                        COALESCE(t.r_multiple, 0)::double precision AS r_mult,
+                        s.initial_capital + SUM(t.net_pnl_usd) OVER (
+                            PARTITION BY t.strategy_id ORDER BY COALESCE(t.closed_at, t.opened_at), t.id
+                        ) AS eq_after,
+                        s.initial_capital
+                 FROM whale_shadow_trade t
+                 JOIN whale_shadow_strategy s ON s.id = t.strategy_id
+                 WHERE t.strategy_id = ANY($1) AND t.status <> 'open'
+             ),
+             peaks AS (
+                 SELECT strategy_id,
+                        net_pnl_usd,
+                        r_mult,
+                        eq_after,
+                        GREATEST(
+                            initial_capital,
+                            MAX(eq_after) OVER (
+                                PARTITION BY strategy_id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+                            )
+                        ) AS peak_eq
+                 FROM ordered
+             )
+             SELECT strategy_id,
                     COUNT(*)::bigint AS closed_n,
                     COALESCE(SUM(CASE WHEN net_pnl_usd > 0 THEN 1 ELSE 0 END), 0)::bigint AS wins,
                     COALESCE(SUM(net_pnl_usd), 0)::double precision AS realized_pnl,
-                    COALESCE(SUM(COALESCE(r_multiple, 0)), 0)::double precision AS total_r
-             FROM whale_shadow_trade
-             WHERE strategy_id = ANY($1) AND status <> 'open'
+                    COALESCE(SUM(r_mult), 0)::double precision AS total_r,
+                    COALESCE(MAX(CASE WHEN peak_eq > 0 THEN GREATEST(0.0, (peak_eq - eq_after) / peak_eq * 100.0) ELSE 0.0 END), 0.0)::double precision AS max_dd_pct
+             FROM peaks
              GROUP BY strategy_id",
             &[&strat_ids],
         )
@@ -766,6 +821,7 @@ async fn load_closed_stats_sql(
                 wins: r.get::<_, i64>(2).max(0) as usize,
                 realized_pnl: r.get(3),
                 total_r: r.get(4),
+                max_drawdown_pct: r.get::<_, f64>(5).clamp(0.0, 100.0),
             },
         );
     }
@@ -818,13 +874,36 @@ async fn evaluate_once(
         return Ok(());
     };
     let now = now_ms();
+    let cur_live_mode = state.live_exec.mode().as_str();
     let (strategies, all_wallets) = {
         let _guard = pin_sync_lock().lock().await;
         let mut strategies = load_strategies_sql(&state.work, None, true).await?;
-        // Auto-rebalance dynamic Smart Money cohort baskets when due.
+        // Auto-demote any promoted strategy whose approved `live_mode` does not match the running
+        // server `TRADOOR_LIVE_EXEC` mode (prevents dry_run/testnet promotions escalating into live mainnet!).
         if let Ok(rebal_client) = state.work.get().await {
+            for s in &mut strategies {
+                if s.live_enabled && s.live_mode.as_deref() != Some(cur_live_mode) {
+                    let _ = rebal_client
+                        .execute(
+                            "UPDATE whale_shadow_strategy
+                             SET live_enabled = FALSE, live_mode = NULL, updated_at = $2
+                             WHERE id = $1",
+                            &[&s.id, &now],
+                        )
+                        .await;
+                    tracing::warn!(
+                        strategy_id = s.id,
+                        approved_mode = ?s.live_mode,
+                        current_mode = cur_live_mode,
+                        "auto-demoted shadow strategy on live_exec mode mismatch"
+                    );
+                    s.live_enabled = false;
+                    s.live_mode = None;
+                }
+            }
+            // Auto-rebalance dynamic Smart Money cohort baskets when due (preserving configured min_consensus).
             for idx in 0..strategies.len() {
-                let (sid, cid_opt, coin_opt, rebal_h, last_rebal, cur_min_c) = {
+                let (sid, cid_opt, coin_opt, rebal_h, last_rebal) = {
                     let s = &strategies[idx];
                     (
                         s.id,
@@ -832,7 +911,6 @@ async fn evaluate_once(
                         s.cohort_coin.clone(),
                         s.rebalance_hours,
                         s.last_rebalanced_at,
-                        s.min_consensus,
                     )
                 };
                 if !should_rebalance_cohort(cid_opt.as_deref(), rebal_h, last_rebal, now) {
@@ -862,13 +940,12 @@ async fn evaluate_once(
                     tracing::debug!(strategy_id = sid, cohort = %cid, "skipping cohort rebalance: global wallet pool full");
                     continue;
                 }
-                let next_min_c = cur_min_c.clamp(1, next_wallets.len() as i32);
                 if rebal_client
                     .execute(
                         "UPDATE whale_shadow_strategy
-                         SET wallets = $2, min_consensus = $3, last_rebalanced_at = $4, updated_at = $4
+                         SET wallets = $2, last_rebalanced_at = $3, updated_at = $3
                          WHERE id = $1 AND active = TRUE",
-                        &[&sid, &next_wallets, &next_min_c, &now],
+                        &[&sid, &next_wallets, &now],
                     )
                     .await
                     .is_ok()
@@ -883,7 +960,6 @@ async fn evaluate_once(
                         );
                     }
                     s.wallets = next_wallets;
-                    s.min_consensus = next_min_c;
                     s.last_rebalanced_at = now;
                 }
             }
@@ -918,7 +994,7 @@ async fn evaluate_once(
 
     let mut client = state.work.get().await?;
 
-    for strat in strategies {
+    for mut strat in strategies {
         let all_baselined = strat
             .wallets
             .iter()
@@ -1017,94 +1093,115 @@ async fn evaluate_once(
                         if suppresses_same_dir_reentry(out.exit_reason) {
                             stopped_dir.insert((strat.id, trade.coin.clone()), cur_dir);
                         }
-                        if strat.live_enabled {
-                            let live_ntl = strat
-                                .live_max_notional_usd
-                                .min(state.live_exec.max_order_usd())
-                                .max(0.0);
-                            state.live_exec.release_dry_run_position(&trade.coin, &trade.side, live_ntl);
-                            let live_scale = if trade.notional_usd > 0.0 {
-                                (live_ntl / trade.notional_usd).clamp(0.0, 1.0)
+                        if trade.live_submitted {
+                            let close_rec = state
+                                .live_exec
+                                .close_signal_position(
+                                    LIVE_SHADOW_SOURCE,
+                                    &trade.coin,
+                                    &trade.side,
+                                    trade.live_notional_usd,
+                                    trade.live_qty.as_deref(),
+                                    trade.live_stop_order_id.as_deref(),
+                                )
+                                .await;
+                            tracing::info!(
+                                strategy_id = strat.id,
+                                trade_id = trade.id,
+                                coin = %trade.coin,
+                                kind = ?close_rec.kind,
+                                detail = %close_rec.detail,
+                                "closed live_exec position for shadow trade exit"
+                            );
+                            let live_scale = if trade.notional_usd > 0.0 && trade.live_notional_usd > 0.0 {
+                                (trade.live_notional_usd / trade.notional_usd).clamp(0.0, 1.0)
                             } else {
                                 0.0
                             };
                             let scaled_pnl = out.net_pnl_usd * live_scale;
-                            let global_breached = state.live_exec.note_realized_pnl(scaled_pnl, now);
+                            // Only feed simulated scaled PnL into `live_exec` in DryRun; Testnet/Live rely on exchange REALIZED_PNL.
+                            let global_breached = if state.live_exec.mode() == ExecMode::DryRun {
+                                state.live_exec.note_realized_pnl(scaled_pnl, now)
+                            } else {
+                                false
+                            };
                             let day_start = now - now.rem_euclid(DAY_MS);
-                            let strat_day_scaled_pnl: f64 = client
+                            let pnl_since = strat.promoted_at.map_or(day_start, |p| p.max(day_start));
+                            let strat_day_live_pnl: f64 = client
                                 .query_one(
                                     "SELECT COALESCE(SUM(
-                                         CASE WHEN notional_usd > 0
-                                              THEN net_pnl_usd * LEAST(1.0, GREATEST(0.0, $3::double precision / notional_usd))
+                                         CASE WHEN notional_usd > 0 AND live_notional_usd > 0
+                                              THEN net_pnl_usd * LEAST(1.0, GREATEST(0.0, live_notional_usd / notional_usd))
                                               ELSE 0.0 END
                                      ), 0.0)::double precision
                                      FROM whale_shadow_trade
-                                     WHERE strategy_id = $1 AND status <> 'open' AND closed_at >= $2",
-                                    &[&strat.id, &day_start, &live_ntl],
+                                     WHERE strategy_id = $1 AND status <> 'open' AND live_submitted = TRUE AND closed_at >= $2",
+                                    &[&strat.id, &pnl_since],
                                 )
                                 .await
                                 .map(|r| r.get(0))
                                 .unwrap_or(0.0);
-                            if global_breached
-                                || state.live_exec.is_killed()
-                                || strat_day_scaled_pnl <= -strat.live_daily_loss_cap_usd
+                            if strat.live_enabled
+                                && (global_breached
+                                    || state.live_exec.is_killed()
+                                    || strat_day_live_pnl <= -strat.live_daily_loss_cap_usd)
                             {
+                                strat.live_enabled = false;
+                                strat.live_mode = None;
                                 let _ = client
                                     .execute(
-                                        "UPDATE whale_shadow_strategy SET live_enabled = FALSE, updated_at = $2 WHERE id = $1",
+                                        "UPDATE whale_shadow_strategy SET live_enabled = FALSE, live_mode = NULL, updated_at = $2 WHERE id = $1",
                                         &[&strat.id, &now],
                                     )
                                     .await;
                                 tracing::warn!(
                                     strategy_id = strat.id,
-                                    strat_day_scaled_pnl,
+                                    strat_day_live_pnl,
                                     daily_cap = strat.live_daily_loss_cap_usd,
                                     "auto-demoted live shadow strategy due to daily loss cap or kill switch"
                                 );
-                                if strat.notify_telegram {
-                                    if let Some(notify) = state.notify.as_ref() {
-                                        let s_name = strat.name.clone();
-                                        let cap = strat.live_daily_loss_cap_usd;
-                                        notify
-                                            .send_to_owner(&strat.owner, move |offset| {
-                                                format!(
-                                                    "🛑 Live Shadow Auto-Demoted · {s_name}\n\
-                                                     Micro-capital live execution halted (daily loss cap ${cap:.0} or kill-switch triggered) · {}",
-                                                    telegram::stamp(now, offset)
-                                                )
-                                            })
-                                            .await;
-                                    }
+                                if strat.notify_telegram
+                                    && let Some(notify) = state.notify.as_ref()
+                                {
+                                    let s_name = strat.name.clone();
+                                    let cap = strat.live_daily_loss_cap_usd;
+                                    notify
+                                        .send_to_owner(&strat.owner, move |offset| {
+                                            format!(
+                                                "🛑 Live Shadow Auto-Demoted · {s_name}\n\
+                                                 Micro-capital live execution halted (daily loss cap ${cap:.0} or kill-switch triggered) · {}",
+                                                telegram::stamp(now, offset)
+                                            )
+                                        })
+                                        .await;
                                 }
                             }
                         }
-                        if strat.notify_telegram {
-                            if let Some(notify) = state.notify.as_ref() {
-                                let s_name = strat.name.clone();
-                                let c_name = trade.coin.clone();
-                                let s_side = trade.side.clone();
-                                let e_px = trade.entry_px;
-                                let out_c = out.clone();
-                                let eq_now = equity;
-                                notify
-                                    .send_to_owner(&strat.owner, move |offset| {
-                                        format_shadow_close_alert(
-                                            &s_name,
-                                            &c_name,
-                                            &s_side,
-                                            e_px,
-                                            out_c.exit_px,
-                                            out_c.net_pnl_usd,
-                                            out_c.return_pct,
-                                            out_c.r_multiple,
-                                            out_c.exit_reason,
-                                            eq_now,
-                                            now,
-                                            offset,
-                                        )
-                                    })
-                                    .await;
-                            }
+                        if strat.notify_telegram && let Some(notify) = state.notify.as_ref() {
+                            let s_name = strat.name.clone();
+                            let c_name = trade.coin.clone();
+                            let s_side = trade.side.clone();
+                            let e_px = trade.entry_px;
+                            let out_c = out.clone();
+                            let eq_now = equity;
+                            notify
+                                .send_to_owner(&strat.owner, move |offset| {
+                                    format_shadow_close_alert(
+                                        &s_name,
+                                        &c_name,
+                                        &s_side,
+                                        e_px,
+                                        out_c.exit_px,
+                                        out_c.net_pnl_usd,
+                                        out_c.return_pct,
+                                        out_c.r_multiple,
+                                        out_c.exit_reason,
+                                        eq_now,
+                                        now,
+                                        offset,
+                                    )
+                                })
+                                .await;
                         }
                     }
                     Ok(_) => {}
@@ -1174,11 +1271,12 @@ async fn evaluate_once(
             let entry_slip = (exec_entry - raw_px).abs() * qty;
             let side = if dir > 0 { "long" } else { "short" };
             match client
-                .execute(
+                .query_opt(
                     "INSERT INTO whale_shadow_trade
                      (strategy_id, coin, side, status, opened_at, entry_px, notional_usd, margin_usd, fees_usd, slippage_usd, source_wallets)
                      SELECT $1, $2, $3, 'open', $4, $5, $6, $7, $8, $9, $10
-                     WHERE EXISTS (SELECT 1 FROM whale_shadow_strategy WHERE id = $1 AND active = TRUE)",
+                     WHERE EXISTS (SELECT 1 FROM whale_shadow_strategy WHERE id = $1 AND active = TRUE)
+                     RETURNING id",
                     &[
                         &strat.id,
                         &coin,
@@ -1194,87 +1292,146 @@ async fn evaluate_once(
                 )
                 .await
             {
-                Ok(1) => {
+                Ok(Some(inserted_row)) => {
+                    let trade_id: i64 = inserted_row.get(0);
                     locked_margin += margin_usd;
                     open_count += 1;
                     changed = true;
                     if strat.live_enabled {
-                        if !state.live_exec.is_armed() || state.live_exec.is_killed() {
-                            let _ = client
-                                .execute(
-                                    "UPDATE whale_shadow_strategy SET live_enabled = FALSE, updated_at = $2 WHERE id = $1",
-                                    &[&strat.id, &now],
-                                )
-                                .await;
-                        } else if let Some(sl_pct) = strat
-                            .stop_loss_pct
-                            .filter(|v| v.is_finite() && (PROMO_MIN_SL_PCT..=PROMO_MAX_SL_PCT).contains(v))
-                        {
-                            let stop_price = if dir > 0 {
-                                exec_entry * (1.0 - sl_pct / 100.0)
-                            } else {
-                                exec_entry * (1.0 + sl_pct / 100.0)
-                            };
-                            let risk_mult = (strat.live_max_notional_usd / state.live_exec.max_order_usd().max(1.0))
-                                .clamp(0.05, 1.0);
-                            let req = SignalOrderRequest {
-                                source: LIVE_SHADOW_SOURCE.to_string(),
-                                coin: coin.clone(),
-                                side: side.to_string(),
-                                entry_price: exec_entry,
-                                stop_price,
-                                risk_mult,
-                                paper_trade_id: Some(strat.id),
-                            };
-                            let rec = state.live_exec.submit_signal(&req).await;
-                            tracing::info!(
-                                strategy_id = strat.id,
-                                coin = %coin,
-                                side = %side,
-                                kind = ?rec.kind,
-                                detail = %rec.detail,
-                                "promoted shadow strategy live_exec dispatch"
-                            );
-                            if rec.kind == ExecOutcomeKind::Killed {
+                        // Re-verify live_enabled + live_mode + daily loss cap immediately before submitting to close TOCTOU vs /demote.
+                        let live_check = client
+                            .query_opt(
+                                "SELECT live_enabled, live_mode, live_max_notional_usd, live_daily_loss_cap_usd, promoted_at
+                                 FROM whale_shadow_strategy
+                                 WHERE id = $1 AND active = TRUE",
+                                &[&strat.id],
+                            )
+                            .await
+                            .ok()
+                            .flatten();
+                        let still_live = live_check.as_ref().is_some_and(|r| {
+                            r.get::<_, bool>(0) && r.get::<_, Option<String>>(1).as_deref() == Some(cur_live_mode)
+                        });
+                        if !still_live || !state.live_exec.is_armed() || state.live_exec.is_killed() {
+                            strat.live_enabled = false;
+                            if still_live {
                                 let _ = client
                                     .execute(
-                                        "UPDATE whale_shadow_strategy SET live_enabled = FALSE, updated_at = $2 WHERE id = $1",
+                                        "UPDATE whale_shadow_strategy SET live_enabled = FALSE, live_mode = NULL, updated_at = $2 WHERE id = $1",
                                         &[&strat.id, &now],
                                     )
                                     .await;
                             }
+                        } else if let Some(r) = live_check
+                            && let Some(sl_pct) = strat
+                                .stop_loss_pct
+                                .filter(|v| v.is_finite() && (PROMO_MIN_SL_PCT..=PROMO_MAX_SL_PCT).contains(v))
+                        {
+                            let fresh_max_ntl: f64 = r.get(2);
+                            let fresh_daily_cap: f64 = r.get(3);
+                            let fresh_promoted_at: Option<i64> = r.get(4);
+                            let day_start = now - now.rem_euclid(DAY_MS);
+                            let pnl_since = fresh_promoted_at.map_or(day_start, |p| p.max(day_start));
+                            let strat_day_live_pnl: f64 = client
+                                .query_one(
+                                    "SELECT COALESCE(SUM(
+                                         CASE WHEN notional_usd > 0 AND live_notional_usd > 0
+                                              THEN net_pnl_usd * LEAST(1.0, GREATEST(0.0, live_notional_usd / notional_usd))
+                                              ELSE 0.0 END
+                                     ), 0.0)::double precision
+                                     FROM whale_shadow_trade
+                                     WHERE strategy_id = $1 AND status <> 'open' AND live_submitted = TRUE AND closed_at >= $2",
+                                    &[&strat.id, &pnl_since],
+                                )
+                                .await
+                                .map(|row| row.get(0))
+                                .unwrap_or(0.0);
+                            if strat_day_live_pnl <= -fresh_daily_cap {
+                                strat.live_enabled = false;
+                                let _ = client
+                                    .execute(
+                                        "UPDATE whale_shadow_strategy SET live_enabled = FALSE, live_mode = NULL, updated_at = $2 WHERE id = $1",
+                                        &[&strat.id, &now],
+                                    )
+                                    .await;
+                            } else {
+                                let stop_price = if dir > 0 {
+                                    exec_entry * (1.0 - sl_pct / 100.0)
+                                } else {
+                                    exec_entry * (1.0 + sl_pct / 100.0)
+                                };
+                                let req = SignalOrderRequest {
+                                    source: LIVE_SHADOW_SOURCE.to_string(),
+                                    coin: coin.clone(),
+                                    side: side.to_string(),
+                                    entry_price: exec_entry,
+                                    stop_price,
+                                    risk_mult: 1.0,
+                                    paper_trade_id: Some(trade_id),
+                                    max_notional_override_usd: Some(fresh_max_ntl),
+                                };
+                                let rec = state.live_exec.submit_signal(&req).await;
+                                tracing::info!(
+                                    strategy_id = strat.id,
+                                    trade_id,
+                                    coin = %coin,
+                                    side = %side,
+                                    kind = ?rec.kind,
+                                    notional_usd = rec.notional_usd,
+                                    detail = %rec.detail,
+                                    "promoted shadow strategy live_exec dispatch"
+                                );
+                                if matches!(rec.kind, ExecOutcomeKind::Submitted | ExecOutcomeKind::DryRunSimulated) {
+                                    let _ = client
+                                        .execute(
+                                            "UPDATE whale_shadow_trade
+                                             SET live_submitted = TRUE, live_notional_usd = $2, live_qty = $3, live_stop_order_id = $4
+                                             WHERE id = $1",
+                                            &[&trade_id, &rec.notional_usd, &rec.quantity, &rec.stop_client_order_id],
+                                        )
+                                        .await;
+                                } else if rec.kind == ExecOutcomeKind::Killed {
+                                    strat.live_enabled = false;
+                                    let _ = client
+                                        .execute(
+                                            "UPDATE whale_shadow_strategy SET live_enabled = FALSE, live_mode = NULL, updated_at = $2 WHERE id = $1",
+                                            &[&strat.id, &now],
+                                        )
+                                        .await;
+                                }
+                            }
                         }
                     }
-                    if strat.notify_telegram {
-                        if let Some(notify) = state.notify.as_ref() {
-                            let s_name = strat.name.clone();
-                            let s_mode = strat.mode.clone();
-                            let c_name = coin.clone();
-                            let s_side = side.to_string();
-                            let sl_opt = strat.stop_loss_pct;
-                            let tp_opt = strat.take_profit_pct;
-                            let agree_n = agreeing.len();
-                            notify
-                                .send_to_owner(&strat.owner, move |offset| {
-                                    format_shadow_open_alert(
-                                        &s_name,
-                                        &s_mode,
-                                        &c_name,
-                                        &s_side,
-                                        exec_entry,
-                                        notional_usd,
-                                        sl_opt,
-                                        tp_opt,
-                                        agree_n,
-                                        now,
-                                        offset,
-                                    )
-                                })
-                                .await;
-                        }
+                    if strat.notify_telegram
+                        && let Some(notify) = state.notify.as_ref()
+                    {
+                        let s_name = strat.name.clone();
+                        let s_mode = strat.mode.clone();
+                        let c_name = coin.clone();
+                        let s_side = side.to_string();
+                        let sl_opt = strat.stop_loss_pct;
+                        let tp_opt = strat.take_profit_pct;
+                        let agree_n = agreeing.len();
+                        notify
+                            .send_to_owner(&strat.owner, move |offset| {
+                                format_shadow_open_alert(
+                                    &s_name,
+                                    &s_mode,
+                                    &c_name,
+                                    &s_side,
+                                    exec_entry,
+                                    notional_usd,
+                                    sl_opt,
+                                    tp_opt,
+                                    agree_n,
+                                    now,
+                                    offset,
+                                )
+                            })
+                            .await;
                     }
                 }
-                Ok(_) => {
+                Ok(None) => {
                     // Strategy was paused or deleted mid-tick; stop opening for this strategy.
                     break;
                 }
@@ -1284,16 +1441,15 @@ async fn evaluate_once(
                 }
             }
         }
-        if changed {
-            if let Err(e) = client
+        if changed
+            && let Err(e) = client
                 .execute(
                     "UPDATE whale_shadow_strategy SET updated_at = $2 WHERE id = $1",
                     &[&strat.id, &now],
                 )
                 .await
-            {
-                tracing::debug!(error = %e, strategy_id = strat.id, "shadow strategy updated_at bump failed");
-            }
+        {
+            tracing::debug!(error = %e, strategy_id = strat.id, "shadow strategy updated_at bump failed");
         }
     }
     Ok(())
@@ -1488,27 +1644,25 @@ pub async fn create_shadow_strategy(
 
     let mut raw_wallets = req.wallets.clone();
     let mut default_cohort_name: Option<String> = None;
-    if let Some(cid) = cohort.as_deref() {
+    if let Some(cid) = cohort.as_deref() && raw_wallets.is_empty() {
+        let Some(hl) = state.hl_whales.as_ref() else {
+            return Err(ApiError(StatusCode::SERVICE_UNAVAILABLE, "Hyperliquid whale service unavailable".into()));
+        };
+        let Some(def) = hl.resolve_cohort(cid, cohort_coin.as_deref()) else {
+            return Err(ApiError::bad_request("cohort could not be resolved"));
+        };
+        default_cohort_name = Some(def.name);
+        raw_wallets = def
+            .wallets
+            .into_iter()
+            .take(MAX_SHADOW_WALLETS)
+            .map(|w| w.wallet)
+            .collect();
         if raw_wallets.is_empty() {
-            let Some(hl) = state.hl_whales.as_ref() else {
-                return Err(ApiError(StatusCode::SERVICE_UNAVAILABLE, "Hyperliquid whale service unavailable".into()));
-            };
-            let Some(def) = hl.resolve_cohort(cid, cohort_coin.as_deref()) else {
-                return Err(ApiError::bad_request("cohort could not be resolved"));
-            };
-            default_cohort_name = Some(def.name);
-            raw_wallets = def
-                .wallets
-                .into_iter()
-                .take(MAX_SHADOW_WALLETS)
-                .map(|w| w.wallet)
-                .collect();
-            if raw_wallets.is_empty() {
-                return Err(ApiError(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "Smart Money leaderboard is still warming up; try again in a moment".into(),
-                ));
-            }
+            return Err(ApiError(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Smart Money leaderboard is still warming up; try again in a moment".into(),
+            ));
         }
     }
     if raw_wallets.is_empty() || raw_wallets.len() > MAX_SHADOW_WALLETS {
@@ -1594,7 +1748,8 @@ pub async fn create_shadow_strategy(
 
     let mut client = state.pool.get().await?;
     let tx = client.transaction().await?;
-    tx.execute("SELECT pg_advisory_xact_lock(hashtext($1))", &[&own])
+    // Serialize global active-strategy & wallet-pin pool checks across all owners.
+    tx.execute("SELECT pg_advisory_xact_lock($1)", &[&SHADOW_GLOBAL_LOCK_KEY])
         .await?;
     let count_row = tx
         .query_one(
@@ -1613,6 +1768,16 @@ pub async fn create_shadow_strategy(
         return Err(ApiError::bad_request(format!(
             "at most {MAX_SHADOW_STRATEGIES_PER_OWNER} live shadow strategies per owner"
         )));
+    }
+    let active_strats: i64 = tx
+        .query_one("SELECT COUNT(*) FROM whale_shadow_strategy WHERE active = TRUE", &[])
+        .await?
+        .get(0);
+    if active_strats >= MAX_GLOBAL_ACTIVE_STRATEGIES {
+        return Err(ApiError(
+            StatusCode::TOO_MANY_REQUESTS,
+            format!("live shadow strategy capacity reached ({MAX_GLOBAL_ACTIVE_STRATEGIES} max active)"),
+        ));
     }
     // Check global active Hyperliquid shadow pin pool capacity so strategies don't silently starve.
     let active_wallets_row = tx
@@ -1693,6 +1858,7 @@ pub async fn create_shadow_strategy(
         rebalance_hours,
         last_rebalanced_at,
         live_enabled: false,
+        live_mode: None,
         live_max_notional_usd: 100.0,
         live_daily_loss_cap_usd: 50.0,
         promoted_at: None,
@@ -1720,13 +1886,58 @@ pub async fn patch_shadow_strategy(
     let own = owner(&headers)?;
     let now = now_ms();
     let name_opt = req.name.as_deref().and_then(sanitize_watch_label);
-    let client = state.pool.get().await?;
+    let mut client = state.pool.get().await?;
+    let tx = client.transaction().await?;
+    if req.active == Some(true) {
+        tx.execute("SELECT pg_advisory_xact_lock($1)", &[&SHADOW_GLOBAL_LOCK_KEY])
+            .await?;
+        if let Some(target_row) = tx
+            .query_opt(
+                "SELECT active, wallets FROM whale_shadow_strategy WHERE id = $1 AND owner = $2",
+                &[&id, &own],
+            )
+            .await?
+        {
+            let was_active: bool = target_row.get(0);
+            if !was_active {
+                let target_wallets: Vec<String> = target_row.get(1);
+                let active_strats: i64 = tx
+                    .query_one("SELECT COUNT(*) FROM whale_shadow_strategy WHERE active = TRUE", &[])
+                    .await?
+                    .get(0);
+                if active_strats >= MAX_GLOBAL_ACTIVE_STRATEGIES {
+                    return Err(ApiError(
+                        StatusCode::TOO_MANY_REQUESTS,
+                        format!("live shadow strategy capacity reached ({MAX_GLOBAL_ACTIVE_STRATEGIES} max active)"),
+                    ));
+                }
+                let projected: i64 = tx
+                    .query_one(
+                        "SELECT COUNT(DISTINCT w) FROM (
+                             SELECT unnest(wallets) AS w FROM whale_shadow_strategy WHERE active = TRUE
+                             UNION
+                             SELECT unnest($1::text[]) AS w
+                         ) t",
+                        &[&target_wallets],
+                    )
+                    .await?
+                    .get(0);
+                if projected as usize > MAX_GLOBAL_SHADOW_WALLETS {
+                    return Err(ApiError(
+                        StatusCode::TOO_MANY_REQUESTS,
+                        format!("live shadow wallet polling pool is full ({MAX_GLOBAL_SHADOW_WALLETS} max active unique wallets)"),
+                    ));
+                }
+            }
+        }
+    }
     // Pausing a shadow strategy automatically demotes live execution to prevent surprise orders on resume.
-    let updated = client
+    let updated = tx
         .execute(
             "UPDATE whale_shadow_strategy
              SET active = COALESCE($3, active),
                  live_enabled = CASE WHEN $3 = FALSE THEN FALSE ELSE live_enabled END,
+                 live_mode = CASE WHEN $3 = FALSE THEN NULL ELSE live_mode END,
                  name = COALESCE($4, name),
                  notify_telegram = COALESCE($5, notify_telegram),
                  updated_at = $6
@@ -1737,6 +1948,7 @@ pub async fn patch_shadow_strategy(
     if updated == 0 {
         return Err(ApiError::not_found("shadow strategy not found"));
     }
+    tx.commit().await?;
     if req.active.is_some() {
         sync_shadow_pins(&state).await;
     }
@@ -1806,6 +2018,7 @@ async fn load_single_owned_strategy(
 }
 
 /// `GET /api/whales/shadow-strategies/{id}/promotion` — graduation-gate readiness scorecard.
+/// Redacts global `live_exec` server config details for unauthenticated proxied callers.
 pub async fn get_shadow_promotion(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1815,7 +2028,21 @@ pub async fn get_shadow_promotion(
     let strat = load_single_owned_strategy(&state.pool, id, &own).await?;
     let closed_map = load_closed_stats_sql(&state.pool, &[id]).await?;
     let closed = closed_map.get(&id).copied().unwrap_or_default();
-    let live_snap = LiveExecSnapshot::from_executor(&state.live_exec);
+    let is_operator = decisions::require_operator_auth(&state, &headers, "read live execution status")
+        .await
+        .is_ok();
+    let live_snap = if is_operator {
+        LiveExecSnapshot::from_executor(&state.live_exec)
+    } else {
+        LiveExecSnapshot {
+            mode: ExecMode::Off,
+            armed: false,
+            killed: false,
+            allows_wallet_shadow: false,
+            max_order_usd: 0.0,
+            arm_block_reason: Some("operator authorization required to inspect server live_exec"),
+        }
+    };
     let readiness = evaluate_promotion_readiness(&strat, closed, &live_snap);
     Ok(Json(serde_json::to_value(readiness).unwrap_or_else(|_| json!({}))))
 }
@@ -1903,20 +2130,22 @@ pub async fn promote_shadow_strategy(
         .clamp(10.0, 250.0);
     let now = now_ms();
 
+    let approved_mode = live_snap.mode.as_str();
     let client = state.pool.get().await?;
     let updated = client
         .execute(
             "UPDATE whale_shadow_strategy
-             SET live_enabled = TRUE, live_max_notional_usd = $3, live_daily_loss_cap_usd = $4,
-                 promoted_at = $5, updated_at = $5
+             SET live_enabled = TRUE, live_mode = $3, live_max_notional_usd = $4, live_daily_loss_cap_usd = $5,
+                 promoted_at = $6, updated_at = $6
              WHERE id = $1 AND owner = $2 AND active = TRUE",
-            &[&id, &own, &max_notional, &daily_loss_cap, &now],
+            &[&id, &own, &approved_mode, &max_notional, &daily_loss_cap, &now],
         )
         .await?;
     if updated == 0 {
         return Err(ApiError::not_found("active shadow strategy not found"));
     }
     strat.live_enabled = true;
+    strat.live_mode = Some(approved_mode.to_string());
     strat.live_max_notional_usd = max_notional;
     strat.live_daily_loss_cap_usd = daily_loss_cap;
     strat.promoted_at = Some(now);
@@ -1944,7 +2173,7 @@ pub async fn demote_shadow_strategy(
     let updated = if is_admin {
         client
             .execute(
-                "UPDATE whale_shadow_strategy SET live_enabled = FALSE, updated_at = $2 WHERE id = $1",
+                "UPDATE whale_shadow_strategy SET live_enabled = FALSE, live_mode = NULL, updated_at = $2 WHERE id = $1",
                 &[&id, &now],
             )
             .await?
@@ -1952,7 +2181,7 @@ pub async fn demote_shadow_strategy(
         let own = owner(&headers)?;
         client
             .execute(
-                "UPDATE whale_shadow_strategy SET live_enabled = FALSE, updated_at = $3 WHERE id = $1 AND owner = $2",
+                "UPDATE whale_shadow_strategy SET live_enabled = FALSE, live_mode = NULL, updated_at = $3 WHERE id = $1 AND owner = $2",
                 &[&id, &own, &now],
             )
             .await?
@@ -1988,6 +2217,10 @@ mod tests {
             r_multiple: None,
             exit_reason: None,
             source_wallets: vec!["0x1111111111111111111111111111111111111111".into()],
+            live_submitted: false,
+            live_notional_usd: 0.0,
+            live_qty: None,
+            live_stop_order_id: None,
         }
     }
 
@@ -2155,6 +2388,7 @@ mod tests {
             rebalance_hours: 24,
             last_rebalanced_at: 1_000,
             live_enabled: false,
+            live_mode: None,
             live_max_notional_usd: 100.0,
             live_daily_loss_cap_usd: 50.0,
             promoted_at: None,
@@ -2178,14 +2412,21 @@ mod tests {
             wins: 7,
             realized_pnl: 850.0,
             total_r: 3.4,
+            max_drawdown_pct: 6.5,
         };
         let good = evaluate_promotion_readiness(&sample_strategy(Some(3.0), 10_850.0), passing_stats, &armed_dry);
         assert!(good.eligible);
         assert!(good.strategy_gates_passed);
         assert!(good.gates.iter().all(|g| g.passed));
 
+        // Historical peak-to-trough drawdown > 20% must fail even if net realized PnL ended positive!
+        let deep_dd = ClosedTradeStats { max_drawdown_pct: 26.0, ..passing_stats };
+        let r_dd = evaluate_promotion_readiness(&sample_strategy(Some(3.0), 10_850.0), deep_dd, &armed_dry);
+        assert!(!r_dd.eligible);
+        assert!(!r_dd.strategy_gates_passed);
+
         // Too few closed trades -> blocked
-        let few = ClosedTradeStats { closed_n: 5, wins: 4, realized_pnl: 400.0, total_r: 2.0 };
+        let few = ClosedTradeStats { closed_n: 5, wins: 4, realized_pnl: 400.0, total_r: 2.0, max_drawdown_pct: 2.0 };
         let r_few = evaluate_promotion_readiness(&sample_strategy(Some(3.0), 10_400.0), few, &armed_dry);
         assert!(!r_few.eligible);
         assert!(!r_few.strategy_gates_passed);

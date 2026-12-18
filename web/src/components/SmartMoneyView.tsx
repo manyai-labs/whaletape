@@ -1,6 +1,6 @@
 /** Smart Money Leaderboard & Live Wallet Inspector (lazy-loaded). */
 
-import { createEffect, createMemo, createSignal, For, onCleanup, onMount, Show } from 'solid-js';
+import { batch, createEffect, createMemo, createSignal, For, onCleanup, onMount, Show } from 'solid-js';
 import { formatPrice, formatTurnover, roughDecimals } from '../lib/format';
 import { Icon } from '../lib/icons';
 import { toast } from '../lib/toasts';
@@ -233,6 +233,7 @@ export default function SmartMoneyView(props: SmartMoneyViewProps) {
   const [expandedDex, setExpandedDex] = createSignal<string | null>(null);
   const [dexProfile, setDexProfile] = createSignal<DexWalletProfileSnapshot | null>(null);
   const [dexLoading, setDexLoading] = createSignal(false);
+  const [dexError, setDexError] = createSignal<string | null>(null);
 
   let disposed = false;
   let lbSeq = 0;
@@ -326,13 +327,18 @@ export default function SmartMoneyView(props: SmartMoneyViewProps) {
   const openInspector = async (wallet: string) => {
     if (expanded() === wallet) {
       profileSeq++;
-      setExpanded(null);
+      batch(() => {
+        setExpanded(null);
+        setProfileLoading(false);
+      });
       return;
     }
     const seq = ++profileSeq;
-    setExpanded(wallet);
-    setProfile(null);
-    setProfileLoading(true);
+    batch(() => {
+      setExpanded(wallet);
+      setProfile(null);
+      setProfileLoading(true);
+    });
     try {
       const data = await fetchWalletProfile(wallet);
       if (!disposed && seq === profileSeq && expanded() === wallet) setProfile(data);
@@ -345,17 +351,24 @@ export default function SmartMoneyView(props: SmartMoneyViewProps) {
     }
   };
 
-  const openDexInspector = async (venue: string, wallet: string) => {
+  const openDexInspector = async (venue: string, wallet: string, forceReload = false) => {
     const key = `${venue}:${wallet.toLowerCase()}`;
-    if (expandedDex() === key) {
+    if (!forceReload && expandedDex() === key) {
       dexSeq++;
-      setExpandedDex(null);
+      batch(() => {
+        setExpandedDex(null);
+        setDexLoading(false);
+        setDexError(null);
+      });
       return;
     }
     const seq = ++dexSeq;
-    setExpandedDex(key);
-    setDexProfile(null);
-    setDexLoading(true);
+    batch(() => {
+      setExpandedDex(key);
+      setDexProfile(null);
+      setDexError(null);
+      setDexLoading(true);
+    });
     try {
       if (venue === 'hyperliquid-perp') {
         const hl = await fetchWalletProfile(wallet);
@@ -391,7 +404,9 @@ export default function SmartMoneyView(props: SmartMoneyViewProps) {
       }
     } catch (e) {
       if (!disposed && seq === dexSeq && expandedDex() === key) {
-        toast({ tone: 'warn', title: 'DEX wallet profile unavailable', body: e instanceof Error ? e.message : String(e) });
+        const msg = e instanceof Error ? e.message : String(e);
+        setDexError(msg);
+        toast({ tone: 'warn', title: 'DEX wallet profile unavailable', body: msg });
       }
     } finally {
       if (!disposed && seq === dexSeq) setDexLoading(false);
@@ -581,8 +596,18 @@ export default function SmartMoneyView(props: SmartMoneyViewProps) {
                   <div class="sm-row-wrap" classList={{ open: isOpen() }}>
                     <div
                       class="mv-row"
-                      style={{ cursor: canInspect ? 'pointer' : 'default' }}
+                      classList={{ clickable: canInspect }}
+                      role={canInspect ? 'button' : undefined}
+                      tabIndex={canInspect ? 0 : undefined}
+                      aria-expanded={canInspect ? isOpen() : undefined}
                       onClick={() => canInspect && void openDexInspector(row.venue, row.wallet)}
+                      onKeyDown={(e) => {
+                        if (!canInspect || e.target !== e.currentTarget) return;
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault();
+                          void openDexInspector(row.venue, row.wallet);
+                        }
+                      }}
                     >
                       <span class="sm-rank num">#{row.rank}</span>
                       <div class="sm-ident">
@@ -688,14 +713,28 @@ export default function SmartMoneyView(props: SmartMoneyViewProps) {
                             {venueLabel(row.venue)} · {row.wallet}
                           </span>
                           <div class="sm-acts">
-                            <Show when={dexProfile() && dexProfile()!.positions.length > 0}>
+                            <Show
+                              when={Boolean(
+                                dexProfile()?.positions.some(
+                                  (p) => p.entryPx > 0 || (p.liquidationPx !== null && p.liquidationPx > 0),
+                                ),
+                              )}
+                            >
                               <button
                                 class="wi-btn xs primary"
                                 onClick={(e) => {
                                   e.stopPropagation();
                                   const dp = dexProfile();
-                                  if (!dp || dp.positions.length === 0) return;
+                                  if (
+                                    !dp ||
+                                    !dp.positions.some(
+                                      (p) => p.entryPx > 0 || (p.liquidationPx !== null && p.liquidationPx > 0),
+                                    )
+                                  ) {
+                                    return;
+                                  }
                                   const ov = buildWalletProfileOverlay(row.wallet, row.displayName, dp.positions);
+                                  if (ov.levels.length === 0) return;
                                   setWalletChartOverlay(ov);
                                   if (props.onPinWallet) props.onPinWallet(ov);
                                   else if (ov.focusCoin) props.onJumpCoin?.(ov.focusCoin);
@@ -716,13 +755,36 @@ export default function SmartMoneyView(props: SmartMoneyViewProps) {
                         </div>
 
                         <Show when={!dexLoading()} fallback={<div class="wi-empty">Querying live {venueLabel(row.venue)} positions &amp; PnL…</div>}>
-                          <Show when={dexProfile()}>
+                          <Show
+                            when={dexProfile()}
+                            fallback={
+                              <Show when={dexError()}>
+                                {(err) => (
+                                  <div class="wi-err" style={{ display: 'flex', 'justify-content': 'space-between', 'align-items': 'center', gap: '8px' }}>
+                                    <span>{err()}</span>
+                                    <button
+                                      type="button"
+                                      class="wi-btn xs"
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        void openDexInspector(row.venue, row.wallet, true);
+                                      }}
+                                    >
+                                      Retry
+                                    </button>
+                                  </div>
+                                )}
+                              </Show>
+                            }
+                          >
                             {(dp) => (
                               <>
                                 <div class="wi-grid num">
                                   <Show when={dp().realizedPnlUsd !== null}>
                                     <div class="wi-kpi">
-                                      <span class="wi-kpi-lbl">Realized PnL</span>
+                                      <span class="wi-kpi-lbl">
+                                        {dp().venue === 'hyperliquid-perp' ? 'All-Time PnL' : 'Realized PnL'}
+                                      </span>
                                       <span class="wi-kpi-val" classList={{ bull: dp().realizedPnlUsd! > 0, bear: dp().realizedPnlUsd! < 0 }}>
                                         {fmtSigned(dp().realizedPnlUsd!)}
                                       </span>
@@ -745,7 +807,9 @@ export default function SmartMoneyView(props: SmartMoneyViewProps) {
                                   </Show>
                                   <Show when={dp().accountValueUsd !== null}>
                                     <div class="wi-kpi">
-                                      <span class="wi-kpi-lbl">Collateral / Max Cap</span>
+                                      <span class="wi-kpi-lbl">
+                                        {dp().venue === 'hyperliquid-perp' ? 'Account Equity' : 'Collateral / Max Cap'}
+                                      </span>
                                       <span class="wi-kpi-val">${formatTurnover(dp().accountValueUsd!)}</span>
                                     </div>
                                   </Show>
@@ -770,7 +834,7 @@ export default function SmartMoneyView(props: SmartMoneyViewProps) {
                                       <tbody>
                                         <For each={dp().positions}>
                                           {(pos) => {
-                                            const dec = roughDecimals(pos.entryPx || 1);
+                                            const dec = roughDecimals(pos.entryPx > 0 ? pos.entryPx : (pos.liquidationPx ?? 1));
                                             return (
                                               <tr class="clickable" onClick={() => props.onJumpCoin?.(pos.coin)}>
                                                 <td style={{ 'font-weight': '600' }}>{pos.coin}</td>
@@ -929,6 +993,7 @@ export default function SmartMoneyView(props: SmartMoneyViewProps) {
                                 const p = profile();
                                 if (!p || p.positions.length === 0) return;
                                 const ov = buildWalletProfileOverlay(row.wallet, row.displayName, p.positions);
+                                if (ov.levels.length === 0) return;
                                 setWalletChartOverlay(ov);
                                 if (props.onPinWallet) props.onPinWallet(ov);
                                 else if (ov.focusCoin) props.onJumpCoin?.(ov.focusCoin);

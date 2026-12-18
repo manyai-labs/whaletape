@@ -1,9 +1,9 @@
 /** Lazy-only API client for Whale Intelligence: Smart Money Leaderboard, Wallet Profiles,
  *  Per-Wallet Telegram Watches, and Wallet-Follow Copy-Trade Backtester. */
 
-import { ApiError, catalog, json as apiJson } from './api';
+import { ApiError, catalog, isSignedOut, json as apiJson } from './api';
 import { isMarket } from './markets';
-import { authHeaders } from './owner';
+import { authHeaders, SIGNED_OUT, startOver } from './owner';
 import { canonicalCoin } from './whale-coin';
 import type {
   ConsensusFlipRecord,
@@ -200,13 +200,26 @@ export async function promoteShadowStrategy(
   if (adminToken?.trim()) {
     headers.authorization = `Bearer ${adminToken.trim()}`;
   }
-  const res = await fetch(`/api/whales/shadow-strategies/${id}/promote`, {
-    method: 'POST',
-    headers,
-    body: JSON.stringify(body),
-  });
+  let res: Response;
+  try {
+    res = await fetch(`/api/whales/shadow-strategies/${id}/promote`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(body),
+    });
+  } catch {
+    throw new ApiError(0, 'the WhaleTape server is not reachable');
+  }
   const text = await res.text();
-  const parsed = text ? (JSON.parse(text) as ShadowPromotionStatus & { error?: string }) : null;
+  let parsed: (ShadowPromotionStatus & { error?: string }) | null = null;
+  if (text) {
+    try {
+      parsed = JSON.parse(text) as ShadowPromotionStatus & { error?: string };
+    } catch {
+      throw new ApiError(res.status, res.status >= 500 ? 'the WhaleTape server is not reachable' : `unexpected response (${res.status})`);
+    }
+  }
+  if (isSignedOut(res.status, parsed)) startOver(SIGNED_OUT);
   if (!res.ok || !parsed) {
     throw new ApiError(res.status, typeof parsed?.error === 'string' ? parsed.error : `request failed (${res.status})`);
   }

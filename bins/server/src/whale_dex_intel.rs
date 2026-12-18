@@ -37,6 +37,8 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(12);
 const GMX_REFRESH: Duration = Duration::from_secs(5 * 60);
 const PROFILE_CACHE_TTL: Duration = Duration::from_secs(60);
 const PROFILE_CACHE_MAX: usize = 128;
+const MAX_HTTP_BYTES: usize = 4 * 1024 * 1024;
+const MAX_DECOMPRESSED_BYTES: usize = 16 * 1024 * 1024;
 const GMX_MIN_POS_E30: &str = "50000000000000000000000000000000000"; // $50,000 * 1e30
 
 #[derive(Clone, Copy)]
@@ -138,10 +140,16 @@ fn parse_f64(v: &Value) -> Option<f64> {
 }
 
 fn decode_json_bytes(bytes: &[u8]) -> anyhow::Result<Value> {
+    if bytes.len() > MAX_HTTP_BYTES {
+        anyhow::bail!("upstream payload exceeds {MAX_HTTP_BYTES} byte cap");
+    }
     if bytes.len() >= 2 && bytes[0] == 0x1f && bytes[1] == 0x8b {
-        let mut dec = GzDecoder::new(bytes);
+        let mut dec = GzDecoder::new(bytes).take((MAX_DECOMPRESSED_BYTES + 1) as u64);
         let mut out = Vec::new();
         dec.read_to_end(&mut out)?;
+        if out.len() > MAX_DECOMPRESSED_BYTES {
+            anyhow::bail!("decompressed upstream payload exceeds {MAX_DECOMPRESSED_BYTES} byte cap");
+        }
         Ok(serde_json::from_slice(&out)?)
     } else {
         Ok(serde_json::from_slice(bytes)?)
@@ -488,16 +496,16 @@ fn keccak256(input: &[u8]) -> [u8; 32] {
     let mut state = [0u64; 25];
     let mut padded = input.to_vec();
     padded.push(0x01);
-    while padded.len() % RATE != 0 {
+    while !padded.len().is_multiple_of(RATE) {
         padded.push(0x00);
     }
     if let Some(last) = padded.last_mut() {
         *last |= 0x80;
     }
 
-    for chunk in padded.chunks_exact(RATE) {
-        for (i, w) in chunk.chunks_exact(8).enumerate() {
-            state[i] ^= u64::from_le_bytes(w.try_into().unwrap_or([0; 8]));
+    for chunk in padded.as_chunks::<RATE>().0 {
+        for (i, w) in chunk.as_chunks::<8>().0.iter().enumerate() {
+            state[i] ^= u64::from_le_bytes(*w);
         }
         for &rc in &RC {
             let mut c = [0u64; 5];
@@ -627,19 +635,28 @@ impl DexIntelService {
         let pos_q = format!(
             "{{ positions(limit: 120, orderBy: sizeInUsd_DESC, where: {{ isSnapshot_eq: false, sizeInUsd_gt: \"{GMX_MIN_POS_E30}\" }}) {{ account market isLong sizeInUsd entryPrice leverage realizedPnl unrealizedPnl }} }}"
         );
-        let (arb_stats, arb_pos, avax_pos) = tokio::join!(
+        let (arb_stats, avax_stats, arb_pos, avax_pos) = tokio::join!(
             self.post_graphql(GMX_ARB_URL, stats_q),
+            self.post_graphql(GMX_AVAX_URL, stats_q),
             self.post_graphql(GMX_ARB_URL, &pos_q),
             self.post_graphql(GMX_AVAX_URL, &pos_q),
         );
         let mut map: HashMap<String, DexWalletEnrichment> = HashMap::new();
-        if let Ok(body) = arb_stats {
+        let mut win_loss: HashMap<String, (u64, u64)> = HashMap::new();
+        for body in [arb_stats, avax_stats].into_iter().flatten() {
             for s in parse_gmx_account_stats(&body) {
-                let closed = s.wins + s.losses;
-                let win_rate = (closed > 0).then(|| (s.wins as f64) / (closed as f64));
-                map.insert(
-                    s.wallet.clone(),
-                    DexWalletEnrichment {
+                let wl = win_loss.entry(s.wallet.clone()).or_insert((0, 0));
+                wl.0 = wl.0.saturating_add(s.wins);
+                wl.1 = wl.1.saturating_add(s.losses);
+                let closed = wl.0.saturating_add(wl.1);
+                let win_rate = (closed > 0).then(|| (wl.0 as f64) / (closed as f64));
+                map.entry(s.wallet.clone())
+                    .and_modify(|e| {
+                        e.realized_pnl_usd = Some(e.realized_pnl_usd.unwrap_or(0.0) + s.realized_pnl_usd);
+                        e.total_volume_usd += s.volume_usd;
+                        e.win_rate = win_rate;
+                    })
+                    .or_insert(DexWalletEnrichment {
                         wallet: s.wallet,
                         realized_pnl_usd: Some(s.realized_pnl_usd),
                         unrealized_pnl_usd: 0.0,
@@ -648,30 +665,25 @@ impl DexIntelService {
                         open_positions: 0,
                         open_exposure_usd: 0.0,
                         top_coin: None,
-                    },
-                );
+                    });
             }
         }
-        for res in [arb_pos, avax_pos] {
-            if let Ok(body) = res {
-                for (wallet, pos) in parse_gmx_positions(&body) {
-                    let e = map.entry(wallet.clone()).or_insert_with(|| DexWalletEnrichment {
-                        wallet,
-                        ..Default::default()
-                    });
-                    e.open_positions += 1;
-                    e.open_exposure_usd += pos.notional_usd;
-                    e.unrealized_pnl_usd += pos.unrealized_pnl;
-                    if e.top_coin.is_none() {
-                        e.top_coin = Some(pos.coin);
-                    }
+        for body in [arb_pos, avax_pos].into_iter().flatten() {
+            for (wallet, pos) in parse_gmx_positions(&body) {
+                let e = map.entry(wallet.clone()).or_insert_with(|| DexWalletEnrichment {
+                    wallet,
+                    ..Default::default()
+                });
+                e.open_positions += 1;
+                e.open_exposure_usd += pos.notional_usd;
+                e.unrealized_pnl_usd += pos.unrealized_pnl;
+                if e.top_coin.is_none() {
+                    e.top_coin = Some(pos.coin);
                 }
             }
         }
-        if !map.is_empty() {
-            if let Ok(mut guard) = self.gmx_enrichment.lock() {
-                *guard = map;
-            }
+        if !map.is_empty() && let Ok(mut guard) = self.gmx_enrichment.lock() {
+            *guard = map;
         }
     }
 
@@ -693,34 +705,31 @@ impl DexIntelService {
         let mut max_cap = 0.0f64;
         let mut has_stats = false;
         let mut positions = Vec::new();
-        for res in [arb, avax] {
-            if let Ok(body) = res {
-                for st in parse_gmx_account_stats(&body) {
-                    has_stats = true;
-                    wins += st.wins;
-                    losses += st.losses;
-                    realized_pnl += st.realized_pnl_usd;
-                    volume += st.volume_usd;
-                    max_cap = max_cap.max(st.max_capital_usd);
-                }
-                for (_, pos) in parse_gmx_positions(&body) {
-                    positions.push(pos);
-                }
+        for body in [arb, avax].into_iter().flatten() {
+            for st in parse_gmx_account_stats(&body) {
+                has_stats = true;
+                wins = wins.saturating_add(st.wins);
+                losses = losses.saturating_add(st.losses);
+                realized_pnl += st.realized_pnl_usd;
+                volume += st.volume_usd;
+                max_cap = max_cap.max(st.max_capital_usd);
+            }
+            for (_, pos) in parse_gmx_positions(&body) {
+                positions.push(pos);
             }
         }
         // Fallback to cached enrichment if Subsquid temporarily timed out.
-        if !has_stats {
-            if let Some(cached) = self.gmx_enrichment.lock().ok().and_then(|m| m.get(addr).cloned()) {
-                if let Some(rp) = cached.realized_pnl_usd {
-                    has_stats = true;
-                    realized_pnl = rp;
-                    volume = cached.total_volume_usd;
-                }
-            }
+        if !has_stats
+            && let Some(cached) = self.gmx_enrichment.lock().ok().and_then(|m| m.get(addr).cloned())
+            && let Some(rp) = cached.realized_pnl_usd
+        {
+            has_stats = true;
+            realized_pnl = rp;
+            volume = cached.total_volume_usd;
         }
         positions.sort_by(|a, b| b.notional_usd.total_cmp(&a.notional_usd));
         let unrealized_pnl: f64 = positions.iter().map(|p| p.unrealized_pnl).sum();
-        let closed = wins + losses;
+        let closed = wins.saturating_add(losses);
         DexWalletProfile {
             venue: "gmx-perp".to_string(),
             wallet: addr.to_string(),
@@ -739,16 +748,13 @@ impl DexIntelService {
 
     async fn fetch_lighter_profile(&self, idx: u64, canonical: &str, now: i64) -> DexWalletProfile {
         let url = format!("{LIGHTER_ACCOUNT_URL}?by=index&value={idx}");
-        if let Ok(resp) = self.http.get(&url).send().await {
-            if resp.status().is_success() {
-                if let Ok(bytes) = resp.bytes().await {
-                    if let Ok(body) = decode_json_bytes(&bytes) {
-                        if let Some(prof) = parse_lighter_account(&body, canonical, now) {
-                            return prof;
-                        }
-                    }
-                }
-            }
+        if let Ok(resp) = self.http.get(&url).send().await
+            && resp.status().is_success()
+            && let Ok(bytes) = resp.bytes().await
+            && let Ok(body) = decode_json_bytes(&bytes)
+            && let Some(prof) = parse_lighter_account(&body, canonical, now)
+        {
+            return prof;
         }
         DexWalletProfile {
             venue: "lighter-perp".to_string(),
@@ -848,14 +854,13 @@ impl DexIntelService {
             if let Ok(mut cache) = self.profile_cache.lock() {
                 if cache.len() >= PROFILE_CACHE_MAX {
                     cache.retain(|_, (at, _)| at.elapsed() < PROFILE_CACHE_TTL);
-                    if cache.len() >= PROFILE_CACHE_MAX {
-                        if let Some(oldest) = cache
+                    if cache.len() >= PROFILE_CACHE_MAX
+                        && let Some(oldest) = cache
                             .iter()
                             .min_by_key(|(_, (at, _))| *at)
                             .map(|(k, _)| k.clone())
-                        {
-                            cache.remove(&oldest);
-                        }
+                    {
+                        cache.remove(&oldest);
                     }
                 }
                 cache.insert(cache_key, (Instant::now(), fetched.clone()));
@@ -863,20 +868,35 @@ impl DexIntelService {
             fetched
         };
 
-        // Attach recent Postgres whale_event rows for this (wallet, venue).
+        // Attach recent Postgres whale_event rows for this (wallet, venue) using indexed wallet lookup
+        // (and case-sensitive exact matching for Solana base58 pubkeys on Drift).
         let mut recent_events = Vec::new();
         if let Ok(client) = pool.get().await {
-            if let Ok(rows) = client
-                .query(
-                    "SELECT event_key, at, coin, venue, kind, side, price, qty, usd, label
-                     FROM whale_event
-                     WHERE LOWER(wallet) = LOWER($1) AND venue = $2
-                     ORDER BY at DESC
-                     LIMIT 30",
-                    &[&normalized_wallet, &v],
-                )
-                .await
-            {
+            let query_res = if v == "gmx-perp" {
+                let checksum = eip55_checksum(&normalized_wallet);
+                client
+                    .query(
+                        "SELECT event_key, at, coin, venue, kind, side, price, qty, usd, label
+                         FROM whale_event
+                         WHERE wallet IN ($1, $2) AND venue = $3
+                         ORDER BY at DESC
+                         LIMIT 30",
+                        &[&normalized_wallet, &checksum, &v],
+                    )
+                    .await
+            } else {
+                client
+                    .query(
+                        "SELECT event_key, at, coin, venue, kind, side, price, qty, usd, label
+                         FROM whale_event
+                         WHERE wallet = $1 AND venue = $2
+                         ORDER BY at DESC
+                         LIMIT 30",
+                        &[&normalized_wallet, &v],
+                    )
+                    .await
+            };
+            if let Ok(rows) = query_res {
                 for r in rows {
                     recent_events.push(json!({
                         "id": r.get::<_, String>(0),
@@ -1040,5 +1060,23 @@ mod tests {
             eip55_checksum("0x000000e374a7eb3a42e6b335c9d0a45f2f6256eb"),
             "0x000000E374a7Eb3A42E6B335C9D0a45F2f6256EB"
         );
+    }
+
+    #[test]
+    fn decode_json_bytes_rejects_oversized_and_gzip_bomb_payloads() {
+        let huge = vec![b' '; MAX_HTTP_BYTES + 16];
+        assert!(decode_json_bytes(&huge).is_err());
+
+        // Construct a highly compressible >16 MiB payload gzipped into <50 KiB (gzip bomb).
+        use flate2::{write::GzEncoder, Compression};
+        use std::io::Write;
+        let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
+        let block = vec![b' '; 65_536];
+        for _ in 0..((MAX_DECOMPRESSED_BYTES / 65_536) + 2) {
+            enc.write_all(&block).unwrap();
+        }
+        let gz = enc.finish().unwrap();
+        assert!(gz.len() < MAX_HTTP_BYTES);
+        assert!(decode_json_bytes(&gz).is_err(), "gzip bomb exceeding 16 MiB must be rejected");
     }
 }

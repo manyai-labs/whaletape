@@ -3,7 +3,7 @@
  *  `simulateWalletCopy` locally in <2ms on any parameter tweak (lag, SL/TP, leverage, sizing,
  *  mirror/inverse, coin filter, multi-wallet consensus). */
 
-import { createEffect, createMemo, createSignal, For, onCleanup, onMount, Show, untrack } from 'solid-js';
+import { batch, createEffect, createMemo, createSignal, For, onCleanup, onMount, Show, untrack } from 'solid-js';
 import { formatPrice, formatTurnover, roughDecimals } from '../lib/format';
 import { Icon } from '../lib/icons';
 import { toast } from '../lib/toasts';
@@ -202,6 +202,11 @@ export default function WalletBacktestView(props: WalletBacktestViewProps) {
   const [shadowTradesLoading, setShadowTradesLoading] = createSignal<number | null>(null);
   const [shadowTradesErr, setShadowTradesErr] = createSignal<Record<number, string>>({});
   const [plottedOverlayId, setPlottedOverlayId] = createSignal<string | null>(null);
+  const [promotingId, setPromotingId] = createSignal<number | null>(null);
+  const [promoToken, setPromoToken] = createSignal('');
+  const [promoMaxNtl, setPromoMaxNtl] = createSignal(25);
+  const [promoDailyCap, setPromoDailyCap] = createSignal(15);
+  const [promoConfirm, setPromoConfirm] = createSignal('');
 
   let disposed = false;
   let fetchSeq = 0;
@@ -211,6 +216,24 @@ export default function WalletBacktestView(props: WalletBacktestViewProps) {
     disposed = true;
   });
 
+  const openPromoteForm = (st: ShadowStrategySummary, promo: ShadowPromotionStatus) => {
+    batch(() => {
+      setPromotingId(st.id);
+      setPromoToken('');
+      setPromoMaxNtl(promo.liveMaxNotionalUsd);
+      setPromoDailyCap(promo.liveDailyLossCapUsd);
+      setPromoConfirm('');
+    });
+  };
+
+  const closePromoteForm = () => {
+    batch(() => {
+      setPromotingId(null);
+      setPromoToken('');
+      setPromoConfirm('');
+    });
+  };
+
   const loadExpandedShadowTrades = async (id: number) => {
     const seq = ++shadowTradesSeq;
     try {
@@ -219,63 +242,83 @@ export default function WalletBacktestView(props: WalletBacktestViewProps) {
         fetchShadowPromotion(id).catch(() => null),
       ]);
       if (disposed || seq !== shadowTradesSeq) return;
-      setShadowTrades((prev) => ({ ...prev, [id]: resp.trades }));
-      if (promo) {
-        setShadowPromos((prev) => ({ ...prev, [id]: promo }));
-      }
-      setShadowTradesErr((prev) => {
-        if (!(id in prev)) return prev;
-        const next = { ...prev };
-        delete next[id];
-        return next;
+      batch(() => {
+        setShadowTrades((prev) => ({ ...prev, [id]: resp.trades }));
+        if (promo) {
+          setShadowPromos((prev) => ({ ...prev, [id]: promo }));
+        }
+        setShadowTradesErr((prev) => {
+          if (!(id in prev)) return prev;
+          const next = { ...prev };
+          delete next[id];
+          return next;
+        });
       });
     } catch (e) {
       if (disposed || seq !== shadowTradesSeq) return;
       setShadowTradesErr((prev) => ({ ...prev, [id]: e instanceof Error ? e.message : 'Failed to load shadow trades' }));
+    } finally {
+      if (!disposed && seq === shadowTradesSeq && shadowTradesLoading() === id) {
+        setShadowTradesLoading(null);
+      }
     }
   };
 
   const handlePromoteShadow = async (st: ShadowStrategySummary, promo: ShadowPromotionStatus) => {
     if (shadowMutating().has(st.id)) return;
-    const token = window.prompt('Admin token (TRADOOR_ADMIN_KEY / TRADOOR_DECISION_ADMIN_TOKEN):')?.trim() ?? '';
-    if (!token) return;
+    const maxNtl = promoMaxNtl();
+    const dailyCap = promoDailyCap();
+    if (!Number.isFinite(maxNtl) || maxNtl < 10 || maxNtl > 500) {
+      toast({ tone: 'warn', title: 'Invalid order cap', body: 'Max $/order must be between $10 and $500.' });
+      return;
+    }
+    if (!Number.isFinite(dailyCap) || dailyCap < 5 || dailyCap > 500) {
+      toast({ tone: 'warn', title: 'Invalid daily loss cap', body: 'Daily loss cap must be between $5 and $500.' });
+      return;
+    }
     let confirmPhrase: string | undefined;
     if (promo.requiresConfirmPhrase) {
-      const typed = window.prompt('LIVE CAPITAL CONFIRMATION — type I_ACCEPT_REAL_LOSSES to continue:')?.trim() ?? '';
+      const typed = promoConfirm().trim();
       if (typed !== 'I_ACCEPT_REAL_LOSSES') {
-        toast({ tone: 'warn', title: 'Promotion cancelled', body: 'Confirmation phrase did not match.' });
+        toast({ tone: 'warn', title: 'Confirmation required', body: 'Type I_ACCEPT_REAL_LOSSES to arm live capital.' });
         return;
       }
       confirmPhrase = typed;
     }
+    const token = promoToken().trim() || undefined;
     setShadowMutating((prev) => new Set([...prev, st.id]));
     shadowSeq++;
+    shadowTradesSeq++;
     try {
       const next = await promoteShadowStrategy(
         st.id,
         {
-          liveMaxNotionalUsd: promo.liveMaxNotionalUsd,
-          liveDailyLossCapUsd: promo.liveDailyLossCapUsd,
+          liveMaxNotionalUsd: maxNtl,
+          liveDailyLossCapUsd: dailyCap,
           confirm: confirmPhrase,
         },
         token,
       );
       if (disposed) return;
       shadowSeq++;
-      setShadowPromos((prev) => ({ ...prev, [st.id]: next }));
-      setShadows((prev) =>
-        prev.map((s) =>
-          s.id === st.id
-            ? {
-                ...s,
-                liveEnabled: next.liveEnabled,
-                liveMaxNotionalUsd: next.liveMaxNotionalUsd,
-                liveDailyLossCapUsd: next.liveDailyLossCapUsd,
-                promotedAt: next.promotedAt,
-              }
-            : s,
-        ),
-      );
+      shadowTradesSeq++;
+      batch(() => {
+        setShadowPromos((prev) => ({ ...prev, [st.id]: next }));
+        setShadows((prev) =>
+          prev.map((s) =>
+            s.id === st.id
+              ? {
+                  ...s,
+                  liveEnabled: next.liveEnabled,
+                  liveMaxNotionalUsd: next.liveMaxNotionalUsd,
+                  liveDailyLossCapUsd: next.liveDailyLossCapUsd,
+                  promotedAt: next.promotedAt,
+                }
+              : s,
+          ),
+        );
+        closePromoteForm();
+      });
       toast({
         tone: 'info',
         title: 'Strategy promoted to micro-capital live_exec',
@@ -300,13 +343,22 @@ export default function WalletBacktestView(props: WalletBacktestViewProps) {
     if (shadowMutating().has(st.id)) return;
     setShadowMutating((prev) => new Set([...prev, st.id]));
     shadowSeq++;
+    shadowTradesSeq++;
     try {
       await demoteShadowStrategy(st.id);
       if (disposed) return;
       shadowSeq++;
-      setShadows((prev) => prev.map((s) => (s.id === st.id ? { ...s, liveEnabled: false } : s)));
+      const tSeq = ++shadowTradesSeq;
+      batch(() => {
+        setShadows((prev) => prev.map((s) => (s.id === st.id ? { ...s, liveEnabled: false } : s)));
+        setShadowPromos((prev) => {
+          const existing = prev[st.id];
+          return existing ? { ...prev, [st.id]: { ...existing, liveEnabled: false } } : prev;
+        });
+        if (promotingId() === st.id) closePromoteForm();
+      });
       const refreshed = await fetchShadowPromotion(st.id).catch(() => null);
-      if (!disposed && refreshed) {
+      if (!disposed && tSeq === shadowTradesSeq && refreshed) {
         setShadowPromos((prev) => ({ ...prev, [st.id]: refreshed }));
       }
       toast({ tone: 'info', title: 'Demoted to paper shadow', body: `${st.name} live execution disabled.` });
@@ -404,11 +456,32 @@ export default function WalletBacktestView(props: WalletBacktestViewProps) {
     const nextActive = !strat.active;
     setShadowMutating((prev) => new Set([...prev, strat.id]));
     shadowSeq++;
+    shadowTradesSeq++;
     try {
       await patchShadowStrategy(strat.id, { active: nextActive });
       if (disposed) return;
       shadowSeq++;
-      setShadows((prev) => prev.map((s) => (s.id === strat.id ? { ...s, active: nextActive } : s)));
+      const tSeq = ++shadowTradesSeq;
+      batch(() => {
+        setShadows((prev) =>
+          prev.map((s) =>
+            s.id === strat.id ? { ...s, active: nextActive, liveEnabled: nextActive ? s.liveEnabled : false } : s,
+          ),
+        );
+        if (!nextActive) {
+          setShadowPromos((prev) => {
+            const existing = prev[strat.id];
+            return existing ? { ...prev, [strat.id]: { ...existing, liveEnabled: false, eligible: false } } : prev;
+          });
+          if (promotingId() === strat.id) closePromoteForm();
+        }
+      });
+      if (expandedShadow() === strat.id) {
+        const refreshed = await fetchShadowPromotion(strat.id).catch(() => null);
+        if (!disposed && tSeq === shadowTradesSeq && refreshed) {
+          setShadowPromos((prev) => ({ ...prev, [strat.id]: refreshed }));
+        }
+      }
     } catch (e) {
       if (!disposed) {
         toast({ tone: 'warn', title: 'Update failed', body: e instanceof Error ? e.message : 'Could not update strategy' });
@@ -453,12 +526,36 @@ export default function WalletBacktestView(props: WalletBacktestViewProps) {
     if (shadowMutating().has(id)) return;
     setShadowMutating((prev) => new Set([...prev, id]));
     shadowSeq++;
+    shadowTradesSeq++;
     try {
       await deleteShadowStrategy(id);
       if (disposed) return;
       shadowSeq++;
-      setShadows((prev) => prev.filter((s) => s.id !== id));
-      if (expandedShadow() === id) setExpandedShadow(null);
+      shadowTradesSeq++;
+      batch(() => {
+        setShadows((prev) => prev.filter((s) => s.id !== id));
+        setShadowTrades((prev) => {
+          if (!(id in prev)) return prev;
+          const next = { ...prev };
+          delete next[id];
+          return next;
+        });
+        setShadowPromos((prev) => {
+          if (!(id in prev)) return prev;
+          const next = { ...prev };
+          delete next[id];
+          return next;
+        });
+        setShadowTradesErr((prev) => {
+          if (!(id in prev)) return prev;
+          const next = { ...prev };
+          delete next[id];
+          return next;
+        });
+        if (expandedShadow() === id) setExpandedShadow(null);
+        if (shadowTradesLoading() === id) setShadowTradesLoading(null);
+        if (promotingId() === id) closePromoteForm();
+      });
     } catch (e) {
       if (!disposed) {
         toast({ tone: 'warn', title: 'Delete failed', body: e instanceof Error ? e.message : 'Could not delete strategy' });
@@ -474,19 +571,22 @@ export default function WalletBacktestView(props: WalletBacktestViewProps) {
     }
   };
 
-  const toggleExpandShadow = async (id: number) => {
+  const toggleExpandShadow = (id: number) => {
     if (expandedShadow() === id) {
       shadowTradesSeq++;
-      setExpandedShadow(null);
+      batch(() => {
+        setExpandedShadow(null);
+        setShadowTradesLoading(null);
+        if (promotingId() === id) closePromoteForm();
+      });
       return;
     }
-    setExpandedShadow(id);
-    setShadowTradesLoading(id);
-    try {
-      await loadExpandedShadowTrades(id);
-    } finally {
-      if (!disposed && shadowTradesLoading() === id) setShadowTradesLoading(null);
-    }
+    batch(() => {
+      setExpandedShadow(id);
+      setShadowTradesLoading(id);
+      if (promotingId() !== null && promotingId() !== id) closePromoteForm();
+    });
+    void loadExpandedShadowTrades(id);
   };
 
   const currentSig = createMemo(() => `${days()}|${basket().map((w) => w.wallet).join(',')}`);
@@ -500,24 +600,27 @@ export default function WalletBacktestView(props: WalletBacktestViewProps) {
       toast({ tone: 'warn', title: 'Invalid address', body: 'Enter a valid 42-character 0x Hyperliquid wallet address.' });
       return;
     }
-    setSelectedCohort(null);
-    setBasket((prev) => {
-      if (prev.some((w) => w.wallet === clean)) return prev;
-      if (prev.length >= 5) {
-        toast({ tone: 'warn', title: 'Basket full', body: 'You can compare up to 5 wallets per backtest.' });
-        return prev;
-      }
-      return [...prev, { wallet: clean, label }];
+    const prev = basket();
+    if (prev.some((w) => w.wallet === clean)) return;
+    if (prev.length >= 5) {
+      toast({ tone: 'warn', title: 'Basket full', body: 'You can compare up to 5 wallets per backtest.' });
+      return;
+    }
+    batch(() => {
+      setSelectedCohort(null);
+      setBasket([...prev, { wallet: clean, label }]);
     });
   };
 
   const removeWallet = (wallet: string) => {
-    setSelectedCohort(null);
-    setBasket((prev) => {
-      const next = prev.filter((w) => w.wallet !== wallet);
-      const maxC = Math.max(1, next.length);
-      if (cfg().minConsensus > maxC) patchCfg({ minConsensus: maxC });
-      return next;
+    batch(() => {
+      setSelectedCohort(null);
+      setBasket((prev) => {
+        const next = prev.filter((w) => w.wallet !== wallet);
+        const maxC = Math.max(1, next.length);
+        if (cfg().minConsensus > maxC) patchCfg({ minConsensus: maxC });
+        return next;
+      });
     });
   };
 
@@ -530,11 +633,13 @@ export default function WalletBacktestView(props: WalletBacktestViewProps) {
       wallet: w.wallet.toLowerCase(),
       label: w.displayName ?? undefined,
     }));
-    setSelectedCohort(coh);
-    setBasket(items);
-    patchCfg({
-      mode: coh.recommendedMode,
-      minConsensus: Math.min(coh.recommendedConsensus, items.length),
+    batch(() => {
+      setSelectedCohort(coh);
+      setBasket(items);
+      patchCfg({
+        mode: coh.recommendedMode,
+        minConsensus: Math.min(coh.recommendedConsensus, items.length),
+      });
     });
     void runFetch(
       items.map((w) => w.wallet),
@@ -673,7 +778,7 @@ export default function WalletBacktestView(props: WalletBacktestViewProps) {
   createEffect(() => {
     const rep = report();
     const activeId = plottedOverlayId();
-    if (!activeId) return;
+    if (!activeId || isStale()) return;
     const cur = untrack(() => walletChartOverlay());
     if (!cur || cur.id !== activeId) return;
     if (!rep || rep.trades.length === 0) {
@@ -975,7 +1080,7 @@ export default function WalletBacktestView(props: WalletBacktestViewProps) {
         </div>
       </div>
 
-      <Show when={isStale()}>
+      <Show when={isStale() && !loading()}>
         <div class="wi-bar dim" style={{ 'font-size': '.65rem' }}>
           <span>Wallet basket or lookback changed since the last fetch.</span>
           <button class="wi-btn xs primary" onClick={() => void runFetch()} disabled={loading()}>
@@ -1257,11 +1362,13 @@ export default function WalletBacktestView(props: WalletBacktestViewProps) {
                           <td class="r" onClick={(e) => e.stopPropagation()}>
                             <span style={{ display: 'inline-flex', gap: '4px' }}>
                               <button
+                                type="button"
                                 class="wi-btn xs"
                                 classList={{ on: st.notifyTelegram }}
                                 disabled={busy()}
                                 title={st.notifyTelegram ? 'Telegram trade alerts ON — click to mute' : 'Telegram trade alerts muted — click to enable'}
                                 aria-label={st.notifyTelegram ? 'Mute Telegram shadow alerts' : 'Enable Telegram shadow alerts'}
+                                aria-pressed={st.notifyTelegram}
                                 onClick={() => void toggleShadowNotify(st)}
                               >
                                 <Icon name="alarm" size={10} />
@@ -1326,17 +1433,22 @@ export default function WalletBacktestView(props: WalletBacktestViewProps) {
                                             when={promo().liveEnabled}
                                             fallback={
                                               <button
+                                                type="button"
                                                 class="wi-btn xs"
                                                 classList={{ primary: promo().eligible }}
                                                 disabled={busy() || !promo().eligible}
                                                 title={
                                                   promo().eligible
-                                                    ? 'All graduation gates passed — click to promote with admin token'
-                                                    : 'Pass all 6 graduation gates and arm server TRADOOR_LIVE_EXEC to promote'
+                                                    ? 'All graduation gates passed — click to review and confirm promotion'
+                                                    : !st.active
+                                                      ? 'Resume strategy to promote'
+                                                      : 'Pass all 6 graduation gates and arm server TRADOOR_LIVE_EXEC to promote'
                                                 }
-                                                onClick={() => void handlePromoteShadow(st, promo())}
+                                                onClick={() =>
+                                                  promotingId() === st.id ? closePromoteForm() : openPromoteForm(st, promo())
+                                                }
                                               >
-                                                Promote (Opt-In)
+                                                {promotingId() === st.id ? 'Close Form' : 'Promote (Opt-In)'}
                                               </button>
                                             }
                                           >
@@ -1344,6 +1456,7 @@ export default function WalletBacktestView(props: WalletBacktestViewProps) {
                                               Max ${promo().liveMaxNotionalUsd.toFixed(0)} · Cap -${promo().liveDailyLossCapUsd.toFixed(0)}/d
                                             </span>
                                             <button
+                                              type="button"
                                               class="wi-btn xs"
                                               disabled={busy()}
                                               onClick={() => void handleDemoteShadow(st)}
@@ -1361,13 +1474,105 @@ export default function WalletBacktestView(props: WalletBacktestViewProps) {
                                               style={{ 'font-size': '.6rem' }}
                                               title={g.detail}
                                             >
-                                              <span classList={{ bull: g.passed, dim: !g.passed }}>
+                                              <span classList={{ bull: g.passed, muted: !g.passed }}>
                                                 {g.passed ? '✓' : '○'} {g.label}
                                               </span>
                                             </span>
                                           )}
                                         </For>
                                       </div>
+                                      <Show when={!promo().liveEnabled && !promo().eligible}>
+                                        <div class="muted" style={{ 'font-size': '.6rem', 'margin-top': '4px' }}>
+                                          {!st.active
+                                            ? 'Resume strategy to promote.'
+                                            : promo().gates.find((g) => !g.passed)?.detail ??
+                                              'Arm server TRADOOR_LIVE_EXEC to enable promotion.'}
+                                        </div>
+                                      </Show>
+                                      <Show when={promotingId() === st.id && !promo().liveEnabled}>
+                                        <form
+                                          onSubmit={(e) => {
+                                            e.preventDefault();
+                                            void handlePromoteShadow(st, promo());
+                                          }}
+                                          style={{
+                                            'margin-top': '6px',
+                                            'padding-top': '6px',
+                                            'border-top': '1px solid var(--border)',
+                                            display: 'flex',
+                                            'flex-direction': 'column',
+                                            gap: '6px',
+                                          }}
+                                        >
+                                          <div style={{ display: 'flex', 'align-items': 'center', gap: '6px', 'flex-wrap': 'wrap', 'font-size': '.63rem' }}>
+                                            <strong>Promote {st.name}</strong>
+                                            <span class="wi-badge warn">{promo().serverLiveMode.toUpperCase()}</span>
+                                            <span class="muted">Micro-capital opt-in execution (10–500 USD/order)</span>
+                                          </div>
+                                          <div class="wi-bar" style={{ gap: '6px' }}>
+                                            <label style={{ display: 'inline-flex', 'align-items': 'center', gap: '4px', 'font-size': '.61rem' }}>
+                                              <span class="muted">Max $/order</span>
+                                              <input
+                                                class="wi-input num"
+                                                type="number"
+                                                min="10"
+                                                max="500"
+                                                step="5"
+                                                style={{ width: '68px' }}
+                                                value={promoMaxNtl()}
+                                                onInput={(e) => {
+                                                  const v = e.currentTarget.valueAsNumber;
+                                                  if (Number.isFinite(v)) setPromoMaxNtl(v);
+                                                }}
+                                              />
+                                            </label>
+                                            <label style={{ display: 'inline-flex', 'align-items': 'center', gap: '4px', 'font-size': '.61rem' }}>
+                                              <span class="muted">Daily Cap $</span>
+                                              <input
+                                                class="wi-input num"
+                                                type="number"
+                                                min="5"
+                                                max="500"
+                                                step="5"
+                                                style={{ width: '68px' }}
+                                                value={promoDailyCap()}
+                                                onInput={(e) => {
+                                                  const v = e.currentTarget.valueAsNumber;
+                                                  if (Number.isFinite(v)) setPromoDailyCap(v);
+                                                }}
+                                              />
+                                            </label>
+                                            <input
+                                              class="wi-input"
+                                              type="password"
+                                              autocomplete="off"
+                                              style={{ flex: '1 1 150px', 'min-width': '130px' }}
+                                              placeholder="Admin token (optional on localhost dev)"
+                                              aria-label="Admin token"
+                                              value={promoToken()}
+                                              onInput={(e) => setPromoToken(e.currentTarget.value)}
+                                            />
+                                            <Show when={promo().requiresConfirmPhrase}>
+                                              <input
+                                                class="wi-input"
+                                                type="text"
+                                                autocomplete="off"
+                                                style={{ flex: '1 1 150px', 'min-width': '140px' }}
+                                                placeholder="Type I_ACCEPT_REAL_LOSSES"
+                                                aria-label="Live capital confirmation phrase"
+                                                value={promoConfirm()}
+                                                onInput={(e) => setPromoConfirm(e.currentTarget.value)}
+                                              />
+                                            </Show>
+                                            <button type="submit" class="wi-btn xs primary" disabled={busy()}>
+                                              Confirm Promotion
+                                            </button>
+                                            <button type="button" class="wi-btn xs" disabled={busy()} onClick={closePromoteForm}>
+                                              Cancel
+                                            </button>
+                                          </div>
+                                        </form>
+                                      </Show>
                                     </div>
                                   )}
                                 </Show>
