@@ -93,6 +93,9 @@ jobs:
 
       - name: Go signer vet
         working-directory: signers/lighter
+        env:
+          GOOS: js
+          GOARCH: wasm
         run: go vet ./...
 
   postgres-migrations:
@@ -123,7 +126,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
-      - name: Apply all SQL migrations (V1..V67) & test desk schemas
+      - name: Apply all SQL migrations (V1..V71) & test desk schemas
         run: cargo test -p tradoor-server --locked db_migrations_and_decision_eval_schema_apply_cleanly -- --ignored --nocapture
 
       - name: Run Postgres server integration tests
