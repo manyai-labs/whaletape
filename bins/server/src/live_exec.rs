@@ -16,7 +16,7 @@
 //!   auth) and Telegram `/kill`.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -26,6 +26,7 @@ use axum::Json;
 use ring::hmac;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use tradoor_trade::hyperliquid::{self as hl_sign, MsgPack};
 
 use crate::api::{ApiResult, AppState};
 use crate::decisions::{require_operator_auth, require_strict_admin_auth};
@@ -34,6 +35,12 @@ use crate::paper_trades::PaperTradeRow;
 pub const LIVE_CONFIRM_PHRASE: &str = "I_ACCEPT_REAL_LOSSES";
 pub const BINANCE_FUTURES_MAINNET: &str = "https://fapi.binance.com";
 pub const BINANCE_FUTURES_TESTNET: &str = "https://testnet.binancefuture.com";
+pub const HYPERLIQUID_MAINNET: &str = "https://api.hyperliquid.xyz";
+pub const HYPERLIQUID_TESTNET: &str = "https://api.hyperliquid-testnet.xyz";
+
+const HL_META_TTL_MS: i64 = 10 * 60_000;
+const HL_IOC_SLIPPAGE_PCT: f64 = 0.015;
+const HL_CLOSE_SLIPPAGE_PCT: f64 = 0.025;
 
 const DEFAULT_MAX_ORDER_USD: f64 = 100.0;
 const DEFAULT_MAX_TOTAL_USD: f64 = 300.0;
@@ -78,11 +85,85 @@ impl ExecMode {
             Self::Off | Self::DryRun => None,
         }
     }
+
+    pub fn hl_base_url(self) -> Option<&'static str> {
+        match self {
+            Self::Testnet => Some(HYPERLIQUID_TESTNET),
+            Self::Live => Some(HYPERLIQUID_MAINNET),
+            Self::Off | Self::DryRun => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExecVenue {
+    #[default]
+    Binance,
+    Hyperliquid,
+}
+
+impl ExecVenue {
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "hyperliquid" | "hyperliquid-perp" | "hl" => Self::Hyperliquid,
+            _ => Self::Binance,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Binance => "binance",
+            Self::Hyperliquid => "hyperliquid",
+        }
+    }
+}
+
+pub fn parse_hex_key_32(raw: &str) -> Option<[u8; 32]> {
+    let hex = raw.trim().strip_prefix("0x").or_else(|| raw.trim().strip_prefix("0X")).unwrap_or(raw.trim());
+    if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for i in 0..32 {
+        out[i] = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).ok()?;
+    }
+    tradoor_trade::address(&out)?;
+    Some(out)
+}
+
+pub fn parse_hex_addr_20(raw: &str) -> Option<[u8; 20]> {
+    let hex = raw.trim().strip_prefix("0x").or_else(|| raw.trim().strip_prefix("0X")).unwrap_or(raw.trim());
+    if hex.len() != 40 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let mut out = [0u8; 20];
+    for i in 0..20 {
+        out[i] = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).ok()?;
+    }
+    Some(out)
+}
+
+fn fmt_addr_20(addr: &[u8; 20]) -> String {
+    let mut s = String::with_capacity(42);
+    s.push_str("0x");
+    for b in addr {
+        use std::fmt::Write;
+        let _ = write!(&mut s, "{b:02x}");
+    }
+    s
+}
+
+/// Deterministic 16-byte Hyperliquid `cloid` prefixed with Tradoor's `0x7d0a` tag.
+pub fn hl_cloid(seed: u64, is_stop: bool) -> String {
+    let tag: u8 = if is_stop { 0x51 } else { 0x01 };
+    format!("0x7d0a{tag:02x}0000000000{seed:016x}")
 }
 
 #[derive(Debug, Clone)]
 pub struct LiveExecConfig {
     pub mode: ExecMode,
+    pub venue: ExecVenue,
     pub confirm: String,
     pub allowlist: HashSet<String>,
     pub max_order_usd: f64,
@@ -90,12 +171,19 @@ pub struct LiveExecConfig {
     pub max_daily_loss_usd: f64,
     pub api_key: String,
     pub api_secret: String,
+    /// Optional Hyperliquid agent private key (`TRADOOR_LIVE_HL_PRIVATE_KEY`, 64 hex chars; never logged).
+    pub hl_private_key: String,
+    /// Optional Hyperliquid master account address for position/PnL reads (`TRADOOR_LIVE_HL_ACCOUNT`).
+    pub hl_account_address: String,
+    /// Optional Hyperliquid vault address (`TRADOOR_LIVE_HL_VAULT`).
+    pub hl_vault_address: Option<String>,
 }
 
 impl Default for LiveExecConfig {
     fn default() -> Self {
         Self {
             mode: ExecMode::Off,
+            venue: ExecVenue::Binance,
             confirm: String::new(),
             allowlist: HashSet::new(),
             max_order_usd: DEFAULT_MAX_ORDER_USD,
@@ -103,6 +191,9 @@ impl Default for LiveExecConfig {
             max_daily_loss_usd: DEFAULT_MAX_DAILY_LOSS_USD,
             api_key: String::new(),
             api_secret: String::new(),
+            hl_private_key: String::new(),
+            hl_account_address: String::new(),
+            hl_vault_address: None,
         }
     }
 }
@@ -113,6 +204,10 @@ impl LiveExecConfig {
             .ok()
             .map(|v| ExecMode::parse(&v))
             .unwrap_or(ExecMode::Off);
+        let venue = std::env::var("TRADOOR_LIVE_VENUE")
+            .ok()
+            .map(|v| ExecVenue::parse(&v))
+            .unwrap_or(ExecVenue::Binance);
         let confirm = std::env::var("TRADOOR_LIVE_CONFIRM").unwrap_or_default();
         let allowlist: HashSet<String> = std::env::var("TRADOOR_LIVE_STRATEGIES")
             .unwrap_or_default()
@@ -144,8 +239,21 @@ impl LiveExecConfig {
             .unwrap_or_default()
             .trim()
             .to_string();
+        let hl_private_key = std::env::var("TRADOOR_LIVE_HL_PRIVATE_KEY")
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        let hl_account_address = std::env::var("TRADOOR_LIVE_HL_ACCOUNT")
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        let hl_vault_address = std::env::var("TRADOOR_LIVE_HL_VAULT")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
         Self {
             mode,
+            venue,
             confirm,
             allowlist,
             max_order_usd,
@@ -153,11 +261,41 @@ impl LiveExecConfig {
             max_daily_loss_usd,
             api_key,
             api_secret,
+            hl_private_key,
+            hl_account_address,
+            hl_vault_address,
+        }
+    }
+
+    pub fn credentials_configured(&self) -> bool {
+        match self.venue {
+            ExecVenue::Binance => !self.api_key.is_empty() && !self.api_secret.is_empty(),
+            ExecVenue::Hyperliquid => parse_hex_key_32(&self.hl_private_key).is_some(),
         }
     }
 
     /// Returns `None` iff the configuration satisfies all safety gates for its mode.
     pub fn arm_block_reason(&self) -> Option<&'static str> {
+        let creds_err = match self.venue {
+            ExecVenue::Binance => {
+                if self.api_key.is_empty() || self.api_secret.is_empty() {
+                    Some("missing TRADOOR_LIVE_API_KEY or TRADOOR_LIVE_API_SECRET")
+                } else {
+                    None
+                }
+            }
+            ExecVenue::Hyperliquid => {
+                if parse_hex_key_32(&self.hl_private_key).is_none() {
+                    Some("missing or invalid TRADOOR_LIVE_HL_PRIVATE_KEY (64-char hex agent key)")
+                } else if self.hl_vault_address.as_deref().is_some_and(|v| parse_hex_addr_20(v).is_none()) {
+                    Some("invalid TRADOOR_LIVE_HL_VAULT address")
+                } else if !self.hl_account_address.is_empty() && parse_hex_addr_20(&self.hl_account_address).is_none() {
+                    Some("invalid TRADOOR_LIVE_HL_ACCOUNT address")
+                } else {
+                    None
+                }
+            }
+        };
         match self.mode {
             ExecMode::Off => Some("TRADOOR_LIVE_EXEC is off"),
             ExecMode::DryRun => {
@@ -170,10 +308,8 @@ impl LiveExecConfig {
             ExecMode::Testnet => {
                 if self.allowlist.is_empty() {
                     Some("TRADOOR_LIVE_STRATEGIES allowlist is empty")
-                } else if self.api_key.is_empty() || self.api_secret.is_empty() {
-                    Some("missing TRADOOR_LIVE_API_KEY or TRADOOR_LIVE_API_SECRET")
                 } else {
-                    None
+                    creds_err
                 }
             }
             ExecMode::Live => {
@@ -181,10 +317,8 @@ impl LiveExecConfig {
                     Some("TRADOOR_LIVE_CONFIRM must equal I_ACCEPT_REAL_LOSSES")
                 } else if self.allowlist.is_empty() {
                     Some("TRADOOR_LIVE_STRATEGIES allowlist is empty")
-                } else if self.api_key.is_empty() || self.api_secret.is_empty() {
-                    Some("missing TRADOOR_LIVE_API_KEY or TRADOOR_LIVE_API_SECRET")
                 } else {
-                    None
+                    creds_err
                 }
             }
         }
@@ -312,6 +446,34 @@ fn symbol_for_coin(coin: &str) -> String {
         c
     } else {
         format!("{c}USDT")
+    }
+}
+
+/// Hyperliquid perpetual coin naming preserves `k`-prefixed coins (`kPEPE`, `kSHIB`, `kBONK`)
+/// and native symbols (`HYPE`, `PURR`, `BTC`, `ETH`, `SOL`).
+pub fn hl_coin_name(coin: &str) -> String {
+    let t = coin.trim();
+    let stripped = t
+        .strip_suffix("USDT")
+        .or_else(|| t.strip_suffix("usdt"))
+        .filter(|s| !s.is_empty())
+        .unwrap_or(t);
+    if let Some(rest) = stripped.strip_prefix('k').or_else(|| stripped.strip_prefix('K'))
+        && !rest.is_empty()
+        && matches!(
+            rest.to_ascii_uppercase().as_str(),
+            "PEPE" | "SHIB" | "BONK" | "FLOKI" | "LUNC" | "NEIRO" | "DOGS"
+        )
+    {
+        return format!("k{}", rest.to_ascii_uppercase());
+    }
+    stripped.to_ascii_uppercase()
+}
+
+fn venue_symbol_for_coin(venue: ExecVenue, coin: &str) -> String {
+    match venue {
+        ExecVenue::Binance => symbol_for_coin(coin),
+        ExecVenue::Hyperliquid => hl_coin_name(coin),
     }
 }
 
@@ -465,6 +627,8 @@ pub struct LiveExecutor {
     cfg: LiveExecConfig,
     killed: AtomicBool,
     killed_at: AtomicI64,
+    hl_nonce: AtomicU64,
+    hl_meta: tokio::sync::RwLock<(i64, HashMap<String, (u32, u32)>)>,
     rt: Mutex<LiveExecRuntime>,
     http: reqwest::Client,
 }
@@ -478,10 +642,11 @@ impl LiveExecutor {
         let now = now_ms();
         if cfg.mode != ExecMode::Off {
             if let Some(reason) = cfg.arm_block_reason() {
-                tracing::warn!(mode = cfg.mode.as_str(), reason, "live_exec configured but NOT armed");
+                tracing::warn!(mode = cfg.mode.as_str(), venue = cfg.venue.as_str(), reason, "live_exec configured but NOT armed");
             } else {
                 tracing::warn!(
                     mode = cfg.mode.as_str(),
+                    venue = cfg.venue.as_str(),
                     max_order_usd = cfg.max_order_usd,
                     max_total_usd = cfg.max_total_usd,
                     max_daily_loss_usd = cfg.max_daily_loss_usd,
@@ -498,6 +663,8 @@ impl LiveExecutor {
             cfg,
             killed: AtomicBool::new(false),
             killed_at: AtomicI64::new(0),
+            hl_nonce: AtomicU64::new(now.max(0) as u64),
+            hl_meta: tokio::sync::RwLock::new((0, HashMap::new())),
             rt: Mutex::new(LiveExecRuntime {
                 kill_reason: None,
                 day_bucket: now.div_euclid(DAY_MS),
@@ -508,6 +675,39 @@ impl LiveExecutor {
             }),
             http,
         })
+    }
+
+    pub fn venue(&self) -> ExecVenue {
+        self.cfg.venue
+    }
+
+    /// Derived EVM address of the configured Hyperliquid trading key (safe to expose in status; never logs key).
+    pub fn hl_signer_address(&self) -> Option<String> {
+        let key = parse_hex_key_32(&self.cfg.hl_private_key)?;
+        let addr = tradoor_trade::address(&key)?;
+        Some(fmt_addr_20(&addr))
+    }
+
+    fn hl_query_user(&self) -> Option<String> {
+        if !self.cfg.hl_account_address.is_empty() && parse_hex_addr_20(&self.cfg.hl_account_address).is_some() {
+            return Some(self.cfg.hl_account_address.to_ascii_lowercase());
+        }
+        self.hl_signer_address()
+    }
+
+    fn hl_next_nonce(&self) -> u64 {
+        let now = now_ms().max(1) as u64;
+        loop {
+            let prev = self.hl_nonce.load(Ordering::SeqCst);
+            let next = now.max(prev.saturating_add(1));
+            if self
+                .hl_nonce
+                .compare_exchange(prev, next, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+            {
+                return next;
+            }
+        }
     }
 
     pub fn is_killed(&self) -> bool {
@@ -548,7 +748,7 @@ impl LiveExecutor {
         stop_client_order_id: Option<&str>,
     ) -> ExecActionRecord {
         let now = now_ms();
-        let sym = symbol_for_coin(coin);
+        let sym = venue_symbol_for_coin(self.cfg.venue, coin);
         let is_long = entry_side.eq_ignore_ascii_case("long") || entry_side.eq_ignore_ascii_case("buy");
         let close_side = if is_long { "SELL" } else { "BUY" };
         let delta = if is_long { -live_notional_usd } else { live_notional_usd };
@@ -582,10 +782,26 @@ impl LiveExecutor {
                 sym.clone(),
                 close_side.into(),
                 live_notional_usd.max(0.0),
-                format!("DRY_RUN CLOSE {close_side} {sym} ${live_notional_usd:.2}"),
+                format!("DRY_RUN [{}] CLOSE {close_side} {sym} ${live_notional_usd:.2}", self.cfg.venue.as_str()),
             );
             self.record_action(rec.clone());
             return rec;
+        }
+
+        if self.cfg.venue == ExecVenue::Hyperliquid {
+            return self
+                .close_signal_position_hyperliquid(
+                    now,
+                    source,
+                    &sym,
+                    is_long,
+                    close_side,
+                    live_notional_usd,
+                    delta,
+                    live_qty,
+                    stop_client_order_id,
+                )
+                .await;
         }
 
         let Some(base_url) = self.cfg.mode.base_url() else {
@@ -793,7 +1009,7 @@ impl LiveExecutor {
 
     pub async fn submit_signal(&self, req: &SignalOrderRequest) -> ExecActionRecord {
         let now = now_ms();
-        let sym = symbol_for_coin(&req.coin);
+        let sym = venue_symbol_for_coin(self.cfg.venue, &req.coin);
         if self.cfg.mode == ExecMode::Off {
             return ExecActionRecord::simple(
                 now,
@@ -845,7 +1061,7 @@ impl LiveExecutor {
             return rec;
         }
 
-        let plan = match build_entry_and_stop_orders(req, self.cfg.max_order_usd, now) {
+        let mut plan = match build_entry_and_stop_orders(req, self.cfg.max_order_usd, now) {
             Ok(p) => p,
             Err(reason) => {
                 let rec = ExecActionRecord::simple(
@@ -861,6 +1077,12 @@ impl LiveExecutor {
                 return rec;
             }
         };
+        if self.cfg.venue == ExecVenue::Hyperliquid {
+            plan.symbol = sym.clone();
+            let seed = self.hl_next_nonce();
+            plan.client_order_id = hl_cloid(seed, false);
+            plan.stop_client_order_id = hl_cloid(seed, true);
+        }
 
         // Check total live notional & daily loss ceiling atomically before sending.
         {
@@ -931,14 +1153,20 @@ impl LiveExecutor {
                 side: req.side.clone(),
                 notional_usd: plan.notional_usd,
                 detail: format!(
-                    "DRY_RUN {} {} qty={} + STOP_MARKET {} @ {}",
-                    plan.entry_side, plan.symbol, plan.quantity, plan.stop_side, plan.stop_price
+                    "DRY_RUN [{}] {} {} qty={} + STOP_MARKET {} @ {}",
+                    self.cfg.venue.as_str(),
+                    plan.entry_side,
+                    plan.symbol,
+                    plan.quantity,
+                    plan.stop_side,
+                    plan.stop_price
                 ),
                 quantity: Some(plan.quantity.clone()),
                 stop_client_order_id: Some(plan.stop_client_order_id.clone()),
             };
             tracing::info!(
                 source = %req.source,
+                venue = self.cfg.venue.as_str(),
                 symbol = %plan.symbol,
                 side = %plan.entry_side,
                 qty = %plan.quantity,
@@ -948,6 +1176,10 @@ impl LiveExecutor {
             );
             self.record_action(rec.clone());
             return rec;
+        }
+
+        if self.cfg.venue == ExecVenue::Hyperliquid {
+            return self.submit_signal_hyperliquid(req, &plan, now).await;
         }
 
         // Testnet / Live execution against Binance USD-M Futures REST API.
@@ -1044,6 +1276,404 @@ impl LiveExecutor {
         rec
     }
 
+    async fn hl_post_json(&self, url: &str, body: &Value) -> Result<Value, String> {
+        let payload = serde_json::to_string(body).map_err(|e| format!("HL json encode: {e}"))?;
+        let res = self
+            .http
+            .post(url)
+            .header("content-type", "application/json")
+            .body(payload)
+            .send()
+            .await
+            .map_err(|e| format!("HL http error: {e}"))?;
+        let status = res.status();
+        let text = res.text().await.unwrap_or_default();
+        if !status.is_success() {
+            return Err(format!("HL HTTP {}: {}", status.as_u16(), text.chars().take(180).collect::<String>()));
+        }
+        serde_json::from_str(&text).map_err(|e| format!("HL json parse: {e}"))
+    }
+
+    async fn hl_resolve_asset(&self, base_url: &str, coin: &str) -> Result<(u32, u32), String> {
+        let now = now_ms();
+        {
+            let guard = self.hl_meta.read().await;
+            if now - guard.0 < HL_META_TTL_MS
+                && let Some(&pair) = guard.1.get(coin)
+            {
+                return Ok(pair);
+            }
+        }
+        let url = format!("{base_url}/info");
+        let body = self.hl_post_json(&url, &json!({ "type": "meta" })).await?;
+        let mut map = HashMap::new();
+        if let Some(univ) = body["universe"].as_array() {
+            for (idx, u) in univ.iter().enumerate() {
+                if u["isDelisted"].as_bool() == Some(true) {
+                    continue;
+                }
+                if let Some(name) = u["name"].as_str() {
+                    let sz_dec = u["szDecimals"].as_u64().unwrap_or(2) as u32;
+                    map.insert(name.to_string(), (idx as u32, sz_dec));
+                }
+            }
+        }
+        let found = map.get(coin).copied();
+        {
+            let mut guard = self.hl_meta.write().await;
+            *guard = (now, map);
+        }
+        found.ok_or_else(|| format!("coin '{coin}' not listed on Hyperliquid perps"))
+    }
+
+    async fn hl_post_signed(
+        &self,
+        base_url: &str,
+        action_pack: &MsgPack<'_>,
+        action_json: Value,
+    ) -> Result<Value, String> {
+        let key = parse_hex_key_32(&self.cfg.hl_private_key)
+            .ok_or_else(|| "invalid TRADOOR_LIVE_HL_PRIVATE_KEY".to_string())?;
+        let vault_bytes = match self.cfg.hl_vault_address.as_deref() {
+            Some(v) => Some(parse_hex_addr_20(v).ok_or_else(|| "invalid TRADOOR_LIVE_HL_VAULT".to_string())?),
+            None => None,
+        };
+        let nonce = self.hl_next_nonce();
+        let mainnet = self.cfg.mode == ExecMode::Live;
+        let packed = hl_sign::pack(action_pack);
+        let digest = hl_sign::l1_digest(&packed, nonce, vault_bytes.as_ref(), None, mainnet);
+        let sig = tradoor_trade::sign(&digest, &key).ok_or_else(|| "secp256k1 sign failed".to_string())?;
+        let payload = json!({
+            "action": action_json,
+            "nonce": nonce,
+            "signature": {
+                "r": hl_sign::hex_word(&sig[..32]),
+                "s": hl_sign::hex_word(&sig[32..64]),
+                "v": sig[64],
+            },
+            "vaultAddress": vault_bytes.as_ref().map(fmt_addr_20),
+        });
+        let url = format!("{base_url}/exchange");
+        self.hl_post_json(&url, &payload).await
+    }
+
+    async fn submit_signal_hyperliquid(
+        &self,
+        req: &SignalOrderRequest,
+        plan: &OrderPlan,
+        now: i64,
+    ) -> ExecActionRecord {
+        let Some(base_url) = self.cfg.mode.hl_base_url() else {
+            return ExecActionRecord::simple(
+                now,
+                ExecOutcomeKind::Disabled,
+                req.source.clone(),
+                plan.symbol.clone(),
+                req.side.clone(),
+                plan.notional_usd,
+                "no Hyperliquid base_url for mode".into(),
+            );
+        };
+        let (asset_id, sz_dec) = match self.hl_resolve_asset(base_url, &plan.symbol).await {
+            Ok(v) => v,
+            Err(err) => {
+                let rec = ExecActionRecord::simple(
+                    now,
+                    ExecOutcomeKind::Blocked,
+                    req.source.clone(),
+                    plan.symbol.clone(),
+                    req.side.clone(),
+                    0.0,
+                    err,
+                );
+                self.record_action(rec.clone());
+                return rec;
+            }
+        };
+        let is_buy = plan.entry_side == "BUY";
+        let raw_sz = hl_sign::round_size(plan.notional_usd / req.entry_price, sz_dec);
+        if raw_sz <= 0.0 {
+            let rec = ExecActionRecord::simple(
+                now,
+                ExecOutcomeKind::Blocked,
+                req.source.clone(),
+                plan.symbol.clone(),
+                req.side.clone(),
+                0.0,
+                format!("Hyperliquid size for {} at ${:.2} rounded to 0 (szDecimals={sz_dec})", plan.symbol, plan.notional_usd),
+            );
+            self.record_action(rec.clone());
+            return rec;
+        }
+        let eff_notional = raw_sz * req.entry_price;
+        let slip_px = if is_buy {
+            req.entry_price * (1.0 + HL_IOC_SLIPPAGE_PCT)
+        } else {
+            req.entry_price * (1.0 - HL_IOC_SLIPPAGE_PCT)
+        };
+        let entry_px_w = hl_sign::to_wire(hl_sign::round_price(slip_px, sz_dec));
+        let stop_trig_w = hl_sign::to_wire(hl_sign::round_price(req.stop_price, sz_dec));
+        let stop_lim_px = if is_buy {
+            req.stop_price * (1.0 - HL_CLOSE_SLIPPAGE_PCT)
+        } else {
+            req.stop_price * (1.0 + HL_CLOSE_SLIPPAGE_PCT)
+        };
+        let stop_lim_w = hl_sign::to_wire(hl_sign::round_price(stop_lim_px, sz_dec));
+        let qty_w = hl_sign::to_wire(raw_sz);
+
+        // Atomic `normalTpsl` action: IOC entry order + exchange-side reduce-only market stop-loss!
+        let (action_pack, action_json) = build_hl_entry_and_stop_action(
+            asset_id,
+            is_buy,
+            &entry_px_w,
+            &qty_w,
+            &plan.client_order_id,
+            &stop_lim_w,
+            &stop_trig_w,
+            &plan.stop_client_order_id,
+        );
+        match self.hl_post_signed(base_url, &action_pack, action_json).await {
+            Ok(resp) => {
+                if resp["status"].as_str() != Some("ok") {
+                    let rec = ExecActionRecord::simple(
+                        now,
+                        ExecOutcomeKind::Failed,
+                        req.source.clone(),
+                        plan.symbol.clone(),
+                        req.side.clone(),
+                        eff_notional,
+                        format!("HL rejected order: {}", resp.to_string().chars().take(180).collect::<String>()),
+                    );
+                    self.record_action(rec.clone());
+                    return rec;
+                }
+                let statuses = resp["response"]["data"]["statuses"].as_array();
+                let entry_err = statuses.and_then(|a| a.first()).and_then(|s| s["error"].as_str());
+                let entry_filled = statuses.and_then(|a| a.first()).is_some_and(|s| s.get("filled").is_some());
+                let stop_err = statuses.and_then(|a| a.get(1)).and_then(|s| s["error"].as_str());
+                if let Some(e) = entry_err {
+                    let rec = ExecActionRecord::simple(
+                        now,
+                        ExecOutcomeKind::Failed,
+                        req.source.clone(),
+                        plan.symbol.clone(),
+                        req.side.clone(),
+                        eff_notional,
+                        format!("HL entry rejected: {e}"),
+                    );
+                    self.record_action(rec.clone());
+                    return rec;
+                }
+                if !entry_filled {
+                    let rec = ExecActionRecord::simple(
+                        now,
+                        ExecOutcomeKind::Failed,
+                        req.source.clone(),
+                        plan.symbol.clone(),
+                        req.side.clone(),
+                        eff_notional,
+                        "HL IOC entry did not fill".into(),
+                    );
+                    self.record_action(rec.clone());
+                    return rec;
+                }
+                if let Some(se) = stop_err {
+                    // Entry filled without stop protection -> emergency reduce-only IOC flatten + kill switch!
+                    let flat_px_w = hl_sign::to_wire(hl_sign::round_price(stop_lim_px, sz_dec));
+                    let (fp, fj) = build_hl_reduce_close_action(asset_id, !is_buy, &flat_px_w, &qty_w);
+                    let _ = self.hl_post_signed(base_url, &fp, fj).await;
+                    let _ = self.engage_kill_switch(&format!("hl_stop_failed_flattened_{}: {se}", plan.symbol));
+                    let rec = ExecActionRecord::simple(
+                        now,
+                        ExecOutcomeKind::Failed,
+                        req.source.clone(),
+                        plan.symbol.clone(),
+                        req.side.clone(),
+                        eff_notional,
+                        format!("HL stop failed after fill; emergency flatten attempted & kill switch engaged: {se}"),
+                    );
+                    self.record_action(rec.clone());
+                    return rec;
+                }
+                let signed = if is_buy { eff_notional } else { -eff_notional };
+                if let Ok(mut rt) = self.rt.lock() {
+                    *rt.tracked_positions.entry(plan.symbol.clone()).or_insert(0.0) += signed;
+                }
+                let rec = ExecActionRecord {
+                    at: now,
+                    kind: ExecOutcomeKind::Submitted,
+                    source: req.source.clone(),
+                    symbol: plan.symbol.clone(),
+                    side: req.side.clone(),
+                    notional_usd: eff_notional,
+                    detail: format!("HL submitted IOC entry + normalTpsl SL @ {stop_trig_w}"),
+                    quantity: Some(qty_w),
+                    stop_client_order_id: Some(plan.stop_client_order_id.clone()),
+                };
+                self.record_action(rec.clone());
+                rec
+            }
+            Err(err) => {
+                let rec = ExecActionRecord::simple(
+                    now,
+                    ExecOutcomeKind::Failed,
+                    req.source.clone(),
+                    plan.symbol.clone(),
+                    req.side.clone(),
+                    eff_notional,
+                    format!("HL submit failed: {err}"),
+                );
+                self.record_action(rec.clone());
+                rec
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn close_signal_position_hyperliquid(
+        &self,
+        now: i64,
+        source: &str,
+        coin: &str,
+        was_long: bool,
+        close_side: &str,
+        live_notional_usd: f64,
+        delta: f64,
+        live_qty: Option<&str>,
+        stop_cloid: Option<&str>,
+    ) -> ExecActionRecord {
+        let Some(base_url) = self.cfg.mode.hl_base_url() else {
+            return ExecActionRecord::simple(
+                now,
+                ExecOutcomeKind::Disabled,
+                source.into(),
+                coin.into(),
+                close_side.into(),
+                0.0,
+                "no Hyperliquid base_url for mode".into(),
+            );
+        };
+        let (asset_id, sz_dec) = match self.hl_resolve_asset(base_url, coin).await {
+            Ok(v) => v,
+            Err(err) => {
+                let rec = ExecActionRecord::simple(
+                    now,
+                    ExecOutcomeKind::Failed,
+                    source.into(),
+                    coin.into(),
+                    close_side.into(),
+                    live_notional_usd.max(0.0),
+                    err,
+                );
+                self.record_action(rec.clone());
+                return rec;
+            }
+        };
+        // 1. Best-effort cancel of paired SL by cloid
+        if let Some(cid) = stop_cloid.filter(|s| s.starts_with("0x")) {
+            let cp = MsgPack::Map(vec![
+                ("type", MsgPack::Str("cancelByCloid")),
+                (
+                    "cancels",
+                    MsgPack::Arr(vec![MsgPack::Map(vec![
+                        ("asset", MsgPack::Uint(asset_id as u64)),
+                        ("cloid", MsgPack::Str(cid)),
+                    ])]),
+                ),
+            ]);
+            let cj = json!({
+                "type": "cancelByCloid",
+                "cancels": [{ "asset": asset_id, "cloid": cid }]
+            });
+            let _ = self.hl_post_signed(base_url, &cp, cj).await;
+        }
+        // 2. Submit reduce-only IOC market close
+        let Some(qty_str) = live_qty.map(str::trim).filter(|s| !s.is_empty()) else {
+            let rec = ExecActionRecord::simple(
+                now,
+                ExecOutcomeKind::Failed,
+                source.into(),
+                coin.into(),
+                close_side.into(),
+                live_notional_usd.max(0.0),
+                "missing live_qty for HL reduceOnly close".into(),
+            );
+            self.record_action(rec.clone());
+            return rec;
+        };
+        let qty_f = qty_str.parse::<f64>().unwrap_or(0.0);
+        let est_px = if qty_f > 0.0 && live_notional_usd > 0.0 {
+            live_notional_usd / qty_f
+        } else {
+            1.0
+        };
+        let close_is_buy = !was_long;
+        let close_px = if close_is_buy {
+            est_px * (1.0 + HL_CLOSE_SLIPPAGE_PCT)
+        } else {
+            est_px * (1.0 - HL_CLOSE_SLIPPAGE_PCT)
+        };
+        let close_px_w = hl_sign::to_wire(hl_sign::round_price(close_px, sz_dec));
+        let (ap, aj) = build_hl_reduce_close_action(asset_id, close_is_buy, &close_px_w, qty_str);
+        match self.hl_post_signed(base_url, &ap, aj).await {
+            Ok(resp) => {
+                let err_msg = resp["response"]["data"]["statuses"]
+                    .as_array()
+                    .and_then(|a| a.first())
+                    .and_then(|s| s["error"].as_str());
+                let already_flat = err_msg.is_some_and(|e| e.to_ascii_lowercase().contains("reduce only"));
+                if resp["status"].as_str() == Some("ok") && (err_msg.is_none() || already_flat) {
+                    if live_notional_usd.is_finite()
+                        && live_notional_usd > 0.0
+                        && let Ok(mut rt) = self.rt.lock()
+                        && let Some(cur) = rt.tracked_positions.get_mut(coin)
+                    {
+                        *cur += delta;
+                        if cur.abs() < 1.0 {
+                            rt.tracked_positions.remove(coin);
+                        }
+                    }
+                    let rec = ExecActionRecord::simple(
+                        now,
+                        ExecOutcomeKind::Submitted,
+                        source.into(),
+                        coin.into(),
+                        close_side.into(),
+                        live_notional_usd.max(0.0),
+                        format!("HL reduceOnly IOC close qty={qty_str}"),
+                    );
+                    self.record_action(rec.clone());
+                    rec
+                } else {
+                    let rec = ExecActionRecord::simple(
+                        now,
+                        ExecOutcomeKind::Failed,
+                        source.into(),
+                        coin.into(),
+                        close_side.into(),
+                        live_notional_usd.max(0.0),
+                        format!("HL close rejected: {}", err_msg.unwrap_or("unknown error")),
+                    );
+                    self.record_action(rec.clone());
+                    rec
+                }
+            }
+            Err(err) => {
+                let rec = ExecActionRecord::simple(
+                    now,
+                    ExecOutcomeKind::Failed,
+                    source.into(),
+                    coin.into(),
+                    close_side.into(),
+                    live_notional_usd.max(0.0),
+                    format!("HL reduceOnly close failed: {err}"),
+                );
+                self.record_action(rec.clone());
+                rec
+            }
+        }
+    }
+
     async fn post_signed(&self, base_url: &str, path: &str, params: &[(&str, String)]) -> Result<Value, String> {
         let qs = build_signed_query(params, &self.cfg.api_secret);
         let url = format!("{base_url}{path}?{qs}");
@@ -1064,6 +1694,37 @@ impl LiveExecutor {
 
     /// Best-effort cancels open orders across tracked symbols on exchange after kill switch.
     pub async fn cancel_open_orders_best_effort(&self) {
+        if self.cfg.venue == ExecVenue::Hyperliquid {
+            let Some(base_url) = self.cfg.mode.hl_base_url() else { return };
+            let Some(user) = self.hl_query_user() else { return };
+            let url = format!("{base_url}/info");
+            let Ok(val) = self.hl_post_json(&url, &json!({ "type": "openOrders", "user": user })).await else {
+                return;
+            };
+            let Some(orders) = val.as_array() else { return };
+            let mut cancels_pack = Vec::new();
+            let mut cancels_json = Vec::new();
+            for o in orders {
+                let Some(coin) = o["coin"].as_str() else { continue };
+                let Some(oid) = o["oid"].as_u64() else { continue };
+                if let Ok((asset_id, _)) = self.hl_resolve_asset(base_url, coin).await {
+                    cancels_pack.push(MsgPack::Map(vec![
+                        ("a", MsgPack::Uint(asset_id as u64)),
+                        ("o", MsgPack::Uint(oid)),
+                    ]));
+                    cancels_json.push(json!({ "a": asset_id, "o": oid }));
+                }
+            }
+            if !cancels_pack.is_empty() {
+                let ap = MsgPack::Map(vec![
+                    ("type", MsgPack::Str("cancel")),
+                    ("cancels", MsgPack::Arr(cancels_pack)),
+                ]);
+                let aj = json!({ "type": "cancel", "cancels": cancels_json });
+                let _ = self.hl_post_signed(base_url, &ap, aj).await;
+            }
+            return;
+        }
         let Some(base_url) = self.cfg.mode.base_url() else { return };
         if self.cfg.api_key.is_empty() || self.cfg.api_secret.is_empty() {
             return;
@@ -1091,7 +1752,11 @@ impl LiveExecutor {
     /// Spawns a 60s background reconciliation & daily realized-PnL monitor.
     /// Strictly a no-op unless mode is `testnet` or `live` and armed.
     pub fn spawn_reconcile_loop(self: Arc<Self>) {
-        let Some(base_url) = self.cfg.mode.base_url() else { return };
+        let base_url = match self.cfg.venue {
+            ExecVenue::Binance => self.cfg.mode.base_url(),
+            ExecVenue::Hyperliquid => self.cfg.mode.hl_base_url(),
+        };
+        let Some(base_url) = base_url else { return };
         if self.cfg.arm_block_reason().is_some() {
             return;
         }
@@ -1115,6 +1780,30 @@ impl LiveExecutor {
     }
 
     async fn fetch_exchange_positions(&self, base_url: &str) -> Result<Vec<PositionSnapshot>, String> {
+        if self.cfg.venue == ExecVenue::Hyperliquid {
+            let user = self.hl_query_user().ok_or_else(|| "missing HL user address".to_string())?;
+            let url = format!("{base_url}/info");
+            let body = self
+                .hl_post_json(&url, &json!({ "type": "clearinghouseState", "user": user }))
+                .await?;
+            let mut out = Vec::new();
+            if let Some(arr) = body["assetPositions"].as_array() {
+                for item in arr {
+                    let p = &item["position"];
+                    let Some(coin) = p["coin"].as_str() else { continue };
+                    let szi: f64 = p["szi"].as_str().and_then(|s| s.parse().ok()).unwrap_or(0.0);
+                    let pv: f64 = p["positionValue"].as_str().and_then(|s| s.parse().ok()).unwrap_or(0.0);
+                    let signed_usd = if szi >= 0.0 { pv.abs() } else { -pv.abs() };
+                    if signed_usd.abs() >= 1.0 {
+                        out.push(PositionSnapshot {
+                            symbol: coin.to_string(),
+                            signed_notional_usd: signed_usd,
+                        });
+                    }
+                }
+            }
+            return Ok(out);
+        }
         let qs = build_signed_query(&[("timestamp", now_ms().to_string())], &self.cfg.api_secret);
         let url = format!("{base_url}/fapi/v2/positionRisk?{qs}");
         let res = self
@@ -1148,6 +1837,21 @@ impl LiveExecutor {
     async fn fetch_utc_day_realized_pnl(&self, base_url: &str) -> Result<f64, String> {
         let now = now_ms();
         let day_start = now - now.rem_euclid(DAY_MS);
+        if self.cfg.venue == ExecVenue::Hyperliquid {
+            let user = self.hl_query_user().ok_or_else(|| "missing HL user address".to_string())?;
+            let url = format!("{base_url}/info");
+            let val = self
+                .hl_post_json(&url, &json!({ "type": "userFillsByTime", "user": user, "startTime": day_start }))
+                .await?;
+            let sum: f64 = val
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|r| r["closedPnl"].as_str().and_then(|s| s.parse::<f64>().ok()))
+                .filter(|v| v.is_finite())
+                .sum();
+            return Ok(sum);
+        }
         let qs = build_signed_query(
             &[
                 ("incomeType", "REALIZED_PNL".into()),
@@ -1213,6 +1917,7 @@ impl LiveExecutor {
             .unwrap_or((0.0, 0.0));
         json!({
             "mode": self.cfg.mode.as_str(),
+            "venue": self.cfg.venue.as_str(),
             "armed": armed,
             "killed": killed,
             "dailyPnlUsd": (daily_pnl * 100.0).round() / 100.0,
@@ -1247,12 +1952,14 @@ impl LiveExecutor {
             .unwrap_or_else(|_| (None, 0.0, Vec::new(), Vec::new(), None));
         json!({
             "mode": self.cfg.mode.as_str(),
+            "venue": self.cfg.venue.as_str(),
+            "hlSignerAddress": self.hl_signer_address(),
             "armed": !killed && block.is_none(),
             "armBlockReason": block,
             "killed": killed,
             "killedAt": (killed_at > 0).then_some(killed_at),
             "killReason": kill_reason,
-            "apiKeysConfigured": !self.cfg.api_key.is_empty() && !self.cfg.api_secret.is_empty(),
+            "apiKeysConfigured": self.cfg.credentials_configured(),
             "allowlist": allowlist,
             "caps": {
                 "maxOrderUsd": self.cfg.max_order_usd,
@@ -1266,6 +1973,114 @@ impl LiveExecutor {
             "now": now_ms(),
         })
     }
+}
+
+/// Build an atomic Hyperliquid `normalTpsl` action (IOC entry + exchange-side reduce-only market SL)
+/// in exact `hyperliquid-python-sdk` MessagePack & JSON key order.
+#[allow(clippy::too_many_arguments)]
+pub fn build_hl_entry_and_stop_action<'a>(
+    asset_id: u32,
+    is_buy: bool,
+    entry_px: &'a str,
+    qty: &'a str,
+    entry_cloid: &'a str,
+    stop_lim_px: &'a str,
+    stop_trigger_px: &'a str,
+    stop_cloid: &'a str,
+) -> (MsgPack<'a>, Value) {
+    let entry_pack = MsgPack::Map(vec![
+        ("a", MsgPack::Uint(asset_id as u64)),
+        ("b", MsgPack::Bool(is_buy)),
+        ("p", MsgPack::Str(entry_px)),
+        ("s", MsgPack::Str(qty)),
+        ("r", MsgPack::Bool(false)),
+        ("t", MsgPack::Map(vec![("limit", MsgPack::Map(vec![("tif", MsgPack::Str("Ioc"))]))])),
+        ("c", MsgPack::Str(entry_cloid)),
+    ]);
+    let stop_pack = MsgPack::Map(vec![
+        ("a", MsgPack::Uint(asset_id as u64)),
+        ("b", MsgPack::Bool(!is_buy)),
+        ("p", MsgPack::Str(stop_lim_px)),
+        ("s", MsgPack::Str(qty)),
+        ("r", MsgPack::Bool(true)),
+        (
+            "t",
+            MsgPack::Map(vec![(
+                "trigger",
+                MsgPack::Map(vec![
+                    ("isMarket", MsgPack::Bool(true)),
+                    ("triggerPx", MsgPack::Str(stop_trigger_px)),
+                    ("tpsl", MsgPack::Str("sl")),
+                ]),
+            )]),
+        ),
+        ("c", MsgPack::Str(stop_cloid)),
+    ]);
+    let action_pack = MsgPack::Map(vec![
+        ("type", MsgPack::Str("order")),
+        ("orders", MsgPack::Arr(vec![entry_pack, stop_pack])),
+        ("grouping", MsgPack::Str("normalTpsl")),
+    ]);
+    let action_json = json!({
+        "type": "order",
+        "orders": [
+            {
+                "a": asset_id,
+                "b": is_buy,
+                "p": entry_px,
+                "s": qty,
+                "r": false,
+                "t": { "limit": { "tif": "Ioc" } },
+                "c": entry_cloid,
+            },
+            {
+                "a": asset_id,
+                "b": !is_buy,
+                "p": stop_lim_px,
+                "s": qty,
+                "r": true,
+                "t": { "trigger": { "isMarket": true, "triggerPx": stop_trigger_px, "tpsl": "sl" } },
+                "c": stop_cloid,
+            }
+        ],
+        "grouping": "normalTpsl",
+    });
+    (action_pack, action_json)
+}
+
+/// Build a reduce-only IOC market close order on Hyperliquid.
+pub fn build_hl_reduce_close_action<'a>(
+    asset_id: u32,
+    is_buy: bool,
+    limit_px: &'a str,
+    qty: &'a str,
+) -> (MsgPack<'a>, Value) {
+    let order_pack = MsgPack::Map(vec![
+        ("a", MsgPack::Uint(asset_id as u64)),
+        ("b", MsgPack::Bool(is_buy)),
+        ("p", MsgPack::Str(limit_px)),
+        ("s", MsgPack::Str(qty)),
+        ("r", MsgPack::Bool(true)),
+        ("t", MsgPack::Map(vec![("limit", MsgPack::Map(vec![("tif", MsgPack::Str("Ioc"))]))])),
+    ]);
+    let action_pack = MsgPack::Map(vec![
+        ("type", MsgPack::Str("order")),
+        ("orders", MsgPack::Arr(vec![order_pack])),
+        ("grouping", MsgPack::Str("na")),
+    ]);
+    let action_json = json!({
+        "type": "order",
+        "orders": [{
+            "a": asset_id,
+            "b": is_buy,
+            "p": limit_px,
+            "s": qty,
+            "r": true,
+            "t": { "limit": { "tif": "Ioc" } },
+        }],
+        "grouping": "na",
+    });
+    (action_pack, action_json)
 }
 
 fn push_action(rt: &mut LiveExecRuntime, rec: ExecActionRecord) {
@@ -1472,5 +2287,85 @@ mod tests {
         assert!(!bad.ok);
         assert!(bad.mismatches[0].contains("unexpected exchange position"));
         assert!(exec.is_killed());
+    }
+
+    #[tokio::test]
+    async fn hyperliquid_venue_gates_keys_signs_normal_tpsl_and_simulates_hl_native_coins() {
+        assert_eq!(ExecVenue::parse("hyperliquid"), ExecVenue::Hyperliquid);
+        assert_eq!(ExecVenue::parse("hl"), ExecVenue::Hyperliquid);
+        assert_eq!(ExecVenue::parse("binance"), ExecVenue::Binance);
+        assert_eq!(hl_coin_name("HYPE"), "HYPE");
+        assert_eq!(hl_coin_name("kpepe"), "kPEPE");
+        assert_eq!(hl_coin_name("BTCUSDT"), "BTC");
+
+        // Testnet with missing/bad private key MUST refuse to arm.
+        let bad_cfg = LiveExecConfig {
+            mode: ExecMode::Testnet,
+            venue: ExecVenue::Hyperliquid,
+            allowlist: ["wallet_shadow".into()].into_iter().collect(),
+            hl_private_key: "0xdeadbeef".into(),
+            ..Default::default()
+        };
+        assert!(bad_cfg.arm_block_reason().is_some());
+
+        // Valid Anvil dev key derives known address 0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266 and arms testnet.
+        let dev_key = "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80";
+        let good_cfg = LiveExecConfig {
+            mode: ExecMode::Testnet,
+            venue: ExecVenue::Hyperliquid,
+            allowlist: ["wallet_shadow".into()].into_iter().collect(),
+            hl_private_key: dev_key.into(),
+            ..Default::default()
+        };
+        assert_eq!(good_cfg.arm_block_reason(), None);
+        let exec_test = LiveExecutor::new(good_cfg);
+        assert_eq!(
+            exec_test.hl_signer_address().as_deref(),
+            Some("0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266")
+        );
+        let st = exec_test.status_json();
+        assert_eq!(st["venue"], "hyperliquid");
+        assert_eq!(st["apiKeysConfigured"], true);
+        assert!(st.get("hlPrivateKey").is_none());
+
+        // Atomic normalTpsl MessagePack + EIP-712 signature produces valid 65-byte deterministic signature.
+        let cl_e = hl_cloid(42, false);
+        let cl_s = hl_cloid(42, true);
+        let (pack_act, json_act) = build_hl_entry_and_stop_action(159, true, "24.5", "3.0", &cl_e, "23.0", "23.5", &cl_s);
+        assert_eq!(json_act["grouping"], "normalTpsl");
+        let packed = hl_sign::pack(&pack_act);
+        let digest = hl_sign::l1_digest(&packed, 1_750_000_000_000, None, None, false);
+        let key_bytes = parse_hex_key_32(dev_key).unwrap();
+        let sig = tradoor_trade::sign(&digest, &key_bytes).unwrap();
+        assert!(sig[64] == 27 || sig[64] == 28);
+
+        // DryRun on Hyperliquid venue executes HL-native coin HYPE & releases tracked notional cleanly.
+        let dry_hl = LiveExecutor::new(LiveExecConfig {
+            mode: ExecMode::DryRun,
+            venue: ExecVenue::Hyperliquid,
+            allowlist: ["wallet_shadow".into()].into_iter().collect(),
+            max_order_usd: 100.0,
+            max_total_usd: 200.0,
+            ..Default::default()
+        });
+        let hype_req = SignalOrderRequest {
+            source: "wallet_shadow".into(),
+            coin: "HYPE".into(),
+            side: "long".into(),
+            entry_price: 25.0,
+            stop_price: 24.0,
+            risk_mult: 1.0,
+            paper_trade_id: Some(7),
+            max_notional_override_usd: Some(80.0),
+        };
+        let r1 = dry_hl.submit_signal(&hype_req).await;
+        assert_eq!(r1.kind, ExecOutcomeKind::DryRunSimulated);
+        assert_eq!(r1.symbol, "HYPE");
+        assert!(r1.stop_client_order_id.as_deref().is_some_and(|c| c.starts_with("0x7d0a51")));
+        let rc = dry_hl
+            .close_signal_position("wallet_shadow", "HYPE", "long", r1.notional_usd, r1.quantity.as_deref(), r1.stop_client_order_id.as_deref())
+            .await;
+        assert_eq!(rc.kind, ExecOutcomeKind::DryRunSimulated);
+        assert_eq!(rc.symbol, "HYPE");
     }
 }

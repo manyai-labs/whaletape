@@ -1519,7 +1519,9 @@ export default function WalletBacktestView(props: WalletBacktestViewProps) {
                                               dim: !promo().serverArmed && !promo().serverKilled,
                                             }}
                                           >
-                                            {promo().serverKilled ? 'KILLED' : promo().serverLiveMode.toUpperCase()}
+                                            {promo().serverKilled
+                                              ? 'KILLED'
+                                              : `${promo().serverLiveMode.toUpperCase()}${promo().serverLiveVenue && promo().serverLiveVenue !== 'redacted' ? ` · ${promo().serverLiveVenue!.toUpperCase()}` : ''}`}
                                           </span>
                                         </span>
                                         <span style={{ display: 'inline-flex', gap: '4px', 'align-items': 'center' }}>

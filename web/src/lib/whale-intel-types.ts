@@ -337,6 +337,7 @@ export interface ShadowPromotionStatus {
   liveDailyLossCapUsd: number;
   promotedAt: number | null;
   serverLiveMode: 'off' | 'dry_run' | 'testnet' | 'live';
+  serverLiveVenue?: string;
   serverArmed: boolean;
   serverKilled: boolean;
   serverMaxOrderUsd: number;

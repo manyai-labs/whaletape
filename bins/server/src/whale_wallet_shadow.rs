@@ -104,6 +104,7 @@ pub struct PromotionGate {
 #[derive(Clone, Debug)]
 pub struct LiveExecSnapshot {
     pub mode: ExecMode,
+    pub venue: &'static str,
     pub armed: bool,
     pub killed: bool,
     pub allows_wallet_shadow: bool,
@@ -115,6 +116,7 @@ impl LiveExecSnapshot {
     pub fn from_executor(exec: &LiveExecutor) -> Self {
         Self {
             mode: exec.mode(),
+            venue: exec.venue().as_str(),
             armed: exec.is_armed(),
             killed: exec.is_killed(),
             allows_wallet_shadow: exec.allows_strategy(LIVE_SHADOW_SOURCE),
@@ -135,6 +137,7 @@ pub struct PromotionReadiness {
     pub live_daily_loss_cap_usd: f64,
     pub promoted_at: Option<i64>,
     pub server_live_mode: &'static str,
+    pub server_live_venue: &'static str,
     pub server_armed: bool,
     pub server_killed: bool,
     pub server_max_order_usd: f64,
@@ -264,6 +267,7 @@ pub fn evaluate_promotion_readiness(
         live_daily_loss_cap_usd: strat.live_daily_loss_cap_usd,
         promoted_at: strat.promoted_at,
         server_live_mode: live.mode.as_str(),
+        server_live_venue: live.venue,
         server_armed: live.armed,
         server_killed: live.killed,
         server_max_order_usd: live.max_order_usd,
@@ -2038,6 +2042,7 @@ pub async fn get_shadow_promotion(
     } else {
         LiveExecSnapshot {
             mode: ExecMode::Off,
+            venue: "redacted",
             armed: false,
             killed: false,
             allows_wallet_shadow: false,
@@ -2282,9 +2287,10 @@ pub async fn handle_telegram_shadow(state: &AppState, owner_id: &str, args: &str
     }
 
     let mut lines = vec![format!(
-        "🪞 Live Forward Shadow Strategies ({} · server live_exec: {})",
+        "🪞 Live Forward Shadow Strategies ({} · server live_exec: {} / {})",
         strategies.len(),
-        live_snap.mode.as_str().to_ascii_uppercase()
+        live_snap.mode.as_str().to_ascii_uppercase(),
+        live_snap.venue.to_ascii_uppercase()
     )];
     for strat in strategies.iter().take(12) {
         let opens = open_by_strat.get(&strat.id).map(Vec::as_slice).unwrap_or(&[]);
@@ -2618,6 +2624,7 @@ mod tests {
     fn promotion_readiness_enforces_all_six_safety_gates() {
         let armed_dry = LiveExecSnapshot {
             mode: ExecMode::DryRun,
+            venue: "hyperliquid",
             armed: true,
             killed: false,
             allows_wallet_shadow: true,
