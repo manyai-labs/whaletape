@@ -305,6 +305,7 @@ export interface ShadowStrategySummary {
   openTrades: number;
   closedTrades: number;
   winRate: number;
+  maxDrawdownPct?: number;
   active: boolean;
   notifyTelegram: boolean;
   cohort?: string | null;
@@ -312,6 +313,7 @@ export interface ShadowStrategySummary {
   rebalanceHours?: number;
   lastRebalancedAt?: number;
   liveEnabled?: boolean;
+  liveMode?: string | null;
   liveMaxNotionalUsd?: number;
   liveDailyLossCapUsd?: number;
   promotedAt?: number | null;
@@ -366,6 +368,10 @@ export interface ShadowTradeItem {
   rMultiple: number | null;
   exitReason: string | null;
   sourceWallets: string[];
+  liveSubmitted?: boolean;
+  liveNotionalUsd?: number;
+  liveQty?: string;
+  liveStopOrderId?: string;
 }
 
 export interface MultiVenueSummary {

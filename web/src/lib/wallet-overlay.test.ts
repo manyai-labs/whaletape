@@ -2,11 +2,14 @@
 import { assert, assertEquals } from 'jsr:@std/assert@1';
 import {
   buildBacktestOverlay,
+  buildShadowEquityCurve,
+  buildShadowTradesOverlay,
   buildWalletProfileOverlay,
   filterWalletOverlayForCoin,
   layoutPinnedLevels,
   overlayCoinFromMarket,
   projectOverlayTrades,
+  shadowTradesToCsv,
 } from './wallet-overlay-logic.ts';
 import type { WalletCopyTrade } from './whale-intel-types.ts';
 
@@ -102,4 +105,95 @@ Deno.test('backtest overlay rejects NaN/Infinity, clips off-screen zoomed lines,
   assertEquals(lvls.length, 2);
   assert(lvls[1]!.labelY <= 182, `bottom badge must clamp <= 182, got ${lvls[1]!.labelY}`);
   assert(lvls[1]!.labelY - lvls[0]!.labelY >= 18, 'badges must not vertically overlap');
+});
+
+Deno.test('shadow equity curve, chart overlay, and CSV export track live attribution cleanly', () => {
+  const trades = [
+    {
+      id: 1,
+      strategyId: 7,
+      coin: 'BTC',
+      side: 'long' as const,
+      status: 'closed' as const,
+      openedAt: 1_700_000_000_000,
+      closedAt: 1_700_003_600_000,
+      entryPx: 90_000,
+      exitPx: 94_500,
+      notionalUsd: 2_000,
+      marginUsd: 1_000,
+      feesUsd: 1.8,
+      slippageUsd: 1.0,
+      netPnlUsd: 400,
+      returnPct: 4.0,
+      rMultiple: 2.0,
+      exitReason: 'take_profit',
+      sourceWallets: ['0x1111111111111111111111111111111111111111'],
+      liveSubmitted: true,
+      liveNotionalUsd: 75,
+      liveQty: '0.001',
+      liveStopOrderId: 'st-99',
+    },
+    {
+      id: 2,
+      strategyId: 7,
+      coin: 'BTC',
+      side: 'short' as const,
+      status: 'closed' as const,
+      openedAt: 1_700_007_200_000,
+      closedAt: 1_700_010_800_000,
+      entryPx: 94_000,
+      exitPx: 95_000,
+      notionalUsd: 2_000,
+      marginUsd: 1_000,
+      feesUsd: 1.8,
+      slippageUsd: 1.0,
+      netPnlUsd: -520,
+      returnPct: -5.2,
+      rMultiple: -1.0,
+      exitReason: 'stop_loss',
+      sourceWallets: ['0x1111111111111111111111111111111111111111'],
+      liveSubmitted: false,
+      liveNotionalUsd: 0,
+    },
+    {
+      id: 3,
+      strategyId: 7,
+      coin: 'ETH',
+      side: 'long' as const,
+      status: 'open' as const,
+      openedAt: 1_700_014_400_000,
+      closedAt: null,
+      entryPx: 3_200,
+      exitPx: null,
+      notionalUsd: 2_000,
+      marginUsd: 1_000,
+      feesUsd: 0.9,
+      slippageUsd: 0.5,
+      netPnlUsd: 0,
+      returnPct: 0,
+      rMultiple: null,
+      exitReason: null,
+      sourceWallets: ['0x1111111111111111111111111111111111111111'],
+      liveSubmitted: true,
+      liveNotionalUsd: 60,
+    },
+  ];
+
+  const eq = buildShadowEquityCurve(10_000, 1_699_990_000_000, 9_980, trades, 1_700_020_000_000);
+  assertEquals(eq.points.length, 4);
+  assertEquals(eq.peakEquity, 10_400);
+  assert(Math.abs(eq.maxDrawdownPct - 5.0) < 0.01, `expected 5% DD, got ${eq.maxDrawdownPct}`);
+  assertEquals(eq.liveCount, 2);
+  assertEquals(eq.liveNotionalSum, 135);
+
+  const ov = buildShadowTradesOverlay('Top 5', trades, 'sh:7');
+  assertEquals(ov.id, 'sh:7');
+  assertEquals(ov.focusCoin, 'BTC');
+  assertEquals(ov.trades.length, 2);
+  assertEquals(ov.levels.length, 1);
+  assertEquals(ov.levels[0]!.coin, 'ETH');
+
+  const csv = shadowTradesToCsv(trades);
+  assert(csv.includes('live_submitted,live_notional_usd,live_stop_order_id'));
+  assert(csv.includes('true,75.00,st-99'));
 });

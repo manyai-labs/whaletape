@@ -11,8 +11,11 @@ import { formatAlertTime } from '../lib/timezone';
 import { DEFAULT_WALLET_BT_CONFIG, simulateWalletCopy, tradesToCsv } from '../lib/wallet-backtest';
 import {
   buildBacktestOverlay,
+  buildShadowEquityCurve,
+  buildShadowTradesOverlay,
   clearWalletChartOverlay,
   setWalletChartOverlay,
+  shadowTradesToCsv,
   walletChartOverlay,
   type WalletChartOverlay,
 } from '../lib/wallet-overlay';
@@ -164,6 +167,97 @@ function EquityCurveSvg(props: { curve: readonly EquityPoint[]; initialCapital: 
               fill="none"
               stroke={g().bull ? 'var(--bull)' : 'var(--bear)'}
               stroke-width="2"
+              vector-effect="non-scaling-stroke"
+            />
+          </svg>
+        </div>
+      )}
+    </Show>
+  );
+}
+
+function ShadowEquitySvg(props: { strat: ShadowStrategySummary; trades: readonly ShadowTradeItem[] }) {
+  const geom = createMemo(() => {
+    const series = buildShadowEquityCurve(
+      props.strat.initialCapital,
+      props.strat.createdAt,
+      props.strat.mtmEquity,
+      props.trades,
+    );
+    const pts = series.points;
+    if (pts.length < 2) return null;
+    const W = 560;
+    const H = 92;
+    const padX = 6;
+    const padY = 8;
+    let minY = props.strat.initialCapital;
+    let maxY = props.strat.initialCapital;
+    for (const p of pts) {
+      if (p.equity < minY) minY = p.equity;
+      if (p.equity > maxY) maxY = p.equity;
+    }
+    const spanY = Math.max(1, maxY - minY);
+    const t0 = pts[0]!.t;
+    const t1 = pts[pts.length - 1]!.t;
+    const xOf = (t: number, i: number) =>
+      t1 > t0 ? padX + ((t - t0) / (t1 - t0)) * (W - padX * 2) : padX + (i / (pts.length - 1)) * (W - padX * 2);
+    const yOf = (v: number) => H - padY - ((v - minY) / spanY) * (H - padY * 2);
+    const eqLine = pts.map((p, i) => `${i === 0 ? 'M' : 'L'}${xOf(p.t, i).toFixed(1)},${yOf(p.equity).toFixed(1)}`).join(' ');
+    const lastX = xOf(pts[pts.length - 1]!.t, pts.length - 1).toFixed(1);
+    const area = `${eqLine} L${lastX},${(H - padY).toFixed(1)} L${padX},${(H - padY).toFixed(1)} Z`;
+    const baseY = yOf(props.strat.initialCapital);
+    const lastEq = pts[pts.length - 1]!.equity;
+    return {
+      W,
+      H,
+      eqLine,
+      area,
+      baseY,
+      bull: lastEq >= props.strat.initialCapital,
+      peakEquity: series.peakEquity,
+      maxDrawdownPct: Math.max(series.maxDrawdownPct, props.strat.maxDrawdownPct ?? 0),
+      liveCount: series.liveCount,
+      liveNotionalSum: series.liveNotionalSum,
+    };
+  });
+
+  return (
+    <Show when={geom()}>
+      {(g) => (
+        <div class="wbt-svg-wrap" style={{ 'margin-bottom': '6px' }}>
+          <div class="wbt-legend num">
+            <span>
+              <strong classList={{ bull: g().bull, bear: !g().bull }}>
+                Live MTM ${formatTurnover(props.strat.mtmEquity)}
+              </strong>
+              {' · '}
+              <span class="muted">Peak ${formatTurnover(g().peakEquity)}</span>
+              {' · '}
+              <span class="bear">Max DD -{g().maxDrawdownPct.toFixed(1)}%</span>
+            </span>
+            <Show when={g().liveCount > 0}>
+              <span class="wi-badge warn">
+                EXEC {g().liveCount} tr · ${formatTurnover(g().liveNotionalSum)}
+              </span>
+            </Show>
+          </div>
+          <svg class="exp-svg" style={{ height: '78px' }} viewBox={`0 0 ${g().W} ${g().H}`} preserveAspectRatio="none">
+            <line
+              x1="0"
+              x2={g().W}
+              y1={g().baseY}
+              y2={g().baseY}
+              stroke="var(--border)"
+              stroke-dasharray="3 3"
+              stroke-width="1"
+              vector-effect="non-scaling-stroke"
+            />
+            <path d={g().area} fill={g().bull ? 'var(--bull)' : 'var(--bear)'} fill-opacity="0.11" />
+            <path
+              d={g().eqLine}
+              fill="none"
+              stroke={g().bull ? 'var(--bull)' : 'var(--bear)'}
+              stroke-width="1.8"
               vector-effect="non-scaling-stroke"
             />
           </svg>
@@ -1586,6 +1680,54 @@ export default function WalletBacktestView(props: WalletBacktestViewProps) {
                                     </Show>
                                   }
                                 >
+                                  <div class="wi-bar" style={{ 'justify-content': 'space-between', 'margin-bottom': '4px' }}>
+                                    <span class="muted num" style={{ 'font-size': '.62rem' }}>
+                                      Shadow Ledger ({trades().length} trades)
+                                    </span>
+                                    <span style={{ display: 'inline-flex', gap: '4px' }}>
+                                      <button
+                                        type="button"
+                                        class="wi-btn xs"
+                                        classList={{ on: walletChartOverlay()?.id === `sh:${st.id}` }}
+                                        onClick={() => {
+                                          const ovId = `sh:${st.id}`;
+                                          if (walletChartOverlay()?.id === ovId) {
+                                            clearWalletChartOverlay();
+                                            return;
+                                          }
+                                          const ov = buildShadowTradesOverlay(st.name, trades(), ovId);
+                                          if (ov.trades.length === 0 && ov.levels.length === 0) return;
+                                          setWalletChartOverlay(ov);
+                                          if (props.onPlotOverlay) props.onPlotOverlay(ov);
+                                          else if (ov.focusCoin && ov.focusSpan) props.onJumpChart?.(ov.focusCoin, ov.focusSpan[0], ov.focusSpan[1]);
+                                          toast({
+                                            tone: 'info',
+                                            title: 'Plotted live shadow trades',
+                                            body: `${st.name} (${ov.trades.length} closed · ${ov.levels.length} open entries).`,
+                                          });
+                                        }}
+                                      >
+                                        <Icon name="candles" size={10} />
+                                        {walletChartOverlay()?.id === `sh:${st.id}` ? 'Clear Chart' : 'Plot on Chart'}
+                                      </button>
+                                      <button
+                                        type="button"
+                                        class="wi-btn xs"
+                                        onClick={() => {
+                                          const blob = new Blob([shadowTradesToCsv(trades())], { type: 'text/csv;charset=utf-8' });
+                                          const url = URL.createObjectURL(blob);
+                                          const a = document.createElement('a');
+                                          a.href = url;
+                                          a.download = `whaletape-shadow-${st.id}.csv`;
+                                          a.click();
+                                          setTimeout(() => URL.revokeObjectURL(url), 1000);
+                                        }}
+                                      >
+                                        Export CSV
+                                      </button>
+                                    </span>
+                                  </div>
+                                  <ShadowEquitySvg strat={st} trades={trades()} />
                                   <table class="wi-table num" style={{ 'font-size': '.65rem' }}>
                                     <thead>
                                       <tr>
@@ -1603,9 +1745,29 @@ export default function WalletBacktestView(props: WalletBacktestViewProps) {
                                       <For each={trades().slice(0, 40)}>
                                         {(tr) => {
                                           const dec = roughDecimals(tr.entryPx);
+                                          const canJump = tr.status === 'closed' && tr.closedAt !== null;
                                           return (
-                                            <tr>
-                                              <td style={{ 'font-weight': '600' }}>{tr.coin}</td>
+                                            <tr
+                                              classList={{ clickable: canJump }}
+                                              title={canJump ? 'Click to jump chart to this shadow trade' : undefined}
+                                              onClick={() => {
+                                                if (canJump && tr.closedAt !== null) {
+                                                  props.onJumpChart?.(tr.coin, tr.openedAt, tr.closedAt);
+                                                }
+                                              }}
+                                            >
+                                              <td style={{ 'font-weight': '600' }}>
+                                                {tr.coin}
+                                                <Show when={tr.liveSubmitted}>
+                                                  {' '}
+                                                  <span
+                                                    class="wi-badge warn"
+                                                    title={`Dispatched to live_exec ($${(tr.liveNotionalUsd ?? 0).toFixed(0)}${tr.liveQty ? ` · qty ${tr.liveQty}` : ''}${tr.liveStopOrderId ? ` · SL ${tr.liveStopOrderId}` : ''})`}
+                                                  >
+                                                    EXEC
+                                                  </span>
+                                                </Show>
+                                              </td>
                                               <td classList={{ bull: tr.side === 'long', bear: tr.side === 'short' }}>
                                                 {tr.side.toUpperCase()}
                                               </td>
