@@ -2665,4 +2665,194 @@ mod tests {
         let r_no_allow = evaluate_promotion_readiness(&sample_strategy(Some(3.0), 10_850.0), passing_stats, &no_allow);
         assert!(!r_no_allow.eligible);
     }
+
+    #[tokio::test]
+    #[ignore = "needs a Postgres at DATABASE_URL"]
+    async fn whale_intel_v68_to_v71_postgres_integration_passes() {
+        let url = std::env::var("DATABASE_URL").expect("DATABASE_URL");
+        let mut db = tradoor_store::Db::connect(&url).await.expect("connect db");
+        db.migrate().await.expect("apply all migrations V1..V71");
+
+        let pool = deadpool_postgres::Config { url: Some(url), ..Default::default() }
+            .create_pool(Some(deadpool_postgres::Runtime::Tokio1), tokio_postgres::NoTls)
+            .expect("create pool");
+        let client = pool.get().await.expect("pg client");
+        let owner_id = "00000000-0000-4000-8000-00000000feed";
+        let wallet = "0x111111111111111111111111111111111111feed";
+        let now = now_ms();
+
+        // Clean any leftover rows from an interrupted prior run.
+        let _ = client.execute("DELETE FROM whale_shadow_strategy WHERE owner = $1", &[&owner_id]).await;
+        let _ = client.execute("DELETE FROM whale_wallet_watch WHERE owner = $1", &[&owner_id]).await;
+        let _ = client.execute("DELETE FROM whale_position_snapshot WHERE wallet = $1", &[&wallet]).await;
+        let _ = client.execute("DELETE FROM whale_consensus_flip WHERE coin = 'ZZFLIP'", &[]).await;
+
+        // 1. V68 whale_wallet_watch & whale_position_snapshot
+        client
+            .execute(
+                "INSERT INTO whale_wallet_watch (owner, wallet, label, min_usd, notify, updated_at)
+                 VALUES ($1, $2, 'PG Test Whale', 50000.0, TRUE, $3)",
+                &[&owner_id, &wallet, &now],
+            )
+            .await
+            .expect("insert whale_wallet_watch");
+        client
+            .execute(
+                "INSERT INTO whale_position_snapshot (wallet, coin, at, szi, notional_usd, entry_px, mark_px, liquidation_px, leverage, unrealized_pnl, account_value)
+                 VALUES ($1, 'BTC', $2, 15.0, 1500000.0, 95000.0, 100000.0, 82000.0, 5.0, 75000.0, 1200000.0)",
+                &[&wallet, &now],
+            )
+            .await
+            .expect("insert whale_position_snapshot");
+
+        // 2. V69..V71 whale_shadow_strategy + CHECK constraints
+        let sid: i64 = client
+            .query_one(
+                "INSERT INTO whale_shadow_strategy
+                    (owner, name, wallets, mode, sizing, size_value, leverage, slippage_bps, fee_bps,
+                     stop_loss_pct, take_profit_pct, coins, min_consensus, initial_capital, equity,
+                     active, notify_telegram, cohort, cohort_coin, rebalance_hours, last_rebalanced_at,
+                     live_enabled, live_mode, live_max_notional_usd, live_daily_loss_cap_usd, created_at, updated_at)
+                 VALUES ($1, 'PG Peak DD Test', $2, 'mirror', 'fixed_pct', 20.0, 2.0, 5.0, 4.5,
+                         3.0, 9.0, $3, 1, 10000.0, 10500.0,
+                         TRUE, TRUE, 'top_score_5', 'BTC', 24, $4,
+                         FALSE, NULL, 100.0, 50.0, $4, $4)
+                 RETURNING id",
+                &[&owner_id, &vec![wallet.to_string()], &Vec::<String>::new(), &now],
+            )
+            .await
+            .expect("insert whale_shadow_strategy")
+            .get(0);
+
+        // V71 CHECK constraints MUST reject non-positive caps, out-of-range rebalance_hours,
+        // and invalid consensus flip direction/wallet_count.
+        assert!(
+            client
+                .execute(
+                    "UPDATE whale_shadow_strategy SET live_max_notional_usd = 0.0 WHERE id = $1",
+                    &[&sid],
+                )
+                .await
+                .is_err(),
+            "live_max_notional_usd <= 0 must fail CHECK"
+        );
+        assert!(
+            client
+                .execute(
+                    "UPDATE whale_shadow_strategy SET live_daily_loss_cap_usd = -10.0 WHERE id = $1",
+                    &[&sid],
+                )
+                .await
+                .is_err(),
+            "live_daily_loss_cap_usd <= 0 must fail CHECK"
+        );
+        assert!(
+            client
+                .execute(
+                    "UPDATE whale_shadow_strategy SET rebalance_hours = 0 WHERE id = $1",
+                    &[&sid],
+                )
+                .await
+                .is_err(),
+            "rebalance_hours = 0 must fail CHECK"
+        );
+        assert!(
+            client
+                .execute(
+                    "INSERT INTO whale_consensus_flip (at, coin, direction, wallet_count, total_usd, avg_smart_score)
+                     VALUES ($1, 'ZZFLIP', 'sideways', 2, 100000.0, 80.0)",
+                    &[&now],
+                )
+                .await
+                .is_err(),
+            "invalid consensus flip direction must fail CHECK"
+        );
+        assert!(
+            client
+                .execute(
+                    "INSERT INTO whale_consensus_flip (at, coin, direction, wallet_count, total_usd, avg_smart_score)
+                     VALUES ($1, 'ZZFLIP', 'long', 1, 100000.0, 80.0)",
+                    &[&now],
+                )
+                .await
+                .is_err(),
+            "consensus flip wallet_count < 2 must fail CHECK"
+        );
+
+        // 3. Insert 3 closed trades: +2000 (peak 12000), -3000 (trough 9000 -> 25.0% peak-to-trough DD), +1500 (final 10500)
+        //    plus 1 open trade with V71 live_exec attribution columns.
+        let closed_fixtures = [
+            (now - 30_000, now - 25_000, 2_000.0_f64, 2.0_f64, "take_profit"),
+            (now - 20_000, now - 15_000, -3_000.0_f64, -1.5_f64, "stop_loss"),
+            (now - 10_000, now - 5_000, 1_500.0_f64, 1.0_f64, "signal_close"),
+        ];
+        for (op, cl, pnl, r, reason) in closed_fixtures {
+            client
+                .execute(
+                    "INSERT INTO whale_shadow_trade
+                        (strategy_id, coin, side, status, opened_at, closed_at, entry_px, exit_px,
+                         notional_usd, margin_usd, fees_usd, slippage_usd, net_pnl_usd, return_pct,
+                         r_multiple, exit_reason, source_wallets, live_submitted, live_notional_usd)
+                     VALUES ($1, 'BTC', 'long', 'closed', $2, $3, 90000.0, 91000.0,
+                             2000.0, 1000.0, 1.0, 0.5, $4, 1.0, $5, $6, $7, FALSE, 0.0)",
+                    &[&sid, &op, &cl, &pnl, &r, &reason, &vec![wallet.to_string()]],
+                )
+                .await
+                .expect("insert closed shadow trade");
+        }
+        client
+            .execute(
+                "INSERT INTO whale_shadow_trade
+                    (strategy_id, coin, side, status, opened_at, entry_px, notional_usd, margin_usd,
+                     source_wallets, live_submitted, live_notional_usd, live_qty, live_stop_order_id)
+                 VALUES ($1, 'ETH', 'short', 'open', $2, 3200.0, 2000.0, 1000.0,
+                         $3, TRUE, 75.0, '0.023', 'sl-pg-001')",
+                &[&sid, &now, &vec![wallet.to_string()]],
+            )
+            .await
+            .expect("insert open live-submitted shadow trade");
+
+        let stats_map = load_closed_stats_sql(&pool, &[sid]).await.expect("load_closed_stats_sql");
+        let st = stats_map.get(&sid).expect("stats row");
+        assert_eq!(st.closed_n, 3);
+        assert_eq!(st.wins, 2);
+        assert!((st.realized_pnl - 500.0).abs() < 1e-6);
+        assert!((st.total_r - 1.5).abs() < 1e-6);
+        assert!(
+            (st.max_drawdown_pct - 25.0).abs() < 0.01,
+            "SQL peak-to-trough DD must be 25.0%, got {}",
+            st.max_drawdown_pct
+        );
+
+        let open_rows = load_trades_for_strategies(&pool, &[sid], true)
+            .await
+            .expect("load open shadow trades");
+        assert_eq!(open_rows.len(), 1);
+        assert!(open_rows[0].live_submitted);
+        assert!((open_rows[0].live_notional_usd - 75.0).abs() < 1e-6);
+        assert_eq!(open_rows[0].live_qty.as_deref(), Some("0.023"));
+        assert_eq!(open_rows[0].live_stop_order_id.as_deref(), Some("sl-pg-001"));
+
+        // 4. V71 whale_consensus_flip insert & query_consensus_flips readback
+        client
+            .execute(
+                "INSERT INTO whale_consensus_flip (at, coin, direction, wallet_count, total_usd, avg_smart_score, wallets)
+                 VALUES ($1, 'ZZFLIP', 'long', 3, 4500000.0, 82.5, $2)",
+                &[&now, &vec![wallet.to_string()]],
+            )
+            .await
+            .expect("insert whale_consensus_flip");
+        let flips = crate::whale_alerts::query_consensus_flips(&pool, now - 60_000, Some("ZZFLIP"), 5)
+            .await
+            .expect("query_consensus_flips");
+        assert_eq!(flips.len(), 1);
+        assert_eq!(flips[0]["coin"].as_str(), Some("ZZFLIP"));
+        assert_eq!(flips[0]["walletCount"].as_i64(), Some(3));
+
+        // Cleanup
+        let _ = client.execute("DELETE FROM whale_shadow_strategy WHERE owner = $1", &[&owner_id]).await;
+        let _ = client.execute("DELETE FROM whale_wallet_watch WHERE owner = $1", &[&owner_id]).await;
+        let _ = client.execute("DELETE FROM whale_position_snapshot WHERE wallet = $1", &[&wallet]).await;
+        let _ = client.execute("DELETE FROM whale_consensus_flip WHERE coin = 'ZZFLIP'", &[]).await;
+    }
 }
