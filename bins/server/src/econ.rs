@@ -102,6 +102,16 @@ struct Book {
     fed: Vec<Event>,
     fed_read: i64,
     fed_tried: i64,
+    nasdaq_fails: u32,
+    nasdaq_backoff_until: i64,
+}
+
+/// Host-level exponential backoff when `api.nasdaq.com` fails or rate-limits:
+/// 1m -> 3m -> 10m -> 30m -> 60m (capped at 1 hour).
+fn nasdaq_backoff_ms(fails: u32) -> i64 {
+    const LADDER_MIN: [i64; 5] = [1, 3, 10, 30, 60];
+    let idx = fails.saturating_sub(1).min((LADDER_MIN.len() - 1) as u32) as usize;
+    LADDER_MIN[idx] * MINUTE
 }
 
 pub struct Calendar {
@@ -366,16 +376,20 @@ impl Calendar {
             let now = now_ms();
             let days = self.due_days(now);
             let more = days.len() > PER_LOOK;
+            let mut aborted = false;
             for (i, day) in days.into_iter().take(PER_LOOK).enumerate() {
                 if i > 0 {
                     sleep(PAUSE).await;
                 }
-                self.read_day(day).await;
+                if !self.read_day(day).await {
+                    aborted = true;
+                    break;
+                }
             }
             if self.fed_due(now) {
                 self.read_fed().await;
             }
-            if more {
+            if more && !aborted {
                 sleep(PAUSE).await;
                 continue;
             }
@@ -397,6 +411,9 @@ impl Calendar {
         let today = new_york_today(now);
         let mut book = self.book.write().unwrap_or_else(|e| e.into_inner());
         book.days.retain(|day, _| *day >= today - BACK * DAY && *day <= today + AHEAD * DAY);
+        if now < book.nasdaq_backoff_until {
+            return Vec::new();
+        }
         let hurried = self.hurry.swap(false, Ordering::Relaxed);
         let mut days: Vec<i64> = (-BACK..=AHEAD).map(|k| today + k * DAY).filter(|day| due(*day, book.days.get(day), today, now, hurried)).collect();
         days.sort_by_key(|day| {
@@ -411,7 +428,7 @@ impl Calendar {
         now - book.fed_tried >= FAILED_MS && (book.fed_read == 0 || now - book.fed_read > FED_MS)
     }
 
-    async fn read_day(&self, day: i64) {
+    async fn read_day(&self, day: i64) -> bool {
         // Nasdaq files each US day's events under the following date.
         let asked = async {
             let response = self.http.get(format!("{NASDAQ}?date={}", iso_date(day + DAY))).header("accept", "application/json, text/plain, */*").header("origin", "https://www.nasdaq.com").header("referer", "https://www.nasdaq.com/").send().await?.error_for_status()?;
@@ -421,18 +438,28 @@ impl Calendar {
         let result: anyhow::Result<Vec<Event>> = asked.await;
         let now = now_ms();
         let mut book = self.book.write().unwrap_or_else(|e| e.into_inner());
-        let held = book.days.entry(day).or_default();
-        held.tried = now;
         match result {
             Ok(events) => {
+                book.nasdaq_fails = 0;
+                book.nasdaq_backoff_until = 0;
+                let held = book.days.entry(day).or_default();
+                held.tried = now;
                 held.events = events;
                 held.read = now;
                 held.failed = false;
+                true
             }
             // What was read before stands until a reading replaces it.
             Err(e) => {
+                book.nasdaq_fails = book.nasdaq_fails.saturating_add(1);
+                let fails = book.nasdaq_fails;
+                let wait = nasdaq_backoff_ms(fails);
+                book.nasdaq_backoff_until = now + wait;
+                let held = book.days.entry(day).or_default();
+                held.tried = now;
                 held.failed = true;
-                tracing::warn!(day = %iso_date(day), error = %e, "reading the economic calendar");
+                tracing::warn!(day = %iso_date(day), fails, backoff_min = wait / MINUTE, error = %e, "reading the economic calendar");
+                false
             }
         }
     }
@@ -606,5 +633,15 @@ mod tests {
         assert_eq!(iso_date(new_york_today(parse_iso("2026-11-11T06:00:00Z").unwrap())), "2026-11-11");
         assert_eq!(iso_date(new_york_today(parse_iso("2026-07-11T03:30:00Z").unwrap())), "2026-07-10");
         assert_eq!(iso_date(new_york_today(parse_iso("2026-07-11T04:30:00Z").unwrap())), "2026-07-11");
+    }
+
+    #[test]
+    fn nasdaq_host_backoff_escalates_and_caps_at_one_hour() {
+        assert_eq!(nasdaq_backoff_ms(1), MINUTE);
+        assert_eq!(nasdaq_backoff_ms(2), 3 * MINUTE);
+        assert_eq!(nasdaq_backoff_ms(3), 10 * MINUTE);
+        assert_eq!(nasdaq_backoff_ms(4), 30 * MINUTE);
+        assert_eq!(nasdaq_backoff_ms(5), 60 * MINUTE);
+        assert_eq!(nasdaq_backoff_ms(20), 60 * MINUTE);
     }
 }

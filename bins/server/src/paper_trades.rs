@@ -82,7 +82,9 @@ pub const SHADOW_MACRO_NEWS: &str = "shadow_macro_news";
 /// Data-backed breakeven profit-lock on `gate_alert`/`ai`: once MFE hits +1.0R,
 /// ratchet stop to +0.10R while keeping 100% size running to 2R limit TP.
 pub const GATE_BE_TRIGGER_R: f64 = 1.0;
-pub const GATE_BE_LOCK_R: f64 = 0.10;
+/// Lock stop at +0.20R (up from +0.10R) so VIP-0 taker entry + stop exit (~0.115R)
+/// leaves every profit-locked reversal net-positive (~+0.08R).
+pub const GATE_BE_LOCK_R: f64 = 0.20;
 pub const DEFAULT_PAPER_EQUITY_USD: f64 = 10_000.0;
 
 fn env_true(var: &str) -> bool {
@@ -3249,7 +3251,7 @@ mod tests {
             other => panic!("expected 2h expiry close, got {other:?}"),
         }
 
-        // Verify gate_alert stays open below +1.0R, ratchets stop to +0.10R (0% partial size) once +1.0R is reached,
+        // Verify gate_alert stays open below +1.0R, ratchets stop to +0.20R (0% partial size) once +1.0R is reached,
         // keeps 100% size running to 2.0R limit TP, and expires at 12h.
         let ga_exp = Some(t0 + EXPIRY_MS);
         assert_eq!(EXPIRY_MS, 12 * 3_600_000);
@@ -3266,12 +3268,12 @@ mod tests {
         ) {
             Some(TradeExitStep::PartialTp { partial_frac, new_stop_price, .. }) => {
                 assert_eq!(partial_frac, 0.0);
-                assert!((new_stop_price - 100.10).abs() < 1e-9);
+                assert!((new_stop_price - 100.20).abs() < 1e-9);
             }
             other => panic!("expected gate_alert 0%-partial stop-lock at +1.5R, got {other:?}"),
         }
         match evaluate_open_trade_step(
-            "gate_alert", "long", 100.0, 100.10, 102.0, 103.0, 1.0, t0, ga_exp,
+            "gate_alert", "long", 100.0, 100.20, 102.0, 103.0, 1.0, t0, ga_exp,
             true, Some(101.5), 0.0, Some(1.0), 102.1, t0 + 6 * 3_600_000,
         ) {
             Some(TradeExitStep::Closed { status, gross_r, exit_cost_kind, .. }) => {
@@ -3874,32 +3876,34 @@ mod tests {
         let tp3 = 103.0;
         let t0 = 1_000_000i64;
 
-        // 1. Price rallies to +1.05R -> triggers +0.10R stop profit-lock with 0% partial close.
+        // 1. Price rallies to +1.05R -> triggers +0.20R stop profit-lock with 0% partial close.
         match evaluate_open_trade_step(
             "gate_alert", "long", entry, stop, tp2, tp3, 1.0, t0, None, false, None, 0.0, None, 101.05, t0 + 60_000,
         ) {
             Some(TradeExitStep::PartialTp { partial_frac, new_stop_price, .. }) => {
                 assert_eq!(partial_frac, 0.0, "gate_alert keeps 100% size running to 2R");
-                assert!((new_stop_price - 100.10).abs() < 1e-6, "stop moved to +0.10R: {new_stop_price}");
+                assert!((new_stop_price - 100.20).abs() < 1e-6, "stop moved to +0.20R: {new_stop_price}");
             }
             other => panic!("expected +1R profit-lock step, got {other:?}"),
         }
 
-        // 2. Price reverses to hit the ratcheted stop at 100.10 -> closes as `be_lock` at +0.10R (NOT -1.0R!).
+        // 2. Price reverses to hit the ratcheted stop at 100.20 -> closes as `be_lock` at +0.20R gross (>0R net after VIP-0 fees!).
         match evaluate_open_trade_step(
-            "gate_alert", "long", entry, 100.10, tp2, tp3, 1.0, t0, None, true, Some(101.0), 0.0, Some(1.0), 100.05, t0 + 120_000,
+            "gate_alert", "long", entry, 100.20, tp2, tp3, 1.0, t0, None, true, Some(101.0), 0.0, Some(1.0), 100.15, t0 + 120_000,
         ) {
-            Some(TradeExitStep::Closed { status, gross_r, exit_price, .. }) => {
+            Some(TradeExitStep::Closed { status, gross_r, exit_price, exit_cost_kind, .. }) => {
                 assert_eq!(status, "be_lock");
-                assert!((exit_price - 100.10).abs() < 1e-6);
-                assert!((gross_r - 0.10).abs() < 1e-6, "expected +0.10R, got {gross_r}");
+                assert!((exit_price - 100.20).abs() < 1e-6);
+                assert!((gross_r - 0.20).abs() < 1e-6, "expected +0.20R, got {gross_r}");
+                let costs = compute_trade_costs("gate_alert", "long", 1.0, t0, t0 + 120_000, exit_cost_kind, 0.0, None);
+                assert!(gross_r - costs.cost_r > 0.05, "be_lock must be strictly net-positive after VIP-0 fees, got {}", gross_r - costs.cost_r);
             }
             other => panic!("expected be_lock close, got {other:?}"),
         }
 
         // 3. Price continues from locked state to 102.0 -> closes full 2.0R passive limit TP!
         match evaluate_open_trade_step(
-            "gate_alert", "long", entry, 100.10, tp2, tp3, 1.0, t0, None, true, Some(101.0), 0.0, Some(1.0), 102.05, t0 + 180_000,
+            "gate_alert", "long", entry, 100.20, tp2, tp3, 1.0, t0, None, true, Some(101.0), 0.0, Some(1.0), 102.05, t0 + 180_000,
         ) {
             Some(TradeExitStep::Closed { status, gross_r, .. }) => {
                 assert_eq!(status, "tp2");
