@@ -12,6 +12,7 @@ import {
 } from '../lib/wallet-overlay';
 import {
   deleteWalletWatch,
+  fetchDexWalletProfile,
   fetchMultiVenueLeaderboard,
   fetchSmartLeaderboard,
   fetchWalletProfile,
@@ -20,6 +21,7 @@ import {
   shortWallet,
 } from '../lib/whale-intel-api';
 import type {
+  DexWalletProfileSnapshot,
   LeaderboardSort,
   LeaderboardWindow,
   MultiVenueLeaderboardSnapshot,
@@ -227,10 +229,16 @@ export default function SmartMoneyView(props: SmartMoneyViewProps) {
   const [profile, setProfile] = createSignal<WalletProfileSnapshot | null>(null);
   const [profileLoading, setProfileLoading] = createSignal(false);
 
+  // Cross-DEX wallet inspector state (GMX v2, Lighter, Drift)
+  const [expandedDex, setExpandedDex] = createSignal<string | null>(null);
+  const [dexProfile, setDexProfile] = createSignal<DexWalletProfileSnapshot | null>(null);
+  const [dexLoading, setDexLoading] = createSignal(false);
+
   let disposed = false;
   let lbSeq = 0;
   let multiSeq = 0;
   let profileSeq = 0;
+  let dexSeq = 0;
   onCleanup(() => {
     disposed = true;
   });
@@ -334,6 +342,59 @@ export default function SmartMoneyView(props: SmartMoneyViewProps) {
       }
     } finally {
       if (!disposed && seq === profileSeq) setProfileLoading(false);
+    }
+  };
+
+  const openDexInspector = async (venue: string, wallet: string) => {
+    const key = `${venue}:${wallet.toLowerCase()}`;
+    if (expandedDex() === key) {
+      dexSeq++;
+      setExpandedDex(null);
+      return;
+    }
+    const seq = ++dexSeq;
+    setExpandedDex(key);
+    setDexProfile(null);
+    setDexLoading(true);
+    try {
+      if (venue === 'hyperliquid-perp') {
+        const hl = await fetchWalletProfile(wallet);
+        if (!disposed && seq === dexSeq && expandedDex() === key) {
+          setDexProfile({
+            venue,
+            wallet: hl.wallet,
+            updatedAt: hl.updatedAt,
+            accountValueUsd: hl.accountValue,
+            realizedPnlUsd: hl.windows?.allTime.pnl ?? null,
+            unrealizedPnlUsd: hl.positions.reduce((s, p) => s + p.unrealizedPnl, 0),
+            totalVolumeUsd: hl.windows?.allTime.vlm ?? null,
+            wins: null,
+            losses: null,
+            winRate: null,
+            positions: hl.positions.map((p) => ({
+              coin: p.coin,
+              side: p.side,
+              notionalUsd: p.notionalUsd,
+              entryPx: p.entryPx,
+              liquidationPx: p.liquidationPx,
+              leverage: p.leverage,
+              unrealizedPnl: p.unrealizedPnl,
+              realizedPnl: 0,
+            })),
+            recentEvents: hl.recentEvents,
+            note: 'Live Hyperliquid clearinghouse state',
+          });
+        }
+      } else {
+        const data = await fetchDexWalletProfile(venue, wallet);
+        if (!disposed && seq === dexSeq && expandedDex() === key) setDexProfile(data);
+      }
+    } catch (e) {
+      if (!disposed && seq === dexSeq && expandedDex() === key) {
+        toast({ tone: 'warn', title: 'DEX wallet profile unavailable', body: e instanceof Error ? e.message : String(e) });
+      }
+    } finally {
+      if (!disposed && seq === dexSeq) setDexLoading(false);
     }
   };
 
@@ -507,11 +568,22 @@ export default function SmartMoneyView(props: SmartMoneyViewProps) {
             <For each={multiRows()}>
               {(row) => {
                 const key = row.wallet.toLowerCase();
+                const dexKey = `${row.venue}:${key}`;
+                const isOpen = () => expandedDex() === dexKey;
                 const isFollowed = () => followed().has(key);
                 const buyPct = row.totalUsd > 0 ? Math.max(0, Math.min(100, (row.buyUsd / row.totalUsd) * 100)) : 50;
+                const canInspect =
+                  row.venue === 'gmx-perp' ||
+                  row.venue === 'lighter-perp' ||
+                  row.venue === 'drift-perp' ||
+                  row.venue === 'hyperliquid-perp';
                 return (
-                  <div class="sm-row-wrap">
-                    <div class="mv-row">
+                  <div class="sm-row-wrap" classList={{ open: isOpen() }}>
+                    <div
+                      class="mv-row"
+                      style={{ cursor: canInspect ? 'pointer' : 'default' }}
+                      onClick={() => canInspect && void openDexInspector(row.venue, row.wallet)}
+                    >
                       <span class="sm-rank num">#{row.rank}</span>
                       <div class="sm-ident">
                         <span class="sm-name" title={row.wallet}>
@@ -519,8 +591,12 @@ export default function SmartMoneyView(props: SmartMoneyViewProps) {
                         </span>
                         <span class="sm-meta num">
                           <span class="wi-badge">{venueLabel(row.venue)}</span>
-                          <span>{row.events} tx</span>
-                          <span>· avg ${formatTurnover(row.avgSizeUsd)}</span>
+                          <Show when={(row.openPositions ?? 0) > 0} fallback={<span>{row.events} tx</span>}>
+                            <span>{row.openPositions} pos (${formatTurnover(row.openExposureUsd ?? 0)})</span>
+                          </Show>
+                          <Show when={row.winRate !== undefined && row.winRate !== null}>
+                            <span>· WR {(row.winRate! * 100).toFixed(0)}%</span>
+                          </Show>
                           <Show when={row.topCoin}>
                             {(c) => (
                               <button
@@ -545,13 +621,24 @@ export default function SmartMoneyView(props: SmartMoneyViewProps) {
                         </div>
                       </div>
                       <div class="sm-pnl num">
-                        <span classList={{ bull: row.netFlowUsd > 0, bear: row.netFlowUsd < 0 }}>{fmtSigned(row.netFlowUsd)}</span>
+                        <Show
+                          when={row.realizedPnlUsd !== undefined && row.realizedPnlUsd !== null}
+                          fallback={
+                            <span classList={{ bull: row.netFlowUsd > 0, bear: row.netFlowUsd < 0 }}>{fmtSigned(row.netFlowUsd)}</span>
+                          }
+                        >
+                          <span classList={{ bull: row.realizedPnlUsd! > 0, bear: row.realizedPnlUsd! < 0 }}>
+                            {fmtSigned(row.realizedPnlUsd!)} rPnL
+                          </span>
+                        </Show>
                         <span class="dim" style={{ 'font-size': '.6rem' }}>
                           {row.smartScore !== null
                             ? `HL Score ${row.smartScore.toFixed(0)}`
-                            : multiHours() > 24
-                              ? formatAlertTime(row.lastAt)
-                              : formatClock(row.lastAt)}
+                            : row.unrealizedPnlUsd
+                              ? `uPnL ${fmtSigned(row.unrealizedPnlUsd)}`
+                              : multiHours() > 24
+                                ? formatAlertTime(row.lastAt)
+                                : formatClock(row.lastAt)}
                         </span>
                       </div>
                       <div class="sm-acts">
@@ -582,6 +669,128 @@ export default function SmartMoneyView(props: SmartMoneyViewProps) {
                         </Show>
                       </div>
                     </div>
+
+                    <Show when={isOpen()}>
+                      <div class="sm-detail">
+                        <div class="wi-bar" style={{ 'justify-content': 'space-between' }}>
+                          <span class="num dim" style={{ 'font-size': '.63rem', 'word-break': 'break-all' }}>
+                            {venueLabel(row.venue)} · {row.wallet}
+                          </span>
+                          <div class="sm-acts">
+                            <Show when={dexProfile() && dexProfile()!.positions.length > 0}>
+                              <button
+                                class="wi-btn xs primary"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  const dp = dexProfile();
+                                  if (!dp || dp.positions.length === 0) return;
+                                  const ov = buildWalletProfileOverlay(row.wallet, row.displayName, dp.positions);
+                                  setWalletChartOverlay(ov);
+                                  if (props.onPinWallet) props.onPinWallet(ov);
+                                  else if (ov.focusCoin) props.onJumpCoin?.(ov.focusCoin);
+                                  toast({
+                                    tone: 'info',
+                                    title: 'Pinned DEX wallet to chart',
+                                    body: `${ov.title} (${venueLabel(row.venue)} · ${ov.levels.length} levels).`,
+                                  });
+                                }}
+                              >
+                                <Icon name="candles" size={10} /> Pin to Chart
+                              </button>
+                            </Show>
+                            <button class="wi-btn xs" onClick={(e) => void copyText(row.wallet, 'Wallet copied', e)}>
+                              <Icon name="copy" size={10} /> Copy
+                            </button>
+                          </div>
+                        </div>
+
+                        <Show when={!dexLoading()} fallback={<div class="wi-empty">Querying live {venueLabel(row.venue)} positions &amp; PnL…</div>}>
+                          <Show when={dexProfile()}>
+                            {(dp) => (
+                              <>
+                                <div class="wi-grid num">
+                                  <Show when={dp().realizedPnlUsd !== null}>
+                                    <div class="wi-kpi">
+                                      <span class="wi-kpi-lbl">Realized PnL</span>
+                                      <span class="wi-kpi-val" classList={{ bull: dp().realizedPnlUsd! > 0, bear: dp().realizedPnlUsd! < 0 }}>
+                                        {fmtSigned(dp().realizedPnlUsd!)}
+                                      </span>
+                                    </div>
+                                  </Show>
+                                  <div class="wi-kpi">
+                                    <span class="wi-kpi-lbl">Unrealized PnL</span>
+                                    <span class="wi-kpi-val" classList={{ bull: dp().unrealizedPnlUsd > 0, bear: dp().unrealizedPnlUsd < 0 }}>
+                                      {fmtSigned(dp().unrealizedPnlUsd)}
+                                    </span>
+                                  </div>
+                                  <Show when={dp().winRate !== null}>
+                                    <div class="wi-kpi">
+                                      <span class="wi-kpi-lbl">Win Rate</span>
+                                      <span class="wi-kpi-val">{(dp().winRate! * 100).toFixed(1)}%</span>
+                                      <span class="wi-kpi-sub">
+                                        {dp().wins ?? 0}W / {dp().losses ?? 0}L
+                                      </span>
+                                    </div>
+                                  </Show>
+                                  <Show when={dp().accountValueUsd !== null}>
+                                    <div class="wi-kpi">
+                                      <span class="wi-kpi-lbl">Collateral / Max Cap</span>
+                                      <span class="wi-kpi-val">${formatTurnover(dp().accountValueUsd!)}</span>
+                                    </div>
+                                  </Show>
+                                </div>
+
+                                <Show
+                                  when={dp().positions.length > 0}
+                                  fallback={<div class="dim" style={{ 'font-size': '.65rem' }}>No active open positions reported on {venueLabel(row.venue)} right now.</div>}
+                                >
+                                  <div style={{ 'overflow-x': 'auto' }}>
+                                    <table class="wi-table num">
+                                      <thead>
+                                        <tr>
+                                          <th>Coin</th>
+                                          <th>Side</th>
+                                          <th class="r">Notional</th>
+                                          <th class="r">Entry</th>
+                                          <th class="r">Liq</th>
+                                          <th class="r">uPnL</th>
+                                        </tr>
+                                      </thead>
+                                      <tbody>
+                                        <For each={dp().positions}>
+                                          {(pos) => {
+                                            const dec = priceDecimals(pos.entryPx || 1);
+                                            return (
+                                              <tr class="clickable" onClick={() => props.onJumpCoin?.(pos.coin)}>
+                                                <td style={{ 'font-weight': '600' }}>{pos.coin}</td>
+                                                <td classList={{ bull: pos.side === 'long', bear: pos.side === 'short' }}>
+                                                  {pos.side.toUpperCase()}
+                                                  {pos.leverage ? ` ${pos.leverage.toFixed(1)}x` : ''}
+                                                </td>
+                                                <td class="r">${formatTurnover(pos.notionalUsd)}</td>
+                                                <td class="r">{pos.entryPx > 0 ? formatPrice(pos.entryPx, dec) : '—'}</td>
+                                                <td class="r dim">{pos.liquidationPx ? formatPrice(pos.liquidationPx, dec) : '—'}</td>
+                                                <td class="r" classList={{ bull: pos.unrealizedPnl >= 0, bear: pos.unrealizedPnl < 0 }}>
+                                                  {fmtSigned(pos.unrealizedPnl)}
+                                                </td>
+                                              </tr>
+                                            );
+                                          }}
+                                        </For>
+                                      </tbody>
+                                    </table>
+                                  </div>
+                                </Show>
+
+                                <Show when={dp().note}>
+                                  {(n) => <div class="dim" style={{ 'font-size': '.6rem' }}>{n()}</div>}
+                                </Show>
+                              </>
+                            )}
+                          </Show>
+                        </Show>
+                      </div>
+                    </Show>
                   </div>
                 );
               }}

@@ -13,7 +13,7 @@ use tower_http::services::{ServeDir, ServeFile};
 use tower_http::trace::TraceLayer;
 use tradoor_store::DataDir;
 
-use crate::{account, alerts, catalog::Catalog, decisions, discord, drawings, econ, favourites, flow, footprint, footprint_history, funding, heatmap, heatmap_vision, indices, journal, limits, liquidations, llm, long_short, notify, open_interest, paper_trades, push, relay, seconds, session, signals, telegram, training, whale_alerts, whale_brief, whale_hyperliquid, whale_wallet_backtest, whale_wallet_shadow, whale_wallet_watch, whales, workspaces};
+use crate::{account, alerts, catalog::Catalog, decisions, discord, drawings, econ, favourites, flow, footprint, footprint_history, funding, heatmap, heatmap_vision, indices, journal, limits, liquidations, llm, long_short, notify, open_interest, paper_trades, push, relay, seconds, session, signals, telegram, training, whale_alerts, whale_brief, whale_dex_intel, whale_hyperliquid, whale_wallet_backtest, whale_wallet_shadow, whale_wallet_watch, whales, workspaces};
 
 #[derive(Clone)]
 pub struct AppState {
@@ -39,6 +39,8 @@ pub struct AppState {
     pub whales: Option<Arc<whales::Whales>>,
     /// Keyless Hyperliquid tracked whale positions & resting orders.
     pub hl_whales: Option<Arc<whale_hyperliquid::HyperliquidWhales>>,
+    /// Cross-DEX positions & realized PnL intel (GMX v2, Lighter, Drift).
+    pub dex_intel: Arc<whale_dex_intel::DexIntelService>,
     /// Per-wallet whale alert subscriptions & Hyperliquid watched-wallet pinning.
     pub wallet_watches: Arc<whale_wallet_watch::WalletWatches>,
     /// Cached Hyperliquid wallet fills/candles fetcher & copy-trade backtester.
@@ -261,6 +263,7 @@ pub fn router(state: AppState, data_dir: PathBuf, web_dir: Option<PathBuf>) -> R
         .route("/whales/positions", get(whale_positions))
         .route("/whales/leaderboard", get(whale_leaderboard))
         .route("/whales/leaderboard/multi", get(whale_leaderboard_multi))
+        .route("/whales/wallets/dex/{venue}/{address}", get(whale_dex_intel::get_dex_wallet_profile))
         .route("/whales/wallets/{address}", get(whale_wallet_profile))
         .route("/whales/wallets/{address}/fills", get(whale_wallet_backtest::get_wallet_fills))
         .route("/whales/backtest", axum::routing::post(whale_wallet_backtest::post_wallet_backtest))
@@ -469,6 +472,7 @@ fn sanitize_venue_filter(raw: Option<&str>) -> Option<String> {
 fn format_multi_venue_rows(
     raw_rows: Vec<MultiVenueRawRow>,
     hl_meta: &std::collections::HashMap<String, (f64, Option<String>)>,
+    gmx_meta: &std::collections::HashMap<String, whale_dex_intel::DexWalletEnrichment>,
     query: Option<&str>,
     limit: usize,
 ) -> Vec<serde_json::Value> {
@@ -488,6 +492,11 @@ fn format_multi_venue_rows(
         } else {
             (None, None)
         };
+        let dex = if r.venue == "gmx-perp" && is_evm {
+            gmx_meta.get(&norm)
+        } else {
+            None
+        };
         if let Some(needle) = &q_low {
             let hit = norm.to_ascii_lowercase().contains(needle)
                 || r.venue.to_ascii_lowercase().contains(needle)
@@ -502,6 +511,11 @@ fn format_multi_venue_rows(
         let events = r.events.max(1);
         let avg_size_usd = r.total_usd / (events as f64);
         let net_flow_usd = r.buy_usd - r.sell_usd;
+        let top_coin = if !r.top_coin.is_empty() {
+            Some(r.top_coin)
+        } else {
+            dex.and_then(|d| d.top_coin.clone())
+        };
         out.push(json!({
             "rank": out.len() + 1,
             "wallet": norm,
@@ -513,11 +527,16 @@ fn format_multi_venue_rows(
             "sellUsd": r.sell_usd,
             "netFlowUsd": net_flow_usd,
             "avgSizeUsd": avg_size_usd,
-            "topCoin": (!r.top_coin.is_empty()).then_some(r.top_coin),
+            "topCoin": top_coin,
             "coinsCount": r.coins_count,
             "lastAt": r.last_at,
             "isEvm": is_evm,
             "smartScore": smart_score,
+            "realizedPnlUsd": dex.and_then(|d| d.realized_pnl_usd),
+            "unrealizedPnlUsd": dex.map(|d| d.unrealized_pnl_usd).filter(|v| v.abs() > 0.01),
+            "winRate": dex.and_then(|d| d.win_rate),
+            "openPositions": dex.map(|d| d.open_positions).unwrap_or(0),
+            "openExposureUsd": dex.map(|d| d.open_exposure_usd).unwrap_or(0.0),
         }));
         if out.len() >= limit {
             break;
@@ -635,7 +654,7 @@ async fn whale_leaderboard_multi(
             &[&since, &hlp],
         )
         .await?;
-    let raw_rows: Vec<MultiVenueRawRow> = raw_pg
+    let mut raw_rows: Vec<MultiVenueRawRow> = raw_pg
         .into_iter()
         .map(|r| MultiVenueRawRow {
             wallet: r.get(0),
@@ -649,7 +668,39 @@ async fn whale_leaderboard_multi(
             coins_count: r.get(8),
         })
         .collect();
-    let venues: Vec<serde_json::Value> = venue_pg
+    let gmx_meta = state.dex_intel.gmx_enrichment_snapshot();
+    // Supplement with live cached GMX v2 top realized-PnL / open-position whales so GMX v2 is populated immediately.
+    if venue_filter.is_none() || venue_filter.as_deref() == Some("gmx-perp") {
+        let mut seen_gmx: std::collections::HashSet<String> = raw_rows
+            .iter()
+            .filter(|r| r.venue == "gmx-perp")
+            .map(|r| r.wallet.to_ascii_lowercase())
+            .collect();
+        let mut extra_gmx: Vec<&whale_dex_intel::DexWalletEnrichment> = gmx_meta
+            .values()
+            .filter(|d| !seen_gmx.contains(&d.wallet) && (d.open_exposure_usd >= 50_000.0 || d.realized_pnl_usd.is_some_and(|p| p > 50_000.0)))
+            .collect();
+        extra_gmx.sort_by(|a, b| {
+            b.open_exposure_usd
+                .total_cmp(&a.open_exposure_usd)
+                .then_with(|| b.realized_pnl_usd.unwrap_or(0.0).total_cmp(&a.realized_pnl_usd.unwrap_or(0.0)))
+        });
+        for d in extra_gmx.into_iter().take(25) {
+            seen_gmx.insert(d.wallet.clone());
+            raw_rows.push(MultiVenueRawRow {
+                wallet: d.wallet.clone(),
+                venue: "gmx-perp".to_string(),
+                events: d.open_positions.max(1) as i64,
+                total_usd: d.open_exposure_usd.max(d.total_volume_usd.min(1e9)),
+                buy_usd: d.open_exposure_usd * 0.5,
+                sell_usd: d.open_exposure_usd * 0.5,
+                top_coin: d.top_coin.clone().unwrap_or_default(),
+                last_at: now,
+                coins_count: d.open_positions.max(1) as i64,
+            });
+        }
+    }
+    let mut venues: Vec<serde_json::Value> = venue_pg
         .into_iter()
         .map(|r| {
             json!({
@@ -660,7 +711,16 @@ async fn whale_leaderboard_multi(
             })
         })
         .collect();
-    let rows = format_multi_venue_rows(raw_rows, &hl_meta, q.q.as_deref(), limit);
+    if !gmx_meta.is_empty() && !venues.iter().any(|v| v["venue"] == "gmx-perp") {
+        let gmx_exp: f64 = gmx_meta.values().map(|d| d.open_exposure_usd).sum();
+        venues.push(json!({
+            "venue": "gmx-perp",
+            "wallets": gmx_meta.len() as i64,
+            "events": gmx_meta.values().map(|d| d.open_positions as i64).sum::<i64>(),
+            "totalUsd": gmx_exp,
+        }));
+    }
+    let rows = format_multi_venue_rows(raw_rows, &hl_meta, &gmx_meta, q.q.as_deref(), limit);
     Ok(Json(json!({
         "updatedAt": now,
         "hours": hours,
@@ -766,7 +826,8 @@ mod tests {
             },
         ];
 
-        let all = format_multi_venue_rows(raw.clone(), &hl_meta, None, 10);
+        let gmx_meta = std::collections::HashMap::new();
+        let all = format_multi_venue_rows(raw.clone(), &hl_meta, &gmx_meta, None, 10);
         assert_eq!(all.len(), 2, "HLP vault must be excluded");
         assert_eq!(all[0]["wallet"], evm);
         assert_eq!(all[0]["isEvm"], true);
@@ -777,7 +838,7 @@ mod tests {
         assert_eq!(all[1]["isEvm"], false);
         assert_eq!(all[1]["netFlowUsd"], -500_000.0);
 
-        let filtered = format_multi_venue_rows(raw, &hl_meta, Some("lighter"), 10);
+        let filtered = format_multi_venue_rows(raw, &hl_meta, &gmx_meta, Some("lighter"), 10);
         assert_eq!(filtered.len(), 1);
         assert_eq!(filtered[0]["rank"], 1);
         assert_eq!(sanitize_venue_filter(Some("GMX-Perp")), Some("gmx-perp".into()));

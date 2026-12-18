@@ -331,6 +331,38 @@ export interface MultiVenueWalletRow {
   lastAt: number;
   isEvm: boolean;
   smartScore: number | null;
+  realizedPnlUsd?: number | null;
+  unrealizedPnlUsd?: number | null;
+  winRate?: number | null;
+  openPositions?: number;
+  openExposureUsd?: number;
+}
+
+export interface DexWalletPosition {
+  coin: string;
+  side: 'long' | 'short';
+  notionalUsd: number;
+  entryPx: number;
+  liquidationPx: number | null;
+  leverage: number | null;
+  unrealizedPnl: number;
+  realizedPnl: number;
+}
+
+export interface DexWalletProfileSnapshot {
+  venue: string;
+  wallet: string;
+  updatedAt: number;
+  accountValueUsd: number | null;
+  realizedPnlUsd: number | null;
+  unrealizedPnlUsd: number;
+  totalVolumeUsd: number | null;
+  wins: number | null;
+  losses: number | null;
+  winRate: number | null;
+  positions: DexWalletPosition[];
+  recentEvents?: WalletRecentEvent[];
+  note: string | null;
 }
 
 export interface MultiVenueLeaderboardSnapshot {

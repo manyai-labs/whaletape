@@ -6,6 +6,7 @@ import { isMarket } from './markets';
 import { canonicalCoin } from './whale-coin';
 import type {
   ConsensusFlipRecord,
+  DexWalletProfileSnapshot,
   LeaderboardSort,
   LeaderboardWindow,
   MultiVenueLeaderboardSnapshot,
@@ -69,6 +70,12 @@ export function fetchSmartLeaderboard(opts: {
 
 export function fetchWalletProfile(address: string): Promise<WalletProfileSnapshot> {
   return apiJson<WalletProfileSnapshot>(`/api/whales/wallets/${encodeURIComponent(address)}`);
+}
+
+export function fetchDexWalletProfile(venue: string, address: string): Promise<DexWalletProfileSnapshot> {
+  return apiJson<DexWalletProfileSnapshot>(
+    `/api/whales/wallets/dex/${encodeURIComponent(venue)}/${encodeURIComponent(address)}`,
+  );
 }
 
 export function fetchWalletWatches(): Promise<WalletWatchesState> {
