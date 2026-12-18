@@ -4,7 +4,7 @@
  *  mirror/inverse, coin filter, multi-wallet consensus). */
 
 import { createEffect, createMemo, createSignal, For, onCleanup, onMount, Show, untrack } from 'solid-js';
-import { formatPrice, formatTurnover, priceDecimals } from '../lib/format';
+import { formatPrice, formatTurnover, roughDecimals } from '../lib/format';
 import { Icon } from '../lib/icons';
 import { toast } from '../lib/toasts';
 import { formatAlertTime } from '../lib/timezone';
@@ -1127,7 +1127,7 @@ export default function WalletBacktestView(props: WalletBacktestViewProps) {
                       <tbody>
                         <For each={[...rep().trades].reverse().slice(0, 150)}>
                           {(t) => {
-                            const dec = priceDecimals(t.entryPx);
+                            const dec = roughDecimals(t.entryPx);
                             return (
                               <tr
                                 class="clickable"
@@ -1296,7 +1296,7 @@ export default function WalletBacktestView(props: WalletBacktestViewProps) {
                                         'border-radius': '3px',
                                         padding: '6px 8px',
                                         'margin-bottom': '6px',
-                                        background: 'var(--bg-elev)',
+                                        background: 'var(--surface)',
                                       }}
                                     >
                                       <div
@@ -1397,7 +1397,7 @@ export default function WalletBacktestView(props: WalletBacktestViewProps) {
                                     <tbody>
                                       <For each={trades().slice(0, 40)}>
                                         {(tr) => {
-                                          const dec = priceDecimals(tr.entryPx);
+                                          const dec = roughDecimals(tr.entryPx);
                                           return (
                                             <tr>
                                               <td style={{ 'font-weight': '600' }}>{tr.coin}</td>

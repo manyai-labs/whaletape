@@ -204,7 +204,7 @@
 .wh-wov-chip {
   position: absolute;
   bottom: 8px;
-  left: 8px;
+  left: 46px;
   z-index: 6;
   pointer-events: auto;
   display: inline-flex;

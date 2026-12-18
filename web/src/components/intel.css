@@ -595,6 +595,12 @@
   color: var(--bull);
 }
 
+.wi-badge.warn {
+  border-color: color-mix(in oklab, #f59e0b 60%, var(--border));
+  background: color-mix(in oklab, #f59e0b 16%, var(--surface));
+  color: #f59e0b;
+}
+
 .wi-badge.dim {
   color: var(--muted, var(--text));
 }

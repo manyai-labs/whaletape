@@ -659,6 +659,9 @@ pub fn simulate_wallet_copy(
             // Only scan completed candles whose close time `c.t + bar_ms <= up_to_ms` so a
             // mid-candle signal exit never looks ahead into future post-exit high/low wicks.
             let end_idx = series.partition_point(|c| c.t.saturating_add(bar_ms) <= up_to_ms);
+            if start_idx >= end_idx {
+                continue;
+            }
             let liq_px = if pos.dir > 0 {
                 pos.exec_entry_px * (1.0 - 0.9 / leverage)
             } else {
@@ -1800,5 +1803,31 @@ mod tests {
         };
         let res2 = simulate_wallet_copy(&conc, &HashMap::new(), &cfg2);
         assert_eq!(res2.trades.len(), 1, "second concurrent 100% position must wait for free margin");
+    }
+
+    #[test]
+    fn mid_candle_fill_never_panics_when_start_idx_exceeds_closed_candle_end_idx() {
+        // Position opens mid-candle at t=1_200_000 (inside 15m bar starting at 900_000, ending at 1_800_000),
+        // and another event arrives at t=1_300_000 before that candle closes -> start_idx > end_idx!
+        let series = vec![WalletFillSeries {
+            wallet: "0x1111111111111111111111111111111111111111".into(),
+            label: None,
+            account_value: 100_000.0,
+            fills: vec![
+                fill(1_200_000, "BTC", "buy", "Open Long", 100_000.0, 1.0, 0.0),
+                fill(1_300_000, "ETH", "buy", "Open Long", 3_000.0, 1.0, 0.0),
+                fill(2_000_000, "BTC", "sell", "Close Long", 102_000.0, 1.0, 1.0),
+            ],
+        }];
+        let candles = HashMap::from([(
+            "BTC".to_string(),
+            vec![
+                CandlePoint { t: 0, o: 99_000.0, h: 100_000.0, l: 98_500.0, c: 99_500.0 },
+                CandlePoint { t: 900_000, o: 99_500.0, h: 101_000.0, l: 99_000.0, c: 100_500.0 },
+                CandlePoint { t: 1_800_000, o: 100_500.0, h: 103_000.0, l: 100_000.0, c: 102_000.0 },
+            ],
+        )]);
+        let res = simulate_wallet_copy(&series, &candles, &BacktestConfig::default());
+        assert_eq!(res.trades.len(), 2);
     }
 }

@@ -198,7 +198,7 @@ export async function promoteShadowStrategy(
     'content-type': 'application/json',
   };
   if (adminToken?.trim()) {
-    headers['x-tradoor-admin'] = adminToken.trim();
+    headers.authorization = `Bearer ${adminToken.trim()}`;
   }
   const res = await fetch(`/api/whales/shadow-strategies/${id}/promote`, {
     method: 'POST',

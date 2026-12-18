@@ -1,7 +1,7 @@
 /** Smart Money Leaderboard & Live Wallet Inspector (lazy-loaded). */
 
 import { createEffect, createMemo, createSignal, For, onCleanup, onMount, Show } from 'solid-js';
-import { formatPrice, formatTurnover, priceDecimals } from '../lib/format';
+import { formatPrice, formatTurnover, roughDecimals } from '../lib/format';
 import { Icon } from '../lib/icons';
 import { toast } from '../lib/toasts';
 import { formatAlertTime, formatClock } from '../lib/timezone';
@@ -624,7 +624,16 @@ export default function SmartMoneyView(props: SmartMoneyViewProps) {
                         <Show
                           when={row.realizedPnlUsd !== undefined && row.realizedPnlUsd !== null}
                           fallback={
-                            <span classList={{ bull: row.netFlowUsd > 0, bear: row.netFlowUsd < 0 }}>{fmtSigned(row.netFlowUsd)}</span>
+                            <Show
+                              when={row.events > 0 || !row.unrealizedPnlUsd}
+                              fallback={
+                                <span classList={{ bull: (row.unrealizedPnlUsd ?? 0) > 0, bear: (row.unrealizedPnlUsd ?? 0) < 0 }}>
+                                  {fmtSigned(row.unrealizedPnlUsd ?? 0)} uPnL
+                                </span>
+                              }
+                            >
+                              <span classList={{ bull: row.netFlowUsd > 0, bear: row.netFlowUsd < 0 }}>{fmtSigned(row.netFlowUsd)}</span>
+                            </Show>
                           }
                         >
                           <span classList={{ bull: row.realizedPnlUsd! > 0, bear: row.realizedPnlUsd! < 0 }}>
@@ -634,11 +643,13 @@ export default function SmartMoneyView(props: SmartMoneyViewProps) {
                         <span class="dim" style={{ 'font-size': '.6rem' }}>
                           {row.smartScore !== null
                             ? `HL Score ${row.smartScore.toFixed(0)}`
-                            : row.unrealizedPnlUsd
+                            : row.unrealizedPnlUsd && (row.realizedPnlUsd != null || row.events > 0)
                               ? `uPnL ${fmtSigned(row.unrealizedPnlUsd)}`
-                              : multiHours() > 24
-                                ? formatAlertTime(row.lastAt)
-                                : formatClock(row.lastAt)}
+                              : row.openExposureUsd && row.openExposureUsd > 0
+                                ? `Open $${formatTurnover(row.openExposureUsd)}`
+                                : multiHours() > 24
+                                  ? formatAlertTime(row.lastAt)
+                                  : formatClock(row.lastAt)}
                         </span>
                       </div>
                       <div class="sm-acts">
@@ -759,7 +770,7 @@ export default function SmartMoneyView(props: SmartMoneyViewProps) {
                                       <tbody>
                                         <For each={dp().positions}>
                                           {(pos) => {
-                                            const dec = priceDecimals(pos.entryPx || 1);
+                                            const dec = roughDecimals(pos.entryPx || 1);
                                             return (
                                               <tr class="clickable" onClick={() => props.onJumpCoin?.(pos.coin)}>
                                                 <td style={{ 'font-weight': '600' }}>{pos.coin}</td>
@@ -994,7 +1005,7 @@ export default function SmartMoneyView(props: SmartMoneyViewProps) {
                                     <tbody>
                                       <For each={p().positions}>
                                         {(pos) => {
-                                          const dec = priceDecimals(pos.entryPx);
+                                          const dec = roughDecimals(pos.entryPx);
                                           return (
                                             <tr class="clickable" onClick={() => props.onJumpCoin?.(pos.coin)}>
                                               <td style={{ 'font-weight': '600' }}>{pos.coin}</td>
@@ -1030,7 +1041,7 @@ export default function SmartMoneyView(props: SmartMoneyViewProps) {
                                         </span>
                                         <span>{o.coin}</span>
                                         <span>${formatTurnover(o.usd)}</span>
-                                        <span class="dim">@ {formatPrice(o.price, priceDecimals(o.price))}</span>
+                                        <span class="dim">@ {formatPrice(o.price, roughDecimals(o.price))}</span>
                                       </span>
                                     )}
                                   </For>

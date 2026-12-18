@@ -45,7 +45,7 @@ const MAX_IN_MEMORY = 6_000;
 const MAX_HISTORY_MEMORY = 8_000;
 const MAX_SEEN_IDS = 14_000;
 const MAX_SEEN_LIQ = 2_000;
-const LINGER_MS = 5 * 60_000;
+const LINGER_MS = 5_000;
 const MAX_COIN_VENUES = 14;
 const ALERT_COOLDOWN_MS = 10_000;
 const BACKFILL_MAX_CALLS = 6;
@@ -482,6 +482,15 @@ export function holdWhaleCoin(market: string, coinHint?: string): { coin: string
   const coin = coinHint || whaleCoinOf(market);
   let w = coinWatchers.get(coin);
   if (!w) {
+    // Reclaim idle coin watchers immediately before opening a new one so switching symbols
+    // never piles up lingering SSE streams against HTTP/1.1 browser connection caps.
+    for (const [idleCoin, idle] of coinWatchers) {
+      if (idle.users === 0 && idleCoin !== coin) {
+        clearTimeout(idle.linger);
+        idle.close();
+        coinWatchers.delete(idleCoin);
+      }
+    }
     w = openCoinWatcher(coin, market);
     coinWatchers.set(coin, w);
   }
