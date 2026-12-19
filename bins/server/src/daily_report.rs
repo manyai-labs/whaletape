@@ -386,6 +386,66 @@ async fn smart_money_shadow_section(state: &AppState, owner_filter: Option<&str>
     out
 }
 
+/// Deterministic Market Regime (BTC/ETH/SOL) + Shield Guardrail & 24h Block audit + Night Shift summary.
+async fn regime_and_shield_section(state: &AppState, owner_filter: Option<&str>) -> Vec<String> {
+    let mut out = Vec::new();
+    let (dom, coins) = state.market_regime.assess_majors(state).await;
+    let pb = state.trading_policy.policy.playbook_for(dom.as_str());
+    let per_coin: Vec<String> = coins
+        .iter()
+        .map(|a| format!("{} {}", a.coin, a.label))
+        .collect();
+    out.push(format!(
+        "🌡️ Market Regime: {} ({}) · Playbook: {:.2}x size{}",
+        dom.label(),
+        per_coin.join(" · "),
+        pb.size_mult,
+        if pb.block_new_entries { " [NEW ENTRIES PAUSED]" } else { "" }
+    ));
+
+    // Global operator Shield status & 24h blocks are ONLY included in admin/global reports (`owner_filter.is_none()`).
+    if owner_filter.is_none() {
+        let st = state.live_exec.status_json();
+        let blocks_24h = st["shieldBlockCount24h"].as_u64().unwrap_or(0);
+        let dd_pct = st["drawdown"]["currentDrawdownPct"].as_f64().unwrap_or(0.0);
+        let dd_cap = st["drawdown"]["maxDrawdownCapPct"].as_f64().unwrap_or(15.0);
+        let killed = st["killed"].as_bool().unwrap_or(false);
+        let state_tag = if killed {
+            format!("KILLED ({})", st["killReason"].as_str().unwrap_or("engaged"))
+        } else if st["armed"].as_bool().unwrap_or(false) {
+            format!("ARMED ({}/{})", st["mode"].as_str().unwrap_or("off"), st["venue"].as_str().unwrap_or("binance"))
+        } else {
+            format!("PAPER/OFF ({})", st["mode"].as_str().unwrap_or("off"))
+        };
+        out.push(format!(
+            "🛡️ Shield: {state_tag} · HWM DD -{dd_pct:.1}%/-{dd_cap:.0}% · 24h blocked: {blocks_24h}"
+        ));
+        if blocks_24h > 0
+            && let Some(arr) = st["shieldBlocks"].as_array()
+        {
+            for b in arr.iter().take(2) {
+                out.push(format!(
+                    "  blocked [{}] {} {}: {}",
+                    b["rule"].as_str().unwrap_or("guard"),
+                    b["symbol"].as_str().unwrap_or("?"),
+                    b["side"].as_str().unwrap_or(""),
+                    b["detail"].as_str().unwrap_or("").chars().take(90).collect::<String>()
+                ));
+            }
+        }
+    }
+
+    let rev = crate::market_regime::build_nightly_review(state, owner_filter, 24).await;
+    if let Some(top) = rev.proposals.first() {
+        out.push(format!(
+            "🌙 Night Shift (read-only, auto_apply=false): [{}] {}",
+            top.severity.to_ascii_uppercase(),
+            top.finding
+        ));
+    }
+    out
+}
+
 /// The whole report as plain text (operator/admin global view).
 pub async fn build(state: &AppState) -> String {
     build_for_owner(state, None).await
@@ -394,6 +454,8 @@ pub async fn build(state: &AppState) -> String {
 /// Tenant-isolated daily report: scopes private shadow strategy metrics to `owner_filter` when provided.
 pub async fn build_for_owner(state: &AppState, owner_filter: Option<&str>) -> String {
     let mut lines = vec!["☀️ Tradoor daily report".to_string()];
+    lines.extend(regime_and_shield_section(state, owner_filter).await);
+    lines.push(String::new());
     lines.extend(news_section(state).await);
     lines.push(String::new());
     lines.extend(alerts_section(state).await);

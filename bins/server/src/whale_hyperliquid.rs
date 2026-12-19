@@ -2325,6 +2325,25 @@ impl HyperliquidWhales {
             .map(|(px, _)| *px)
     }
 
+    /// Timestamp (UTC ms) of the freshest observed mark price for `coin` (used by Shield's stale-quote guard).
+    pub fn latest_mark_ts(&self, raw_coin: &str) -> Option<i64> {
+        let coin = canonical_coin(raw_coin);
+        let state = self.state.lock().ok()?;
+        let from_marks = state.last_mark_px.get(&coin).map(|(_, at)| *at);
+        let from_wallets = state
+            .wallets
+            .values()
+            .filter(|w| w.positions.contains_key(&coin) && w.last_polled_ms > 0)
+            .map(|w| w.last_polled_ms)
+            .max();
+        match (from_marks, from_wallets) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
+    }
+
     /// On-demand keyless `allMids` lookup from Hyperliquid `/info` for accurate shadow trade exits
     /// when a closed coin has no active tracked position or watched L2 price feed.
     pub async fn fetch_all_mids(&self) -> HashMap<String, f64> {

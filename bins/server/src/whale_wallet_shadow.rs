@@ -1382,20 +1382,36 @@ async fn evaluate_once(
                                     )
                                     .await;
                             } else {
-                                let stop_price = if dir > 0 {
-                                    exec_entry * (1.0 - sl_pct / 100.0)
-                                } else {
-                                    exec_entry * (1.0 + sl_pct / 100.0)
+                                let regime_snap = match state.market_regime.cached_regime(&coin) {
+                                    Some(r) => r,
+                                    None => state.market_regime.assess_coin(&state, &coin).await,
                                 };
+                                let req_consensus_with_regime =
+                                    (strat.min_consensus.max(1) as usize).saturating_add(regime_snap.playbook.extra_consensus);
+                                let effective_sl_pct = sl_pct.min(regime_snap.playbook.max_stop_pct);
+                                let stop_price = if dir > 0 {
+                                    exec_entry * (1.0 - effective_sl_pct / 100.0)
+                                } else {
+                                    exec_entry * (1.0 + effective_sl_pct / 100.0)
+                                };
+                                let regime_size_mult = if agreeing.len() < req_consensus_with_regime {
+                                    0.0
+                                } else {
+                                    regime_snap.playbook.size_mult.clamp(0.0, 1.0)
+                                };
+                                let quote_ts_ms = hl.latest_mark_ts(&coin);
                                 let req = SignalOrderRequest {
                                     source: LIVE_SHADOW_SOURCE.to_string(),
                                     coin: coin.clone(),
                                     side: side.to_string(),
                                     entry_price: exec_entry,
                                     stop_price,
-                                    risk_mult: 1.0,
+                                    risk_mult: regime_size_mult,
                                     paper_trade_id: Some(trade_id),
                                     max_notional_override_usd: Some(fresh_max_ntl),
+                                    quote_ts_ms,
+                                    idempotency_key: Some(format!("shadow:{}:{trade_id}", strat.id)),
+                                    regime: Some(regime_snap.regime.as_str().to_string()),
                                 };
                                 let rec = state.live_exec.submit_signal(&req).await;
                                 tracing::info!(

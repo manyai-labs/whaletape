@@ -4,11 +4,18 @@
  *  mirror/inverse, coin filter, multi-wallet consensus). */
 
 import { batch, createEffect, createMemo, createSignal, For, onCleanup, onMount, Show, untrack } from 'solid-js';
+import { ApiError } from '../lib/api';
 import { formatPrice, formatTurnover, roughDecimals } from '../lib/format';
 import { Icon } from '../lib/icons';
 import { toast } from '../lib/toasts';
 import { formatAlertTime } from '../lib/timezone';
-import { DEFAULT_WALLET_BT_CONFIG, evaluateLeadLagCopyability, simulateWalletCopy, tradesToCsv } from '../lib/wallet-backtest';
+import {
+  DEFAULT_WALLET_BT_CONFIG,
+  evaluateLeadLagCopyability,
+  evaluateWalkForwardExam,
+  simulateWalletCopy,
+  tradesToCsv,
+} from '../lib/wallet-backtest';
 import {
   buildBacktestOverlay,
   buildShadowEquityCurve,
@@ -26,8 +33,11 @@ import {
   fetchShadowPromotion,
   fetchShadowStrategies,
   fetchShadowTrades,
+  fetchShieldStatus,
   fetchSmartCohorts,
   fetchSmartLeaderboard,
+  fetchStressTestSuite,
+  fetchTradingPolicy,
   patchShadowStrategy,
   promoteShadowStrategy,
   runWalletBacktest,
@@ -40,11 +50,16 @@ import type {
   CopySizing,
   EquityPoint,
   LeadLagCopyability,
+  QuantExamGates,
   ShadowPromotionStatus,
   ShadowStrategySummary,
   ShadowTradeItem,
+  ShieldStatusSnapshot,
   SmartCohortPreset,
   SmartWalletRow,
+  StressTestSuiteReport,
+  TradingPolicyResponse,
+  WalkForwardExam,
   WalletBacktestConfig,
   WalletBacktestReport,
   WalletFillSeries,
@@ -76,8 +91,8 @@ const LAG_OPTIONS = [
 const EVM_RE = /^0x[a-fA-F0-9]{40}$/;
 const SOL_RE = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
 
-const fmtMoney = (v: number): string => `${v >= 0 ? '+' : '-'}$${formatTurnover(Math.abs(v))}`;
-const fmtPct = (v: number): string => `${v >= 0 ? '+' : ''}${v.toFixed(2)}%`;
+const fmtMoney = (v: number): string => (!Number.isFinite(v) ? '—' : `${v >= 0 ? '+' : '-'}$${formatTurnover(Math.abs(v))}`);
+const fmtPct = (v: number): string => (!Number.isFinite(v) ? '—' : `${v >= 0 ? '+' : ''}${v.toFixed(2)}%`);
 const fmtWhen = (ms: number): string => (Number.isFinite(ms) ? formatAlertTime(ms) : '—');
 
 function fmtHold(ms: number): string {
@@ -305,6 +320,14 @@ export default function WalletBacktestView(props: WalletBacktestViewProps) {
   const [rawCandles, setRawCandles] = createSignal<Record<string, CandleTuple[]>>({});
   const [serverReport, setServerReport] = createSignal<WalletBacktestReport | null>(null);
   const [copyability, setCopyability] = createSignal<LeadLagCopyability | null>(null);
+  const [serverExam, setServerExam] = createSignal<WalkForwardExam | null>(null);
+  const [serverQuantGates, setServerQuantGates] = createSignal<QuantExamGates | undefined>(undefined);
+  const [fetchedCfgSig, setFetchedCfgSig] = createSignal('');
+  const [shieldStatus, setShieldStatus] = createSignal<ShieldStatusSnapshot | null>(null);
+  const [policyResp, setPolicyResp] = createSignal<TradingPolicyResponse | null>(null);
+  const [stressReport, setStressReport] = createSignal<StressTestSuiteReport | null>(null);
+  const [shieldDrawer, setShieldDrawer] = createSignal<'closed' | 'policy' | 'stress'>('closed');
+  const [shieldBusy, setShieldBusy] = createSignal(false);
   const [totalFills, setTotalFills] = createSignal(0);
   const [fetchedSig, setFetchedSig] = createSignal('');
   const [fetchedDays, setFetchedDays] = createSignal(30);
@@ -329,6 +352,9 @@ export default function WalletBacktestView(props: WalletBacktestViewProps) {
   let fetchSeq = 0;
   let shadowSeq = 0;
   let shadowTradesSeq = 0;
+  let shieldStatusSeq = 0;
+  let shieldDrawerSeq = 0;
+  let shieldAuthBlocked = false;
   onCleanup(() => {
     disposed = true;
   });
@@ -725,6 +751,8 @@ export default function WalletBacktestView(props: WalletBacktestViewProps) {
       setError(null);
       setSelectedCohort(null);
       setCopyability(null);
+      setServerExam(null);
+      setFetchedCfgSig('');
       // Clear incompatible addresses (e.g. Solana <-> EVM) and clamp minConsensus when switching venues.
       setBasket((prev) => {
         const next = prev.filter((w) => (nextVenue === 'drift-perp' ? SOL_RE.test(w.wallet) : EVM_RE.test(w.wallet)));
@@ -820,13 +848,14 @@ export default function WalletBacktestView(props: WalletBacktestViewProps) {
     setLoading(true);
     setError(null);
     try {
+      const reqCfg = untrack(cfg);
       const resp = await runWalletBacktest({
         wallets: targets,
         venue: useVenue,
         cohort: useCohort,
         cohortCoin: useCohortCoin,
         days: useDays,
-        config: untrack(cfg),
+        config: reqCfg,
         includeRaw: true,
       });
       if (disposed || seq !== fetchSeq) return;
@@ -836,6 +865,9 @@ export default function WalletBacktestView(props: WalletBacktestViewProps) {
         setRawCandles(resp.candles ?? {});
         setServerReport(resp.result);
         setCopyability(resp.copyability ?? null);
+        setServerExam(resp.walkForwardExam ?? null);
+        setServerQuantGates(resp.quantGates);
+        setFetchedCfgSig(JSON.stringify(reqCfg));
         setFetchedDays(resp.days);
         setFetchedSig(`${useVenue}|${useDays}|${resp.wallets.join(',')}`);
       });
@@ -847,9 +879,99 @@ export default function WalletBacktestView(props: WalletBacktestViewProps) {
     }
   };
 
+  const loadShieldStatus = async () => {
+    if (shieldAuthBlocked) return;
+    const seq = ++shieldStatusSeq;
+    try {
+      const st = await fetchShieldStatus();
+      if (
+        !disposed &&
+        seq === shieldStatusSeq &&
+        st &&
+        typeof st.mode === 'string' &&
+        st.drawdown &&
+        st.caps &&
+        Number.isFinite(st.drawdown.currentDrawdownPct) &&
+        Number.isFinite(st.drawdown.maxDrawdownCapPct) &&
+        Number.isFinite(st.caps.maxDailyLossUsd)
+      ) {
+        setShieldStatus(st);
+      }
+    } catch (e) {
+      if (e instanceof ApiError && (e.status === 401 || e.status === 403)) {
+        shieldAuthBlocked = true;
+      }
+    }
+  };
+
+  const closeShieldDrawer = () => {
+    shieldDrawerSeq++;
+    batch(() => {
+      setShieldDrawer('closed');
+      setShieldBusy(false);
+    });
+  };
+
+  const openPolicyView = async () => {
+    if (shieldDrawer() === 'policy') {
+      closeShieldDrawer();
+      return;
+    }
+    const seq = ++shieldDrawerSeq;
+    setShieldDrawer('policy');
+    if (policyResp()) {
+      setShieldBusy(false);
+      return;
+    }
+    setShieldBusy(true);
+    try {
+      const pol = await fetchTradingPolicy();
+      if (!disposed && seq === shieldDrawerSeq && pol && typeof pol.plainEnglish === 'string') {
+        setPolicyResp(pol);
+        if (pol.policy?.quantGates && !serverQuantGates()) {
+          setServerQuantGates(pol.policy.quantGates);
+        }
+      }
+    } catch (e) {
+      if (!disposed && seq === shieldDrawerSeq) {
+        toast({ tone: 'warn', title: 'Policy unavailable', body: e instanceof Error ? e.message : 'Request failed' });
+      }
+    } finally {
+      if (!disposed && seq === shieldDrawerSeq) setShieldBusy(false);
+    }
+  };
+
+  const runStressSuite = async (forceRerun = false) => {
+    if (!forceRerun && shieldDrawer() === 'stress') {
+      closeShieldDrawer();
+      return;
+    }
+    const seq = ++shieldDrawerSeq;
+    batch(() => {
+      setShieldDrawer('stress');
+      setShieldBusy(true);
+    });
+    try {
+      const rep = await fetchStressTestSuite();
+      if (!disposed && seq === shieldDrawerSeq && rep && Array.isArray(rep.scenarios)) {
+        setStressReport(rep);
+      }
+    } catch (e) {
+      if (!disposed && seq === shieldDrawerSeq) {
+        toast({ tone: 'warn', title: 'Stress test unavailable', body: e instanceof Error ? e.message : 'Request failed' });
+      }
+    } finally {
+      if (!disposed && seq === shieldDrawerSeq) setShieldBusy(false);
+    }
+  };
+
   onMount(() => {
     void loadShadows();
-    const shadowTimer = setInterval(() => void loadShadows(), 30_000);
+    void loadShieldStatus();
+    const shadowTimer = setInterval(() => {
+      void loadShadows();
+      void loadShieldStatus();
+    }, 30_000);
     onCleanup(() => clearInterval(shadowTimer));
     void (async () => {
       try {
@@ -901,8 +1023,11 @@ export default function WalletBacktestView(props: WalletBacktestViewProps) {
     }
   });
 
+  const cfgMatchesServer = createMemo(() => Boolean(fetchedCfgSig()) && JSON.stringify(cfg()) === fetchedCfgSig());
+
   // Instant local re-simulation whenever user tweaks strategy parameters on fetched fills/candles!
   const report = createMemo<WalletBacktestReport | null>(() => {
+    if (cfgMatchesServer() && serverReport()) return serverReport();
     const series = rawSeries();
     if (series) {
       return simulateWalletCopy(series, rawCandles(), cfg());
@@ -921,6 +1046,7 @@ export default function WalletBacktestView(props: WalletBacktestViewProps) {
       leverage: c.leverage,
       slippageBps: c.slippageBps,
       feeBps: c.feeBps,
+      fundingBps8h: c.fundingBps8h ?? 1.0,
       stopLossPct: c.stopLossPct,
       takeProfitPct: c.takeProfitPct,
       coins: c.coins,
@@ -930,12 +1056,24 @@ export default function WalletBacktestView(props: WalletBacktestViewProps) {
   });
 
   const effectiveCopyability = createMemo<LeadLagCopyability | null>(() => {
+    if (cfgMatchesServer() && copyability()) return copyability();
     const series = rawSeries();
     if (series) {
       copyCfgSig();
       return evaluateLeadLagCopyability(series, rawCandles(), untrack(cfg));
     }
     return copyability();
+  });
+
+  const effectiveWalkForwardExam = createMemo<WalkForwardExam | null>(() => {
+    if (cfgMatchesServer() && serverExam()) return serverExam();
+    const series = rawSeries();
+    const rep = report();
+    const cp = effectiveCopyability();
+    if (series && rep && cp) {
+      return evaluateWalkForwardExam(series, rawCandles(), cfg(), rep, cp, serverQuantGates());
+    }
+    return serverExam();
   });
 
   const exportCsv = () => {
@@ -1219,33 +1357,64 @@ export default function WalletBacktestView(props: WalletBacktestViewProps) {
             <div style={{ display: 'flex', gap: '4px' }}>
               <input
                 class="wi-input num"
-                style={{ width: '50%' }}
+                style={{ width: '50%', 'min-width': 0 }}
                 type="number"
                 min="0"
                 max="200"
                 step="1"
+                aria-label="Slippage in basis points"
                 title="Slippage (bps)"
                 value={cfg().slippageBps}
                 onInput={(e) => {
                   const v = e.currentTarget.valueAsNumber;
-                  if (Number.isFinite(v) && v >= 0) patchCfg({ slippageBps: v });
+                  if (Number.isFinite(v)) patchCfg({ slippageBps: Math.min(200, Math.max(0, v)) });
+                }}
+                onBlur={(e) => {
+                  if (!e.currentTarget.value.trim()) patchCfg({ slippageBps: 0 });
+                  e.currentTarget.value = String(cfg().slippageBps);
                 }}
               />
               <input
                 class="wi-input num"
-                style={{ width: '50%' }}
+                style={{ width: '50%', 'min-width': 0 }}
                 type="number"
                 min="0"
                 max="100"
                 step="0.5"
+                aria-label="Taker fee in basis points"
                 title="Taker fee (bps)"
                 value={cfg().feeBps}
                 onInput={(e) => {
                   const v = e.currentTarget.valueAsNumber;
-                  if (Number.isFinite(v) && v >= 0) patchCfg({ feeBps: v });
+                  if (Number.isFinite(v)) patchCfg({ feeBps: Math.min(100, Math.max(0, v)) });
+                }}
+                onBlur={(e) => {
+                  if (!e.currentTarget.value.trim()) patchCfg({ feeBps: 0 });
+                  e.currentTarget.value = String(cfg().feeBps);
                 }}
               />
             </div>
+          </div>
+          <div class="wbt-field">
+            <label>Funding (bps/8h)</label>
+            <input
+              class="wi-input num"
+              type="number"
+              min="0"
+              max="50"
+              step="0.5"
+              aria-label="Perpetual funding drag in basis points per 8 hours"
+              title="Perp funding drag (bps per 8h, 0–50)"
+              value={cfg().fundingBps8h ?? 1.0}
+              onInput={(e) => {
+                const v = e.currentTarget.valueAsNumber;
+                if (Number.isFinite(v)) patchCfg({ fundingBps8h: Math.min(50, Math.max(0, v)) });
+              }}
+              onBlur={(e) => {
+                if (!e.currentTarget.value.trim()) patchCfg({ fundingBps8h: 0 });
+                e.currentTarget.value = String(cfg().fundingBps8h ?? 1.0);
+              }}
+            />
           </div>
           <div class="wbt-field">
             <label>Stop-Loss / TP (%)</label>
@@ -1372,18 +1541,18 @@ export default function WalletBacktestView(props: WalletBacktestViewProps) {
                   <span class="wi-kpi-sub">Exp {fmtMoney(s().expectancyUsd)}/trade</span>
                 </div>
                 <div class="wi-kpi">
-                  <span class="wi-kpi-lbl">Sharpe / Sortino</span>
+                  <span class="wi-kpi-lbl">Sharpe / Calmar</span>
                   <span class="wi-kpi-val">
-                    {s().sharpe.toFixed(2)} / {s().sortino.toFixed(2)}
+                    {s().sharpe.toFixed(2)} / {(s().calmar ?? 0).toFixed(2)}
                   </span>
-                  <span class="wi-kpi-sub">Avg hold {fmtHold(s().avgHoldMs)}</span>
+                  <span class="wi-kpi-sub">Sortino {s().sortino.toFixed(2)} · Hold {fmtHold(s().avgHoldMs)}</span>
                 </div>
                 <div class="wi-kpi">
                   <span class="wi-kpi-lbl">Costs &amp; Benchmark</span>
-                  <span class="wi-kpi-val">-${formatTurnover(s().totalFeesUsd + s().totalSlippageUsd)}</span>
+                  <span class="wi-kpi-val">-${formatTurnover(s().totalFeesUsd + s().totalSlippageUsd + (s().totalFundingUsd ?? 0))}</span>
                   <span class="wi-kpi-sub">
                     {s().benchmarkReturnPct !== null && s().benchmarkCoin
-                      ? `${s().benchmarkCoin} B&H ${fmtPct(s().benchmarkReturnPct!)}`
+                      ? `${s().benchmarkCoin} B&H ${fmtPct(s().benchmarkReturnPct!)}${s().benchmarkMaxDrawdownPct !== null && s().benchmarkMaxDrawdownPct !== undefined ? ` (DD -${s().benchmarkMaxDrawdownPct!.toFixed(1)}%)` : ''}`
                       : `${totalFills()} raw fills`}
                   </span>
                 </div>
@@ -1426,6 +1595,97 @@ export default function WalletBacktestView(props: WalletBacktestViewProps) {
                     </div>
                   );
                 }}
+              </Show>
+
+              <Show when={effectiveWalkForwardExam()}>
+                {(ex) => (
+                  <div class="wi-card">
+                    <div class="wi-card-head" style={{ 'flex-wrap': 'wrap', gap: '6px' }}>
+                      <span style={{ display: 'inline-flex', 'align-items': 'center', gap: '6px', 'flex-wrap': 'wrap' }}>
+                        <strong>Walk-Forward Quant Exam</strong>
+                        <span
+                          class="wi-badge"
+                          classList={{
+                            bull: ex().verdict === 'PASS',
+                            warn: ex().verdict === 'WARN',
+                            bear: ex().verdict === 'REFUSE',
+                          }}
+                        >
+                          {ex().verdict}
+                        </span>
+                        <span class="dim num" style={{ 'font-size': '.61rem' }}>
+                          {ex().positivePeriods}/{ex().activePeriods} active windows positive (post-fee, slip &amp; funding)
+                        </span>
+                      </span>
+                    </div>
+                    <div style={{ padding: '4px 0 6px', display: 'flex', 'flex-wrap': 'wrap', gap: '6px', 'font-size': '.61rem' }}>
+                      <For each={ex().gates}>
+                        {(g) => (
+                          <span
+                            class="wi-badge"
+                            classList={{ bull: g.passed, bear: !g.passed }}
+                            title={g.detail}
+                          >
+                            {g.passed ? '✓' : '✕'} {g.label}
+                          </span>
+                        )}
+                      </For>
+                    </div>
+                    <Show when={ex().refuseReasons.length > 0}>
+                      <div class="dim num" style={{ 'font-size': '.6rem', 'margin-bottom': '6px', 'line-height': '1.4' }}>
+                        {ex().refuseReasons.join(' · ')}
+                      </div>
+                    </Show>
+                    <Show when={ex().periods.length > 0}>
+                      <div style={{ 'overflow-x': 'auto' }}>
+                        <table class="wi-table num">
+                          <thead>
+                            <tr>
+                              <th>Window</th>
+                              <th class="r">Trades</th>
+                              <th class="r">Strat %</th>
+                              <th class="r">B&amp;H %</th>
+                              <th class="r">Strat DD</th>
+                              <th class="r">B&amp;H DD</th>
+                              <th class="r">Sharpe / Calmar</th>
+                              <th class="r">Costs</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            <For each={ex().periods}>
+                              {(p) => (
+                                <tr>
+                                  <td class="dim">
+                                    P{p.index} ({fmtWhen(p.fromMs)} → {fmtWhen(p.toMs)})
+                                  </td>
+                                  <td class="r">{p.trades}</td>
+                                  <td class="r" classList={{ bull: p.trades > 0 && p.netProfitPct > 0, bear: p.trades > 0 && p.netProfitPct < 0, dim: p.trades === 0 }}>
+                                    {p.trades > 0 ? fmtPct(p.netProfitPct) : '—'}
+                                  </td>
+                                  <td class="r dim">
+                                    {p.benchmarkReturnPct !== null && Number.isFinite(p.benchmarkReturnPct) ? fmtPct(p.benchmarkReturnPct) : '—'}
+                                  </td>
+                                  <td class="r" classList={{ bear: p.trades > 0, dim: p.trades === 0 }}>
+                                    {p.trades > 0 ? `-${p.maxDrawdownPct.toFixed(1)}%` : '—'}
+                                  </td>
+                                  <td class="r dim">
+                                    {p.benchmarkMaxDrawdownPct !== null && Number.isFinite(p.benchmarkMaxDrawdownPct)
+                                      ? `-${p.benchmarkMaxDrawdownPct.toFixed(1)}%`
+                                      : '—'}
+                                  </td>
+                                  <td class="r">
+                                    {p.trades > 0 ? `${p.sharpe.toFixed(2)} / ${p.calmar.toFixed(1)}` : '—'}
+                                  </td>
+                                  <td class="r dim">{p.trades > 0 ? `-$${formatTurnover(p.totalCostsUsd)}` : '—'}</td>
+                                </tr>
+                              )}
+                            </For>
+                          </tbody>
+                        </table>
+                      </div>
+                    </Show>
+                  </div>
+                )}
               </Show>
 
               <EquityCurveSvg curve={rep().equityCurve} initialCapital={s().initialCapital} benchmarkCoin={s().benchmarkCoin} />
@@ -1994,6 +2254,154 @@ export default function WalletBacktestView(props: WalletBacktestViewProps) {
             </table>
           </div>
         </div>
+      </Show>
+
+      <Show when={shieldStatus()}>
+        {(sh) => (
+          <div class="wi-card">
+            <div class="wi-card-head" style={{ 'flex-wrap': 'wrap', gap: '6px' }}>
+              <span style={{ display: 'inline-flex', 'align-items': 'center', gap: '6px', 'flex-wrap': 'wrap' }}>
+                <strong>Shield Deterministic Guardrails</strong>
+                <span
+                  class="wi-badge"
+                  classList={{
+                    bear: sh().killed,
+                    bull: !sh().killed && sh().armed,
+                    warn: !sh().killed && !sh().armed,
+                  }}
+                  title={sh().armBlockReason ?? undefined}
+                >
+                  {sh().killed
+                    ? `KILLED · ${sh().killReason ?? 'engaged'}`
+                    : sh().armed
+                      ? `ARMED · ${sh().mode.toUpperCase()} (${sh().venue})`
+                      : sh().mode === 'off' || sh().mode === 'dry_run'
+                        ? `PAPER ONLY · ${sh().mode.toUpperCase()}`
+                        : `DISARMED · ${sh().mode.toUpperCase()}`}
+                </span>
+                <span class="dim num" style={{ 'font-size': '.61rem' }}>
+                  HWM DD -{sh().drawdown.currentDrawdownPct.toFixed(1)}%/-{sh().drawdown.maxDrawdownCapPct.toFixed(0)}% · Day{' '}
+                  {fmtMoney(sh().dailyRealizedPnlUsd)}/-${sh().caps.maxDailyLossUsd.toFixed(0)} · Blocked 24h: {sh().shieldBlockCount24h}
+                </span>
+              </span>
+              <span style={{ display: 'inline-flex', gap: '4px', 'flex-wrap': 'wrap' }}>
+                <button
+                  type="button"
+                  class="wi-btn xs"
+                  classList={{ on: shieldDrawer() === 'policy' }}
+                  aria-expanded={shieldDrawer() === 'policy'}
+                  onClick={() => void openPolicyView()}
+                >
+                  Plain-English Rules
+                </button>
+                <button
+                  type="button"
+                  class="wi-btn xs"
+                  classList={{ on: shieldDrawer() === 'stress' }}
+                  aria-expanded={shieldDrawer() === 'stress'}
+                  onClick={() => void runStressSuite(false)}
+                >
+                  7-Scenario Stress Test
+                </button>
+              </span>
+            </div>
+            <div style={{ padding: '4px 0', 'font-size': '.61rem' }} class="dim">
+              <strong>Permission Boundary:</strong> Manual approval required for strategy promotion, risk caps &amp; go-live · Autonomous 24/7
+              protection active for exchange-side SL, HWM drawdown kill, startup reconciliation &amp; Free-Fall entry pause.
+            </div>
+            <Show when={shieldDrawer() === 'policy'}>
+              <div style={{ 'padding-top': '4px' }}>
+                <Show when={policyResp()} fallback={<div class="wi-empty">{shieldBusy() ? 'Loading validated trading policy…' : 'Policy unavailable.'}</div>}>
+                  {(pol) => (
+                    <>
+                      <div class="wi-bar num" style={{ 'justify-content': 'space-between', 'margin-bottom': '4px', 'font-size': '.6rem' }}>
+                        <span class="dim">
+                          Source: <strong>{pol().source}</strong>
+                          <Show when={!pol().valid}>
+                            {' · '}
+                            <span class="bear">Warnings: {pol().warnings.join('; ')}</span>
+                          </Show>
+                        </span>
+                        <button type="button" class="wi-btn xs" onClick={closeShieldDrawer}>
+                          Close
+                        </button>
+                      </div>
+                      <pre
+                        class="num"
+                        style={{
+                          margin: 0,
+                          padding: '8px',
+                          'font-size': '.61rem',
+                          'line-height': '1.45',
+                          'white-space': 'pre-wrap',
+                          background: 'var(--surface-2)',
+                          border: '1px solid var(--border)',
+                          'border-radius': '6px',
+                          'max-height': '220px',
+                          'overflow-y': 'auto',
+                        }}
+                      >
+                        {pol().plainEnglish}
+                      </pre>
+                    </>
+                  )}
+                </Show>
+              </div>
+            </Show>
+            <Show when={shieldDrawer() === 'stress'}>
+              <div style={{ 'padding-top': '4px' }}>
+                <Show
+                  when={stressReport()}
+                  fallback={<div class="wi-empty">{shieldBusy() ? 'Running deterministic 7-scenario stress suite…' : 'Stress report unavailable.'}</div>}
+                >
+                  {(sr) => (
+                    <div style={{ 'overflow-x': 'auto' }}>
+                      <div class="wi-bar num" style={{ 'justify-content': 'space-between', 'margin-bottom': '6px', 'font-size': '.63rem' }}>
+                        <span class="wi-badge" classList={{ bull: sr().allPassed, bear: !sr().allPassed }}>
+                          {sr().allPassed ? 'ALL PASSED' : 'FAILURE DETECTED'} ({sr().passedCount}/{sr().totalCount})
+                        </span>
+                        <span style={{ display: 'inline-flex', gap: '4px' }}>
+                          <button type="button" class="wi-btn xs" disabled={shieldBusy()} onClick={() => void runStressSuite(true)}>
+                            {shieldBusy() ? 'Running…' : 'Re-run'}
+                          </button>
+                          <button type="button" class="wi-btn xs" onClick={closeShieldDrawer}>
+                            Close
+                          </button>
+                        </span>
+                      </div>
+                      <table class="wi-table num">
+                        <thead>
+                          <tr>
+                            <th>Scenario</th>
+                            <th>Result</th>
+                            <th>What Happened</th>
+                            <th>Verified Safeguard</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          <For each={sr().scenarios}>
+                            {(sc) => (
+                              <tr>
+                                <td style={{ 'font-weight': '600', 'white-space': 'normal', 'min-width': '130px' }}>{sc.name}</td>
+                                <td>
+                                  <span class="wi-badge" classList={{ bull: sc.passed, bear: !sc.passed }}>
+                                    {sc.passed ? 'PASS' : 'FAIL'}
+                                  </span>
+                                </td>
+                                <td class="dim" style={{ 'white-space': 'normal', 'min-width': '170px' }}>{sc.whatHappened}</td>
+                                <td style={{ 'white-space': 'normal', 'min-width': '170px' }}>{sc.safeguard}</td>
+                              </tr>
+                            )}
+                          </For>
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                </Show>
+              </div>
+            </Show>
+          </div>
+        )}
       </Show>
     </div>
   );

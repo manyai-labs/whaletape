@@ -1425,6 +1425,42 @@ pub fn mcp_tools_schema() -> Value {
                     "coin": { "type": "string", "description": "Base asset ticker such as BTC, ETH, SOL (default BTC)." }
                 }
             }
+        },
+        {
+            "name": "get_market_regime",
+            "description": "Get deterministic market regime classification (calm, ranging, nervous, free_fall) and active risk playbook (size multiplier, consensus filter, entry-pause status) for a coin or BTC/ETH/SOL basket. Zero LLM calls.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "coin": { "type": "string", "description": "Optional base coin (e.g. BTC, ETH, SOL). Omit for BTC/ETH/SOL basket summary." }
+                }
+            }
+        },
+        {
+            "name": "get_nightly_review",
+            "description": "Run the strictly read-only Night Shift post-trade diagnostic review over recent closed shadow trades: fee/slippage drag, HFT lag decay, stop-out clusters, worst coin, Shield blocks, and ready-to-review Markdown proposals (autoApplied=false).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "hours": { "type": "integer", "minimum": 1, "maximum": 720, "description": "Lookback window in hours (default 168)." }
+                }
+            }
+        },
+        {
+            "name": "get_shield_status",
+            "description": "Inspect Shield deterministic execution guardrails: live/dry-run mode, venue, startup reconciliation status, HWM drawdown vs cap, daily realized PnL, kill-switch status, permission boundary, and recent blocked order attempts (zero secrets).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {}
+            }
+        },
+        {
+            "name": "get_trading_policy",
+            "description": "Read the active schema-validated deterministic Trading Policy (risk caps, permission boundaries, regime playbooks, walk-forward quant exam gates) plus its plain-English rules summary.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {}
+            }
         }
     ])
 }
@@ -1662,7 +1698,14 @@ async fn call_mcp_tool(state: &AppState, headers: &HeaderMap, name: &str, args: 
             Ok((serde_json::to_string_pretty(&res).unwrap_or_default(), res))
         }
         "get_daily_report" => {
-            let text = crate::daily_report::build(state).await;
+            let is_admin = crate::decisions::require_strict_admin_auth(state, headers, "read global daily report").is_ok();
+            let text = if is_admin {
+                crate::daily_report::build(state).await
+            } else {
+                let own = crate::api::owner(headers)
+                    .map_err(|_| "strict admin token or x-tradoor-owner header required to read daily report".to_string())?;
+                crate::daily_report::build_for_owner(state, Some(&own)).await
+            };
             let res = json!({ "text": text, "now": now_ms() });
             Ok((text, res))
         }
@@ -1758,6 +1801,58 @@ async fn call_mcp_tool(state: &AppState, headers: &HeaderMap, name: &str, args: 
             let coin = parse_coin_arg(args, true)?.unwrap();
             let res = crate::whales::build_liquidity_map_for_state(state, &coin);
             Ok((serde_json::to_string_pretty(&res).unwrap_or_default(), res))
+        }
+        "get_market_regime" => {
+            let coin = parse_coin_arg(args, false)?;
+            let res = if let Some(c) = coin {
+                let a = state.market_regime.assess_coin(state, &c).await;
+                serde_json::to_value(a).map_err(|e| format!("serialize regime: {e}"))?
+            } else {
+                let (dom, coins) = state.market_regime.assess_majors(state).await;
+                json!({
+                    "dominantRegime": dom,
+                    "dominantLabel": dom.label(),
+                    "dominantPlaybook": state.trading_policy.policy.playbook_for(dom.as_str()),
+                    "coins": coins,
+                })
+            };
+            Ok((serde_json::to_string_pretty(&res).unwrap_or_default(), res))
+        }
+        "get_nightly_review" => {
+            let hours = args.get("hours").and_then(Value::as_i64).unwrap_or(168).clamp(1, 720);
+            let is_admin = crate::decisions::require_strict_admin_auth(state, headers, "read global nightly review").is_ok();
+            let owner_filter = if is_admin {
+                None
+            } else {
+                Some(
+                    crate::api::owner(headers)
+                        .map_err(|_| "strict admin token or x-tradoor-owner header required to read nightly review".to_string())?,
+                )
+            };
+            let report = crate::market_regime::build_nightly_review(state, owner_filter.as_deref(), hours).await;
+            let res = serde_json::to_value(&report).map_err(|e| format!("serialize nightly review: {e}"))?;
+            Ok((report.markdown, res))
+        }
+        "get_shield_status" => {
+            crate::decisions::require_strict_admin_auth(state, headers, "read live execution shield status")
+                .map_err(|e| e.1)?;
+            let res = state.live_exec.status_json();
+            Ok((serde_json::to_string_pretty(&res).unwrap_or_default(), res))
+        }
+        "get_trading_policy" => {
+            crate::decisions::require_strict_admin_auth(state, headers, "read trading policy")
+                .map_err(|e| e.1)?;
+            let loaded = &state.trading_policy;
+            let plain = crate::trading_policy::render_plain_english(&loaded.policy);
+            let res = json!({
+                "valid": loaded.validation_warnings.is_empty(),
+                "explicitPolicyFailed": loaded.explicit_policy_failed,
+                "source": loaded.source,
+                "warnings": loaded.validation_warnings,
+                "policy": loaded.policy,
+                "plainEnglish": plain,
+            });
+            Ok((plain, res))
         }
         other => Err(format!("unknown MCP tool: {other}")),
     }
@@ -1999,12 +2094,16 @@ mod tests {
     fn brief_markdown_and_mcp_tool_schema_are_well_formed() {
         let tools = mcp_tools_schema();
         let arr = tools.as_array().expect("tools schema array");
-        assert_eq!(arr.len(), 19);
+        assert_eq!(arr.len(), 23);
         for name in [
             "get_market_brief",
             "scan_confluence",
             "get_funding_and_liq_map",
             "get_liquidity_magnet_map",
+            "get_market_regime",
+            "get_nightly_review",
+            "get_shield_status",
+            "get_trading_policy",
             "get_smart_money_leaderboard",
             "get_smart_money_cohorts",
             "get_consensus_flips",

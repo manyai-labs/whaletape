@@ -25,17 +25,25 @@ import {
   setWalletChartOverlay,
   type WalletChartOverlay,
 } from '../lib/wallet-overlay';
+import { canonicalCoin } from '../lib/whale-coin';
 import { hlOrderTag } from '../lib/whale-detector';
 import {
   deleteWalletWatch,
   fetchConsensusFlips,
   fetchLiquidityMagnetMap,
+  fetchMarketRegime,
   fetchWalletWatches,
   resolveCoinMarket,
   saveWalletWatch,
   shortWallet,
 } from '../lib/whale-intel-api';
-import type { BacktestVenue, ConsensusFlipRecord, LiquidityMagnetMap, WalletWatchesState } from '../lib/whale-intel-types';
+import type {
+  BacktestVenue,
+  ConsensusFlipRecord,
+  LiquidityMagnetMap,
+  MarketRegimeSnapshot,
+  WalletWatchesState,
+} from '../lib/whale-intel-types';
 import {
   fetchConfluenceAlerts,
   fetchWhalePositions,
@@ -105,6 +113,7 @@ export default function IntelPanel(props: { panel: IntelPanelState }) {
   const [signalsSnap, setSignalsSnap] = createSignal<WhaleSignalsSnapshot | null>(null);
   const [liqMap, setLiqMap] = createSignal<LiquidityMagnetMap | null>(null);
   const [liqErr, setLiqErr] = createSignal<string | null>(null);
+  const [regimeSnap, setRegimeSnap] = createSignal<MarketRegimeSnapshot | null>(null);
   const [walletWatches, setWalletWatches] = createSignal<WalletWatchesState | null>(null);
   const [coinWatches, setCoinWatches] = createSignal<WhaleWatchesState | null>(null);
   const [recentAlerts, setRecentAlerts] = createSignal<ConfluenceAlertRecord[]>([]);
@@ -122,6 +131,7 @@ export default function IntelPanel(props: { panel: IntelPanelState }) {
 
   let disposed = false;
   let liqSeq = 0;
+  let regimeSeq = 0;
   let jumpSeq = 0;
   let jumpTimer: ReturnType<typeof setTimeout> | undefined;
   onCleanup(() => {
@@ -134,6 +144,39 @@ export default function IntelPanel(props: { panel: IntelPanelState }) {
   createEffect(() => {
     const held = holdWhaleCoin(market(), coin());
     onCleanup(() => held.release());
+  });
+
+  // Poll deterministic market regime (zero LLM calls) for current coin every 30s.
+  createEffect(() => {
+    const c = canonicalCoin(coin());
+    if (!c) return;
+    let alive = true;
+    setRegimeSnap((prev) => (prev?.coin === c ? prev : null));
+    const loadRegime = () => {
+      const seq = ++regimeSeq;
+      void fetchMarketRegime(c)
+        .then((r) => {
+          if (
+            alive &&
+            seq === regimeSeq &&
+            r &&
+            r.coin === c &&
+            r.playbook &&
+            typeof r.playbook.sizeMult === 'number' &&
+            Number.isFinite(r.playbook.sizeMult) &&
+            Array.isArray(r.reasons)
+          ) {
+            setRegimeSnap(r);
+          }
+        })
+        .catch(() => {});
+    };
+    loadRegime();
+    const timer = setInterval(loadRegime, 30_000);
+    onCleanup(() => {
+      alive = false;
+      clearInterval(timer);
+    });
   });
 
   // Poll Hyperliquid positions independently every 12s (decoupled from coin/tab switches).
@@ -486,6 +529,22 @@ export default function IntelPanel(props: { panel: IntelPanelState }) {
           <strong>{hlSnap()?.trackedWallets ?? 0}</strong>
           <span>(${formatTurnover(totalHlExposure())} exp)</span>
         </span>
+        <Show when={regimeSnap()}>
+          {(rg) => (
+            <span
+              class="wi-badge"
+              classList={{
+                bull: rg().regime === 'calm',
+                warn: rg().regime === 'nervous' || rg().regime === 'ranging',
+                bear: rg().regime === 'free_fall',
+              }}
+              title={`${rg().coin} Deterministic Regime: ${rg().label} (${Number.isFinite(rg().confidence) ? `${Math.round(rg().confidence * 100)}% conf` : 'live'}) · Playbook: ${rg().playbook.summary}${rg().reasons.length ? ` · ${rg().reasons.join('; ')}` : ''}`}
+            >
+              {rg().label} · {rg().playbook.sizeMult.toFixed(2)}×
+              {rg().playbook.blockNewEntries ? ' PAUSED' : ''}
+            </span>
+          )}
+        </Show>
         <Show when={whaleServerLive()}>
           <span class="wi-pulse-stat" style={{ color: 'var(--bull)' }}>● Live 7d</span>
         </Show>

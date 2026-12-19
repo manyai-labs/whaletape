@@ -127,7 +127,11 @@ impl Telegram {
                 { "command": "dex", "description": "Cross-DEX wallet positions & PnL (/dex gmx|lighter|drift <addr>)" },
                 { "command": "shadow", "description": "Live Forward Shadow baskets & graduation gates (/shadow [id])" },
                 { "command": "demote", "description": "Demote promoted shadow strategy to paper-only (/demote <id|all>)" },
-                { "command": "kill", "description": "Emergency kill switch for live execution (/kill [reason])" },
+                { "command": "regime", "description": "Deterministic market regime & playbook (/regime [COIN])" },
+                { "command": "shield", "description": "Shield risk caps, HWM drawdown & 24h blocked orders" },
+                { "command": "policy", "description": "Plain-English trading policy & permission boundaries" },
+                { "command": "review", "description": "Night Shift post-trade diagnostic review (read-only)" },
+                { "command": "kill", "description": "Emergency kill switch (/kill [flatten] [reason])" },
                 { "command": "eval", "description": "System-1 scorecard & bake-off (/eval, /eval test BTC, /eval mode)" },
                 { "command": "stats", "description": "Calibration scorecard (hit rate, Brier, MFE/MAE)" },
                 { "command": "paper", "description": "Shadow paper-trade R-multiple scorecard & open positions" },
@@ -638,9 +642,10 @@ async fn handle(telegram: &Arc<Telegram>, update: &Incoming) -> Option<String> {
         };
         let tg = telegram.clone();
         let chat_id = update.chat_id;
+        let is_private = update.private;
         tokio::spawn(async move {
             tg.send_typing(chat_id).await;
-            let reply = crate::whale_alerts::handle_telegram_chat(&app, chat_id, &owner, &prompt).await;
+            let reply = crate::whale_alerts::handle_telegram_chat(&app, chat_id, is_private, &owner, &prompt).await;
             tg.enqueue_text(chat_id, reply);
         });
         return None;

@@ -648,6 +648,140 @@ pub async fn handle_telegram_flips(state: &AppState, args: &str) -> String {
     lines.join("\n")
 }
 
+async fn handle_telegram_regime(state: &AppState, args: &str) -> String {
+    let raw = args.split_whitespace().next().unwrap_or("").trim().trim_start_matches('$');
+    if !raw.is_empty() {
+        let coin = crate::whale_hyperliquid::canonical_coin(raw);
+        if !valid_coin(&coin) {
+            return "Invalid coin symbol. Example: /regime BTC".to_string();
+        }
+        let a = state.market_regime.assess_coin(state, &coin).await;
+        let mut lines = vec![format!(
+            "🌡️ {} Regime: {} (conf {:.0}%)",
+            a.coin,
+            a.label,
+            a.confidence * 100.0
+        )];
+        lines.push(format!(
+            "Playbook: {:.2}x size · +{} consensus · SL <= {:.1}%{}",
+            a.playbook.size_mult,
+            a.playbook.extra_consensus,
+            a.playbook.max_stop_pct,
+            if a.playbook.block_new_entries { " · NEW ENTRIES PAUSED" } else { "" }
+        ));
+        for r in a.reasons.iter().take(4) {
+            lines.push(format!("• {r}"));
+        }
+        return lines.join("\n");
+    }
+    let (dom, list) = state.market_regime.assess_majors(state).await;
+    let pb = state.trading_policy.policy.playbook_for(dom.as_str());
+    let mut lines = vec![format!(
+        "🌡️ Market Regime Summary: {} ({:.2}x size{})",
+        dom.label(),
+        pb.size_mult,
+        if pb.block_new_entries { ", entries PAUSED" } else { "" }
+    )];
+    for a in &list {
+        let r1 = a.metrics.ret_1h_pct.map_or_else(|| "–".into(), |v| format!("{v:+.2}%"));
+        let atr = a.metrics.atr_15m_pct.map_or_else(|| "–".into(), |v| format!("{v:.2}%"));
+        lines.push(format!(
+            "• {}: {} · 1h {r1} · 15m ATR {atr} · {:.2}x",
+            a.coin, a.label, a.playbook.size_mult
+        ));
+    }
+    lines.push("Tip: /regime SOL for one coin, /policy for full rules.".into());
+    lines.join("\n")
+}
+
+fn handle_telegram_shield(state: &AppState) -> String {
+    let st = state.live_exec.status_json();
+    let mode = st["mode"].as_str().unwrap_or("off");
+    let venue = st["venue"].as_str().unwrap_or("binance");
+    let armed = st["armed"].as_bool().unwrap_or(false);
+    let killed = st["killed"].as_bool().unwrap_or(false);
+    let recon = st["startupReconciled"].as_bool().unwrap_or(false);
+    let day_pnl = st["dailyRealizedPnlUsd"].as_f64().unwrap_or(0.0);
+    let day_cap = st["caps"]["maxDailyLossUsd"].as_f64().unwrap_or(50.0);
+    let dd = st["drawdown"]["currentDrawdownPct"].as_f64().unwrap_or(0.0);
+    let dd_cap = st["drawdown"]["maxDrawdownCapPct"].as_f64().unwrap_or(15.0);
+    let blocks_24h = st["shieldBlockCount24h"].as_u64().unwrap_or(0);
+    let mut lines = vec![format!(
+        "🛡️ Shield Status ({mode} · {venue})",
+    )];
+    lines.push(format!(
+        "State: {} · Startup Reconcile: {}",
+        if killed {
+            format!("KILLED ({})", st["killReason"].as_str().unwrap_or("engaged"))
+        } else if armed {
+            "ARMED".into()
+        } else {
+            format!("BLOCKED ({})", st["armBlockReason"].as_str().unwrap_or("off"))
+        },
+        if recon { "OK" } else { "PENDING" }
+    ));
+    lines.push(format!(
+        "Risk Caps: max ${:.0}/order · ${:.0} total · Day {:+.2}/-${:.0} · HWM DD -{dd:.1}%/-{dd_cap:.0}%",
+        st["caps"]["maxOrderUsd"].as_f64().unwrap_or(100.0),
+        st["caps"]["maxTotalUsd"].as_f64().unwrap_or(300.0),
+        day_pnl,
+        day_cap,
+    ));
+    lines.push(format!("Blocked in last 24h: {blocks_24h}"));
+    if let Some(arr) = st["shieldBlocks"].as_array() {
+        for b in arr.iter().take(4) {
+            lines.push(format!(
+                "• [{}] {} {}: {}",
+                b["rule"].as_str().unwrap_or("guard"),
+                b["symbol"].as_str().unwrap_or("?"),
+                b["side"].as_str().unwrap_or(""),
+                b["detail"].as_str().unwrap_or("").chars().take(80).collect::<String>()
+            ));
+        }
+    }
+    lines.push("Manual approval: promote/caps/go-live · Auto 24/7: exchange SL + HWM/daily kill.".into());
+    lines.join("\n")
+}
+
+async fn handle_telegram_review(state: &AppState, owner: &str, args: &str) -> String {
+    let hours = args
+        .split_whitespace()
+        .find_map(|t| {
+            let low = t.to_ascii_lowercase();
+            if let Some(d) = low.strip_suffix('d').and_then(|s| s.parse::<i64>().ok()) {
+                Some((d * 24).clamp(1, 720))
+            } else if let Some(h) = low.strip_suffix('h').and_then(|s| s.parse::<i64>().ok()) {
+                Some(h.clamp(1, 720))
+            } else {
+                low.parse::<i64>().ok().map(|h| h.clamp(1, 720))
+            }
+        })
+        .unwrap_or(168);
+    let rep = crate::market_regime::build_nightly_review(state, Some(owner), hours).await;
+    let mut lines = vec![format!(
+        "🌙 Night Shift Review ({hours}h · read-only, auto_apply=false)"
+    )];
+    lines.push(format!(
+        "Trades: {} · Win {:.0}% · Net {:+.2} USD (costs -${:.2}) · Avg Hold {:.1}m · Shield blocks 24h: {}",
+        rep.trade_count,
+        rep.win_rate * 100.0,
+        rep.net_pnl_usd,
+        rep.total_fees_usd + rep.total_slippage_usd,
+        rep.avg_hold_min,
+        rep.shield_blocks_24h
+    ));
+    for (i, p) in rep.proposals.iter().take(4).enumerate() {
+        lines.push(format!(
+            "{}. [{}] {}\n   -> {}",
+            i + 1,
+            p.severity.to_ascii_uppercase(),
+            p.finding,
+            p.proposal
+        ));
+    }
+    lines.join("\n")
+}
+
 async fn scan_once(state: &AppState) -> anyhow::Result<()> {
     let mut coins: Vec<String> = state
         .whales
@@ -2507,8 +2641,27 @@ async fn handle_telegram_visual(state: &AppState, chat_id: i64, default_coin: &s
     caption
 }
 
+/// Operator allowlist for high-privilege Telegram commands (`/kill`, `/shield`, `/policy`).
+/// Parsed from `TRADOOR_ADMIN_TELEGRAM_CHAT_IDS` (comma-separated integer chat IDs); fails closed when unset.
+fn is_admin_telegram_chat(chat_id: i64) -> bool {
+    std::env::var("TRADOOR_ADMIN_TELEGRAM_CHAT_IDS")
+        .ok()
+        .map(|raw| {
+            raw.split(',')
+                .filter_map(|s| s.trim().parse::<i64>().ok())
+                .any(|id| id == chat_id)
+        })
+        .unwrap_or(false)
+}
+
 /// Handle an interactive message or slash command from a linked Telegram chat.
-pub async fn handle_telegram_chat(state: &AppState, chat_id: i64, owner: &str, raw_text: &str) -> String {
+pub async fn handle_telegram_chat(
+    state: &AppState,
+    chat_id: i64,
+    is_private: bool,
+    owner: &str,
+    raw_text: &str,
+) -> String {
     let text = raw_text.trim();
     if text.is_empty() {
         return telegram_help_text(state, state.confluence_alerts.tg_chat_snapshot(chat_id).provider);
@@ -2532,6 +2685,20 @@ pub async fn handle_telegram_chat(state: &AppState, chat_id: i64, owner: &str, r
             "/dex" => crate::whale_dex_intel::handle_telegram_dex(state, owner, args).await,
             "/shadow" | "/shadows" => crate::whale_wallet_shadow::handle_telegram_shadow(state, owner, args).await,
             "/demote" => crate::whale_wallet_shadow::handle_telegram_demote(state, owner, args).await,
+            "/regime" => handle_telegram_regime(state, args).await,
+            "/shield" => {
+                if !is_private || !is_admin_telegram_chat(chat_id) {
+                    return "🔒 /shield is restricted to private operator chats listed in TRADOOR_ADMIN_TELEGRAM_CHAT_IDS.".into();
+                }
+                handle_telegram_shield(state)
+            }
+            "/policy" | "/rules" => {
+                if !is_private || !is_admin_telegram_chat(chat_id) {
+                    return "🔒 /policy is restricted to private operator chats listed in TRADOOR_ADMIN_TELEGRAM_CHAT_IDS.".into();
+                }
+                crate::trading_policy::render_plain_english(&state.trading_policy.policy)
+            }
+            "/review" | "/nightshift" => handle_telegram_review(state, owner, args).await,
             "/eval" | "/decisions" | "/stats" => handle_telegram_eval(state, chat_id, &snap.last_coin, args).await,
             "/paper" | "/pnl" => handle_telegram_paper(state, args).await,
             "/mm" | "/marketmaker" => handle_telegram_mm(state, args).await,
@@ -2540,20 +2707,41 @@ pub async fn handle_telegram_chat(state: &AppState, chat_id: i64, owner: &str, r
             "/digest" | "/daily" => crate::daily_report::build_for_owner(state, Some(owner)).await,
             "/visual" | "/heatmap" => handle_telegram_visual(state, chat_id, &snap.last_coin, args).await,
             "/kill" | "/killswitch" => {
-                let reason = if args.trim().is_empty() {
+                if !is_private || !is_admin_telegram_chat(chat_id) {
+                    return "🔒 /kill is restricted to private operator chats listed in TRADOOR_ADMIN_TELEGRAM_CHAT_IDS (or call POST /api/live-exec/kill with your admin bearer token).".into();
+                }
+                let mut words = args.split_whitespace();
+                let first = words.next().unwrap_or("");
+                let flatten = first.eq_ignore_ascii_case("flatten");
+                let rest: String = if flatten {
+                    words.collect::<Vec<_>>().join(" ")
+                } else {
+                    args.trim().to_string()
+                };
+                let reason = if rest.is_empty() {
                     format!("telegram_chat_{chat_id}")
                 } else {
-                    format!("telegram: {}", args.trim())
+                    format!("telegram: {rest}")
                 };
                 let res = state.live_exec.engage_kill_switch(&reason);
                 let exec = state.live_exec.clone();
                 tokio::spawn(async move {
-                    exec.cancel_open_orders_best_effort().await;
+                    if flatten {
+                        exec.flatten_tracked_positions_best_effort().await;
+                        exec.cancel_open_orders_best_effort(false).await;
+                    } else {
+                        exec.cancel_open_orders_best_effort(true).await;
+                    }
                 });
                 format!(
-                    "🛑 Live Execution Kill Switch ENGAGED\nMode: {} · Reason: {}\nAll new live/testnet/dry-run orders halted; open order cancel dispatched.",
+                    "🛑 Live Execution Kill Switch ENGAGED\nMode: {} · Reason: {}\nAll new orders halted; {}.",
                     res["mode"].as_str().unwrap_or("off"),
                     res["reason"].as_str().unwrap_or(&reason),
+                    if flatten {
+                        "tracked positions flatten + full open-order cancel dispatched"
+                    } else {
+                        "non-stop entry orders cancelled (resting protective stops preserved; use /kill flatten to close tracked positions)"
+                    },
                 )
             }
             "/scan" => {

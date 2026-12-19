@@ -17,19 +17,19 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use axum::extract::State;
-use axum::http::HeaderMap;
+use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
 use ring::hmac;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tradoor_trade::hyperliquid::{self as hl_sign, MsgPack};
 
-use crate::api::{ApiResult, AppState};
-use crate::decisions::{require_operator_auth, require_strict_admin_auth};
+use crate::api::{ApiError, ApiResult, AppState};
+use crate::decisions::require_strict_admin_auth;
 use crate::paper_trades::PaperTradeRow;
 
 pub const LIVE_CONFIRM_PHRASE: &str = "I_ACCEPT_REAL_LOSSES";
@@ -45,10 +45,27 @@ const HL_CLOSE_SLIPPAGE_PCT: f64 = 0.025;
 const DEFAULT_MAX_ORDER_USD: f64 = 100.0;
 const DEFAULT_MAX_TOTAL_USD: f64 = 300.0;
 const DEFAULT_MAX_DAILY_LOSS_USD: f64 = 50.0;
+const DEFAULT_MAX_DRAWDOWN_PCT: f64 = 15.0;
+const DEFAULT_MAX_QUOTE_AGE_MS: i64 = 30_000;
 const MAX_STOP_DIST_PCT: f64 = 0.05;
 const MIN_STOP_DIST_PCT: f64 = 0.001;
 const DAY_MS: i64 = 86_400_000;
 const MAX_RECENT_ACTIONS: usize = 40;
+const MAX_SHIELD_BLOCKS: usize = 60;
+const MAX_IDEMPOTENCY_KEYS: usize = 4_096;
+
+static SHARED_LIVE_HTTP: OnceLock<reqwest::Client> = OnceLock::new();
+
+fn shared_http_client() -> reqwest::Client {
+    SHARED_LIVE_HTTP
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .timeout(Duration::from_secs(8))
+                .build()
+                .unwrap_or_else(|_| reqwest::Client::new())
+        })
+        .clone()
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -154,6 +171,14 @@ fn fmt_addr_20(addr: &[u8; 20]) -> String {
     s
 }
 
+/// Cryptographic 64-bit SHA-256 truncation for idempotent `clientOrderId` / Hyperliquid `cloid` derivation.
+pub fn deterministic_idempotency_hash(key: &str) -> u64 {
+    let digest = ring::digest::digest(&ring::digest::SHA256, key.as_bytes());
+    let mut buf = [0u8; 8];
+    buf.copy_from_slice(&digest.as_ref()[..8]);
+    u64::from_be_bytes(buf)
+}
+
 /// Deterministic 16-byte Hyperliquid `cloid` prefixed with Tradoor's `0x7d0a` tag.
 pub fn hl_cloid(seed: u64, is_stop: bool) -> String {
     let tag: u8 = if is_stop { 0x51 } else { 0x01 };
@@ -169,6 +194,21 @@ pub struct LiveExecConfig {
     pub max_order_usd: f64,
     pub max_total_usd: f64,
     pub max_daily_loss_usd: f64,
+    /// Peak-to-trough account drawdown % threshold that permanently engages kill switch (default 15%).
+    pub max_drawdown_pct: f64,
+    /// Minimum/maximum stop distance fraction from entry price (synced from TradingPolicy).
+    pub min_stop_dist_pct: f64,
+    pub max_stop_dist_pct: f64,
+    /// Optional starting equity anchor (`TRADOOR_LIVE_EQUITY_USD`) for HWM drawdown tracking.
+    pub initial_equity_usd: f64,
+    /// Maximum entry quote staleness before Shield blocks entry (default 30s).
+    pub max_quote_age_ms: i64,
+    /// Require startup position + protective-stop reconciliation before live/testnet entries.
+    pub require_startup_reconcile: bool,
+    /// Block new entries during `free_fall` regime while permitting protective stops/closes.
+    pub block_entries_in_free_fall: bool,
+    /// Fail-closed flag set when an explicit `TRADOOR_POLICY_FILE` failed to read or validate.
+    pub explicit_policy_failed: bool,
     pub api_key: String,
     pub api_secret: String,
     /// Optional Hyperliquid agent private key (`TRADOOR_LIVE_HL_PRIVATE_KEY`, 64 hex chars; never logged).
@@ -188,6 +228,13 @@ impl std::fmt::Debug for LiveExecConfig {
             .field("max_order_usd", &self.max_order_usd)
             .field("max_total_usd", &self.max_total_usd)
             .field("max_daily_loss_usd", &self.max_daily_loss_usd)
+            .field("max_drawdown_pct", &self.max_drawdown_pct)
+            .field("min_stop_dist_pct", &self.min_stop_dist_pct)
+            .field("max_stop_dist_pct", &self.max_stop_dist_pct)
+            .field("max_quote_age_ms", &self.max_quote_age_ms)
+            .field("require_startup_reconcile", &self.require_startup_reconcile)
+            .field("block_entries_in_free_fall", &self.block_entries_in_free_fall)
+            .field("explicit_policy_failed", &self.explicit_policy_failed)
             .field("api_key", &if self.api_key.is_empty() { "<empty>" } else { "<redacted>" })
             .field("api_secret", &if self.api_secret.is_empty() { "<empty>" } else { "<redacted>" })
             .field("hl_private_key", &if self.hl_private_key.is_empty() { "<empty>" } else { "<redacted>" })
@@ -207,6 +254,14 @@ impl Default for LiveExecConfig {
             max_order_usd: DEFAULT_MAX_ORDER_USD,
             max_total_usd: DEFAULT_MAX_TOTAL_USD,
             max_daily_loss_usd: DEFAULT_MAX_DAILY_LOSS_USD,
+            max_drawdown_pct: DEFAULT_MAX_DRAWDOWN_PCT,
+            min_stop_dist_pct: MIN_STOP_DIST_PCT,
+            max_stop_dist_pct: MAX_STOP_DIST_PCT,
+            initial_equity_usd: 0.0,
+            max_quote_age_ms: DEFAULT_MAX_QUOTE_AGE_MS,
+            require_startup_reconcile: true,
+            block_entries_in_free_fall: true,
+            explicit_policy_failed: false,
             api_key: String::new(),
             api_secret: String::new(),
             hl_private_key: String::new(),
@@ -218,6 +273,19 @@ impl Default for LiveExecConfig {
 
 impl LiveExecConfig {
     pub fn from_env() -> Self {
+        let loaded = crate::trading_policy::LoadedTradingPolicy {
+            policy: crate::trading_policy::TradingPolicy::default(),
+            source: "defaults".into(),
+            validation_warnings: Vec::new(),
+            explicit_policy_failed: false,
+        };
+        Self::from_env_with_policy(&loaded)
+    }
+
+    /// Single-source-of-truth constructor: inherits all clamped risk caps directly from the validated
+    /// `LoadedTradingPolicy` (which already merged `TRADOOR_LIVE_*` overrides under schema bounds).
+    pub fn from_env_with_policy(loaded: &crate::trading_policy::LoadedTradingPolicy) -> Self {
+        let policy = &loaded.policy;
         let mode = std::env::var("TRADOOR_LIVE_EXEC")
             .ok()
             .map(|v| ExecMode::parse(&v))
@@ -233,16 +301,11 @@ impl LiveExecConfig {
             .map(|s| s.trim().to_ascii_lowercase())
             .filter(|s| !s.is_empty())
             .collect();
-        let env_f64 = |k: &str, def: f64| -> f64 {
-            std::env::var(k)
-                .ok()
-                .and_then(|s| s.trim().parse::<f64>().ok())
-                .filter(|v| v.is_finite() && *v > 0.0)
-                .unwrap_or(def)
-        };
-        let max_order_usd = env_f64("TRADOOR_LIVE_MAX_ORDER_USD", DEFAULT_MAX_ORDER_USD);
-        let max_total_usd = env_f64("TRADOOR_LIVE_MAX_TOTAL_USD", DEFAULT_MAX_TOTAL_USD).max(max_order_usd);
-        let max_daily_loss_usd = env_f64("TRADOOR_LIVE_MAX_DAILY_LOSS_USD", DEFAULT_MAX_DAILY_LOSS_USD);
+        let initial_equity_usd = std::env::var("TRADOOR_LIVE_EQUITY_USD")
+            .ok()
+            .and_then(|s| s.trim().parse::<f64>().ok())
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(0.0);
         let api_key = std::env::var("TRADOOR_LIVE_BINANCE_KEY")
             .ok()
             .filter(|s| !s.trim().is_empty())
@@ -274,9 +337,17 @@ impl LiveExecConfig {
             venue,
             confirm,
             allowlist,
-            max_order_usd,
-            max_total_usd,
-            max_daily_loss_usd,
+            max_order_usd: policy.risk.max_order_usd,
+            max_total_usd: policy.risk.max_total_usd.max(policy.risk.max_order_usd),
+            max_daily_loss_usd: policy.risk.max_daily_loss_usd,
+            max_drawdown_pct: policy.risk.max_drawdown_pct,
+            min_stop_dist_pct: (policy.risk.min_stop_dist_pct / 100.0).clamp(0.0005, 0.02),
+            max_stop_dist_pct: (policy.risk.max_stop_dist_pct / 100.0).clamp(0.005, 0.10),
+            initial_equity_usd,
+            max_quote_age_ms: policy.risk.max_quote_age_ms,
+            require_startup_reconcile: policy.risk.require_startup_reconcile,
+            block_entries_in_free_fall: policy.risk.block_entries_in_free_fall,
+            explicit_policy_failed: loaded.explicit_policy_failed,
             api_key,
             api_secret,
             hl_private_key,
@@ -326,14 +397,18 @@ impl LiveExecConfig {
                 }
             }
             ExecMode::Testnet => {
-                if self.allowlist.is_empty() {
+                if self.explicit_policy_failed {
+                    Some("explicit TRADOOR_POLICY_FILE failed to load or validate (fail-closed)")
+                } else if self.allowlist.is_empty() {
                     Some("TRADOOR_LIVE_STRATEGIES allowlist is empty")
                 } else {
                     creds_err
                 }
             }
             ExecMode::Live => {
-                if self.confirm.trim() != LIVE_CONFIRM_PHRASE {
+                if self.explicit_policy_failed {
+                    Some("explicit TRADOOR_POLICY_FILE failed to load or validate (fail-closed)")
+                } else if self.confirm.trim() != LIVE_CONFIRM_PHRASE {
                     Some("TRADOOR_LIVE_CONFIRM must equal I_ACCEPT_REAL_LOSSES")
                 } else if self.allowlist.is_empty() {
                     Some("TRADOOR_LIVE_STRATEGIES allowlist is empty")
@@ -356,6 +431,58 @@ pub struct SignalOrderRequest {
     pub paper_trade_id: Option<i64>,
     /// Optional per-strategy notional ceiling (always clamped to `<= max_order_usd`).
     pub max_notional_override_usd: Option<f64>,
+    /// Optional timestamp (UTC ms) of the quote used to price this signal; stale quotes are blocked.
+    pub quote_ts_ms: Option<i64>,
+    /// Optional explicit idempotency key; defaults deterministically from `(source, paper_trade_id)`.
+    pub idempotency_key: Option<String>,
+    /// Optional deterministic market regime label (`calm` | `ranging` | `nervous` | `free_fall`).
+    pub regime: Option<String>,
+}
+
+impl SignalOrderRequest {
+    /// Stable idempotency key for duplicate-order suppression & deterministic `clientOrderId`.
+    pub fn effective_idempotency_key(&self) -> Option<String> {
+        if let Some(k) = self.idempotency_key.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            return Some(k.to_string());
+        }
+        self.paper_trade_id.map(|id| {
+            format!(
+                "{}:{}:{}:{}",
+                self.source.trim().to_ascii_lowercase(),
+                self.coin.trim().to_ascii_uppercase(),
+                self.side.trim().to_ascii_lowercase(),
+                id
+            )
+        })
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShieldBlockRecord {
+    pub at: i64,
+    pub rule: String,
+    pub source: String,
+    pub symbol: String,
+    pub side: String,
+    pub notional_usd: f64,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OpenOrderSnapshot {
+    pub symbol: String,
+    /// `"BUY"` or `"SELL"`
+    pub side: String,
+    pub reduce_only: bool,
+    pub is_stop: bool,
+    #[serde(default)]
+    pub quantity: f64,
+    #[serde(default)]
+    pub close_position: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_order_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -428,6 +555,9 @@ pub struct PositionSnapshot {
     pub symbol: String,
     /// Signed USD notional (`>0` long, `<0` short).
     pub signed_notional_usd: f64,
+    /// Optional absolute base-asset quantity (used to verify protective stop quantity coverage).
+    #[serde(default)]
+    pub quantity: f64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -533,6 +663,25 @@ pub fn build_entry_and_stop_orders_for_venue(
     now_ms: i64,
     venue: ExecVenue,
 ) -> Result<OrderPlan, String> {
+    build_entry_and_stop_orders_with_bounds(
+        req,
+        max_order_usd,
+        now_ms,
+        venue,
+        MIN_STOP_DIST_PCT,
+        MAX_STOP_DIST_PCT,
+    )
+}
+
+/// Venue- and policy-aware order planner honoring explicit `min_stop_dist_pct..=max_stop_dist_pct`.
+pub fn build_entry_and_stop_orders_with_bounds(
+    req: &SignalOrderRequest,
+    max_order_usd: f64,
+    now_ms: i64,
+    venue: ExecVenue,
+    min_stop_dist_pct: f64,
+    max_stop_dist_pct: f64,
+) -> Result<OrderPlan, String> {
     if !req.entry_price.is_finite() || req.entry_price <= 0.0 {
         return Err("invalid entry_price".into());
     }
@@ -551,12 +700,12 @@ pub fn build_entry_and_stop_orders_for_venue(
         return Err("stop_price is on wrong side of entry_price".into());
     }
     let dist_pct = (req.entry_price - req.stop_price).abs() / req.entry_price;
-    if !(MIN_STOP_DIST_PCT - 1e-9..=MAX_STOP_DIST_PCT + 1e-9).contains(&dist_pct) {
+    if !(min_stop_dist_pct - 1e-9..=max_stop_dist_pct + 1e-9).contains(&dist_pct) {
         return Err(format!(
-            "stop distance {:.2}% outside safe bounds ({:.1}%..{:.1}%)",
+            "stop distance {:.2}% outside safe bounds ({:.2}%..{:.2}%)",
             dist_pct * 100.0,
-            MIN_STOP_DIST_PCT * 100.0,
-            MAX_STOP_DIST_PCT * 100.0,
+            min_stop_dist_pct * 100.0,
+            max_stop_dist_pct * 100.0,
         ));
     }
     let effective_cap = req
@@ -586,7 +735,19 @@ pub fn build_entry_and_stop_orders_for_venue(
     }
     let eff_notional = raw_qty * req.entry_price;
     let pdec = price_decimals(req.stop_price);
-    let tag = req.paper_trade_id.unwrap_or(now_ms % 1_000_000);
+    let (client_order_id, stop_client_order_id) = if let Some(idem) = req.effective_idempotency_key() {
+        let h = deterministic_idempotency_hash(&idem);
+        match venue {
+            ExecVenue::Binance => (format!("wt_e_{h:016x}"), format!("wt_s_{h:016x}")),
+            ExecVenue::Hyperliquid => (hl_cloid(h, false), hl_cloid(h, true)),
+        }
+    } else {
+        let seed = (now_ms.max(0) as u64) ^ deterministic_idempotency_hash(&format!("{}:{}:{}", req.source, symbol, entry_side));
+        match venue {
+            ExecVenue::Binance => (format!("wt_e_{seed:016x}"), format!("wt_s_{seed:016x}")),
+            ExecVenue::Hyperliquid => (hl_cloid(seed, false), hl_cloid(seed, true)),
+        }
+    };
     Ok(OrderPlan {
         symbol,
         entry_side,
@@ -594,9 +755,55 @@ pub fn build_entry_and_stop_orders_for_venue(
         quantity: format!("{raw_qty:.qdec$}"),
         stop_price: format!("{:.pdec$}", req.stop_price),
         notional_usd: eff_notional,
-        client_order_id: format!("wt_e_{tag}_{}", now_ms % 100_000),
-        stop_client_order_id: format!("wt_s_{tag}_{}", now_ms % 100_000),
+        client_order_id,
+        stop_client_order_id,
     })
+}
+
+/// Verifies every non-trivial open exchange position (`|notional| > $5`) has resting opposite-side
+/// reduce-only protective stop coverage (`close_position == true` OR summed stop qty `>= 95%` of position qty).
+pub fn reconcile_protective_stops(
+    exchange_positions: &[PositionSnapshot],
+    exchange_open_orders: &[OpenOrderSnapshot],
+) -> Vec<String> {
+    let mut missing = Vec::new();
+    for pos in exchange_positions {
+        if pos.signed_notional_usd.abs() <= 5.0 {
+            continue;
+        }
+        let needed_side = if pos.signed_notional_usd > 0.0 { "SELL" } else { "BUY" };
+        let sym_up = pos.symbol.to_ascii_uppercase();
+        let matching: Vec<&OpenOrderSnapshot> = exchange_open_orders
+            .iter()
+            .filter(|o| {
+                o.symbol.eq_ignore_ascii_case(&sym_up)
+                    && o.reduce_only
+                    && o.is_stop
+                    && o.side.eq_ignore_ascii_case(needed_side)
+            })
+            .collect();
+        if matching.is_empty() {
+            missing.push(format!(
+                "{sym_up}: open exchange position ${:+.2} has NO resting reduce-only {needed_side} stop order",
+                pos.signed_notional_usd
+            ));
+            continue;
+        }
+        let has_close_all = matching.iter().any(|o| o.close_position);
+        if !has_close_all && pos.quantity.is_finite() && pos.quantity > 0.0 {
+            let stop_qty: f64 = matching
+                .iter()
+                .map(|o| if o.quantity.is_finite() { o.quantity.max(0.0) } else { 0.0 })
+                .sum();
+            if stop_qty < pos.quantity * 0.95 {
+                missing.push(format!(
+                    "{sym_up}: protective {needed_side} stop qty {stop_qty:.6} covers <95% of open qty {:.6}",
+                    pos.quantity
+                ));
+            }
+        }
+    }
+    missing
 }
 
 /// Compares expected local open positions against exchange positions.
@@ -658,8 +865,15 @@ struct LiveExecRuntime {
     kill_reason: Option<String>,
     day_bucket: i64,
     daily_realized_pnl_usd: f64,
+    peak_equity_usd: f64,
+    current_equity_usd: f64,
+    max_drawdown_pct_seen: f64,
+    equity_synced_from_exchange: bool,
     tracked_positions: HashMap<String, f64>,
     recent_actions: VecDeque<ExecActionRecord>,
+    shield_blocks: VecDeque<ShieldBlockRecord>,
+    seen_idempotency_order: VecDeque<String>,
+    seen_idempotency_set: HashSet<String>,
     last_reconcile: Option<ReconcileReport>,
 }
 
@@ -669,6 +883,7 @@ pub struct LiveExecutor {
     cfg: LiveExecConfig,
     killed: AtomicBool,
     killed_at: AtomicI64,
+    startup_reconciled: AtomicBool,
     hl_nonce: AtomicU64,
     hl_meta: tokio::sync::RwLock<HlMetaCache>,
     submit_lock: tokio::sync::Mutex<()>,
@@ -677,12 +892,23 @@ pub struct LiveExecutor {
 }
 
 impl LiveExecutor {
+    #[allow(dead_code)]
     pub fn from_env() -> Arc<Self> {
         Self::new(LiveExecConfig::from_env())
     }
 
+    pub fn from_env_with_policy(loaded: &crate::trading_policy::LoadedTradingPolicy) -> Arc<Self> {
+        Self::new(LiveExecConfig::from_env_with_policy(loaded))
+    }
+
     pub fn new(cfg: LiveExecConfig) -> Arc<Self> {
         let now = now_ms();
+        let needs_startup_recon = matches!(cfg.mode, ExecMode::Testnet | ExecMode::Live) && cfg.require_startup_reconcile;
+        let init_eq = if cfg.initial_equity_usd.is_finite() && cfg.initial_equity_usd > 0.0 {
+            cfg.initial_equity_usd
+        } else {
+            0.0
+        };
         if cfg.mode != ExecMode::Off {
             if let Some(reason) = cfg.arm_block_reason() {
                 tracing::warn!(mode = cfg.mode.as_str(), venue = cfg.venue.as_str(), reason, "live_exec configured but NOT armed");
@@ -693,19 +919,19 @@ impl LiveExecutor {
                     max_order_usd = cfg.max_order_usd,
                     max_total_usd = cfg.max_total_usd,
                     max_daily_loss_usd = cfg.max_daily_loss_usd,
+                    max_drawdown_pct = cfg.max_drawdown_pct,
+                    require_startup_reconcile = needs_startup_recon,
                     strategies = ?cfg.allowlist,
                     "live_exec ARMED"
                 );
             }
         }
-        let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(8))
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+        let http = shared_http_client();
         Arc::new(Self {
             cfg,
             killed: AtomicBool::new(false),
             killed_at: AtomicI64::new(0),
+            startup_reconciled: AtomicBool::new(!needs_startup_recon),
             hl_nonce: AtomicU64::new(now.max(0) as u64),
             hl_meta: tokio::sync::RwLock::new((0, HashMap::new())),
             submit_lock: tokio::sync::Mutex::new(()),
@@ -713,12 +939,36 @@ impl LiveExecutor {
                 kill_reason: None,
                 day_bucket: now.div_euclid(DAY_MS),
                 daily_realized_pnl_usd: 0.0,
+                peak_equity_usd: init_eq,
+                current_equity_usd: init_eq,
+                max_drawdown_pct_seen: 0.0,
+                equity_synced_from_exchange: false,
                 tracked_positions: HashMap::new(),
                 recent_actions: VecDeque::new(),
+                shield_blocks: VecDeque::new(),
+                seen_idempotency_order: VecDeque::new(),
+                seen_idempotency_set: HashSet::new(),
                 last_reconcile: None,
             }),
             http,
         })
+    }
+
+    pub fn is_startup_reconciled(&self) -> bool {
+        self.startup_reconciled.load(Ordering::SeqCst)
+    }
+
+    pub fn shield_blocks_since(&self, since_ms: i64) -> Vec<ShieldBlockRecord> {
+        self.rt
+            .lock()
+            .map(|rt| {
+                rt.shield_blocks
+                    .iter()
+                    .filter(|b| b.at >= since_ms)
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     pub fn venue(&self) -> ExecVenue {
@@ -992,12 +1242,47 @@ impl LiveExecutor {
         })
     }
 
-    /// Records realized PnL for the current UTC day and auto-kills if the daily loss ceiling is hit.
+    /// Updates high-water-mark equity from authoritative exchange account balance and permanently
+    /// engages the kill switch if peak-to-trough drawdown meets or exceeds `max_drawdown_pct`.
+    pub fn sync_account_equity(&self, equity_usd: f64, _now: i64) -> bool {
+        if !equity_usd.is_finite() || equity_usd < 0.0 {
+            return false;
+        }
+        let breached = {
+            let Ok(mut rt) = self.rt.lock() else { return false };
+            rt.equity_synced_from_exchange = true;
+            if rt.peak_equity_usd <= 0.0 {
+                if equity_usd > 0.0 {
+                    rt.peak_equity_usd = equity_usd;
+                    rt.current_equity_usd = equity_usd;
+                }
+                false
+            } else {
+                if equity_usd > rt.peak_equity_usd {
+                    rt.peak_equity_usd = equity_usd;
+                }
+                rt.current_equity_usd = equity_usd;
+                let dd_pct = (((rt.peak_equity_usd - equity_usd).max(0.0)) / rt.peak_equity_usd) * 100.0;
+                if dd_pct > rt.max_drawdown_pct_seen {
+                    rt.max_drawdown_pct_seen = dd_pct;
+                }
+                dd_pct >= self.cfg.max_drawdown_pct
+            }
+        };
+        if breached {
+            let _ = self.engage_kill_switch("max_drawdown_hwm_killed");
+        }
+        breached
+    }
+
+    /// Records realized PnL for the current UTC day (for DryRun/simulated accounting).
+    /// When exchange account equity is live-synced (`equity_synced_from_exchange`), HWM equity is
+    /// strictly owned by `sync_account_equity` so realized PnL is NEVER double-counted into equity.
     pub fn note_realized_pnl(&self, delta_usd: f64, now: i64) -> bool {
         if !delta_usd.is_finite() {
             return false;
         }
-        let breached = {
+        let (daily_breached, hwm_breached) = {
             let Ok(mut rt) = self.rt.lock() else { return false };
             let day = now.div_euclid(DAY_MS);
             if rt.day_bucket != day {
@@ -1005,16 +1290,43 @@ impl LiveExecutor {
                 rt.daily_realized_pnl_usd = 0.0;
             }
             rt.daily_realized_pnl_usd += delta_usd;
-            rt.daily_realized_pnl_usd <= -self.cfg.max_daily_loss_usd
+            let daily_hit = rt.daily_realized_pnl_usd <= -self.cfg.max_daily_loss_usd;
+            let mut hwm_hit = false;
+            if !rt.equity_synced_from_exchange && rt.peak_equity_usd > 0.0 {
+                let next_eq = (rt.current_equity_usd + delta_usd).max(0.0);
+                if next_eq > rt.peak_equity_usd {
+                    rt.peak_equity_usd = next_eq;
+                }
+                rt.current_equity_usd = next_eq;
+                let dd_pct = (((rt.peak_equity_usd - next_eq).max(0.0)) / rt.peak_equity_usd) * 100.0;
+                if dd_pct > rt.max_drawdown_pct_seen {
+                    rt.max_drawdown_pct_seen = dd_pct;
+                }
+                hwm_hit = dd_pct >= self.cfg.max_drawdown_pct;
+            }
+            (daily_hit, hwm_hit)
         };
-        if breached {
+        if hwm_breached {
+            let _ = self.engage_kill_switch("max_drawdown_hwm_killed");
+        } else if daily_breached {
             let _ = self.engage_kill_switch("daily_loss_cap_reached");
         }
-        breached
+        daily_breached || hwm_breached
     }
 
     /// Runs position reconciliation against an exchange snapshot and auto-kills on mismatch.
     pub fn apply_reconcile_snapshot(&self, exchange: &[PositionSnapshot], now: i64) -> ReconcileReport {
+        self.apply_reconcile_with_stops(exchange, None, now)
+    }
+
+    /// Reconciles local tracked positions AND (when provided) verifies every open exchange position
+    /// has a resting reduce-only protective stop order. Marks startup reconciliation complete when clean.
+    pub fn apply_reconcile_with_stops(
+        &self,
+        exchange: &[PositionSnapshot],
+        open_orders: Option<&[OpenOrderSnapshot]>,
+        now: i64,
+    ) -> ReconcileReport {
         let expected: Vec<PositionSnapshot> = self
             .rt
             .lock()
@@ -1024,15 +1336,27 @@ impl LiveExecutor {
                     .map(|(sym, &usd)| PositionSnapshot {
                         symbol: sym.clone(),
                         signed_notional_usd: usd,
+                        quantity: 0.0,
                     })
                     .collect()
             })
             .unwrap_or_default();
-        let report = reconcile_positions(&expected, exchange, now);
+        let mut report = reconcile_positions(&expected, exchange, now);
+        if let Some(orders) = open_orders {
+            let stop_gaps = reconcile_protective_stops(exchange, orders);
+            if !stop_gaps.is_empty() {
+                report.mismatches.extend(stop_gaps);
+                report.ok = false;
+            }
+        }
         if let Ok(mut rt) = self.rt.lock() {
             rt.last_reconcile = Some(report.clone());
         }
-        if !report.ok {
+        if report.ok {
+            if open_orders.is_some() || !self.cfg.require_startup_reconcile || !matches!(self.cfg.mode, ExecMode::Testnet | ExecMode::Live) {
+                self.startup_reconciled.store(true, Ordering::SeqCst);
+            }
+        } else {
             let _ = self.engage_kill_switch(&format!(
                 "position_reconcile_mismatch: {}",
                 report.mismatches.join("; ")
@@ -1052,8 +1376,28 @@ impl LiveExecutor {
             risk_mult: pt.risk_mult,
             paper_trade_id: Some(pt.id),
             max_notional_override_usd: None,
+            quote_ts_ms: Some(pt.opened_at),
+            idempotency_key: Some(format!("paper:{}:{}", pt.source, pt.id)),
+            regime: None,
         };
         self.submit_signal(&req).await
+    }
+
+    fn record_shield_block(&self, rule: &str, rec: &ExecActionRecord) {
+        if let Ok(mut rt) = self.rt.lock() {
+            push_shield_block(
+                &mut rt,
+                ShieldBlockRecord {
+                    at: rec.at,
+                    rule: rule.to_string(),
+                    source: rec.source.clone(),
+                    symbol: rec.symbol.clone(),
+                    side: rec.side.clone(),
+                    notional_usd: rec.notional_usd,
+                    detail: rec.detail.clone(),
+                },
+            );
+        }
     }
 
     pub async fn submit_signal(&self, req: &SignalOrderRequest) -> ExecActionRecord {
@@ -1081,6 +1425,7 @@ impl LiveExecutor {
                 "kill switch is engaged".into(),
             );
             self.record_action(rec.clone());
+            self.record_shield_block("kill_switch_engaged", &rec);
             return rec;
         }
         if let Some(reason) = self.cfg.arm_block_reason() {
@@ -1094,6 +1439,7 @@ impl LiveExecutor {
                 reason.into(),
             );
             self.record_action(rec.clone());
+            self.record_shield_block("not_armed", &rec);
             return rec;
         }
         if !self.cfg.allowlist.contains(&req.source.trim().to_ascii_lowercase()) {
@@ -1107,10 +1453,91 @@ impl LiveExecutor {
                 format!("strategy '{}' not in TRADOOR_LIVE_STRATEGIES", req.source),
             );
             self.record_action(rec.clone());
+            self.record_shield_block("strategy_not_allowlisted", &rec);
             return rec;
         }
+        // Autonomous 24/7 startup reconciliation gate: never open live entries before exchange state is reconciled.
+        if matches!(self.cfg.mode, ExecMode::Testnet | ExecMode::Live)
+            && self.cfg.require_startup_reconcile
+            && !self.is_startup_reconciled()
+        {
+            let rec = ExecActionRecord::simple(
+                now,
+                ExecOutcomeKind::Blocked,
+                req.source.clone(),
+                sym,
+                req.side.clone(),
+                0.0,
+                "awaiting startup exchange position & protective-stop reconciliation".into(),
+            );
+            self.record_action(rec.clone());
+            self.record_shield_block("awaiting_startup_reconcile", &rec);
+            return rec;
+        }
+        // Autonomous 24/7 Free-Fall regime pause: blocks new entries (protective closes remain allowed).
+        if self.cfg.block_entries_in_free_fall
+            && req
+                .regime
+                .as_deref()
+                .is_some_and(|r| r.trim().eq_ignore_ascii_case("free_fall"))
+        {
+            let rec = ExecActionRecord::simple(
+                now,
+                ExecOutcomeKind::Blocked,
+                req.source.clone(),
+                sym,
+                req.side.clone(),
+                0.0,
+                "new entry paused by Shield during FREE FALL market regime".into(),
+            );
+            self.record_action(rec.clone());
+            self.record_shield_block("regime_free_fall_pause", &rec);
+            return rec;
+        }
+        // Stale price feed guard: refuse entries priced off outdated ticks (and require quote_ts_ms in Testnet/Live).
+        if matches!(self.cfg.mode, ExecMode::Testnet | ExecMode::Live) && req.quote_ts_ms.is_none() {
+            let rec = ExecActionRecord::simple(
+                now,
+                ExecOutcomeKind::Blocked,
+                req.source.clone(),
+                sym,
+                req.side.clone(),
+                0.0,
+                "missing quote_ts_ms timestamp for live/testnet entry".into(),
+            );
+            self.record_action(rec.clone());
+            self.record_shield_block("missing_quote_timestamp", &rec);
+            return rec;
+        }
+        if let Some(qts) = req.quote_ts_ms {
+            let age_ms = now.saturating_sub(qts);
+            if age_ms > self.cfg.max_quote_age_ms || qts > now + 15_000 {
+                let rec = ExecActionRecord::simple(
+                    now,
+                    ExecOutcomeKind::Blocked,
+                    req.source.clone(),
+                    sym,
+                    req.side.clone(),
+                    0.0,
+                    format!(
+                        "stale price feed rejected (quote age {}ms > max {}ms)",
+                        age_ms, self.cfg.max_quote_age_ms
+                    ),
+                );
+                self.record_action(rec.clone());
+                self.record_shield_block("stale_price_feed", &rec);
+                return rec;
+            }
+        }
 
-        let mut plan = match build_entry_and_stop_orders_for_venue(req, self.cfg.max_order_usd, now, self.cfg.venue) {
+        let mut plan = match build_entry_and_stop_orders_with_bounds(
+            req,
+            self.cfg.max_order_usd,
+            now,
+            self.cfg.venue,
+            self.cfg.min_stop_dist_pct,
+            self.cfg.max_stop_dist_pct,
+        ) {
             Ok(p) => p,
             Err(reason) => {
                 let rec = ExecActionRecord::simple(
@@ -1123,17 +1550,30 @@ impl LiveExecutor {
                     reason,
                 );
                 self.record_action(rec.clone());
+                self.record_shield_block("order_plan_invalid", &rec);
                 return rec;
             }
         };
-        if self.cfg.venue == ExecVenue::Hyperliquid {
-            plan.symbol = sym.clone();
+        let idem_key = req.effective_idempotency_key();
+        if idem_key.is_none() {
+            // Monotonic sequence avoids same-millisecond clientOrderId collisions on both Binance & Hyperliquid.
             let seed = self.hl_next_nonce();
-            plan.client_order_id = hl_cloid(seed, false);
-            plan.stop_client_order_id = hl_cloid(seed, true);
+            match self.cfg.venue {
+                ExecVenue::Binance => {
+                    plan.client_order_id = format!("wt_e_{seed:016x}");
+                    plan.stop_client_order_id = format!("wt_s_{seed:016x}");
+                }
+                ExecVenue::Hyperliquid => {
+                    plan.symbol = sym.clone();
+                    plan.client_order_id = hl_cloid(seed, false);
+                    plan.stop_client_order_id = hl_cloid(seed, true);
+                }
+            }
+        } else if self.cfg.venue == ExecVenue::Hyperliquid {
+            plan.symbol = sym.clone();
         }
 
-        // Serialize order admission & exchange submission so concurrent signals cannot breach `max_total_usd`.
+        // Serialize order admission & exchange submission so concurrent signals cannot breach caps or duplicate.
         let _submit_guard = self.submit_lock.lock().await;
         if self.is_killed() {
             let rec = ExecActionRecord::simple(
@@ -1146,10 +1586,11 @@ impl LiveExecutor {
                 "kill switch is engaged".into(),
             );
             self.record_action(rec.clone());
+            self.record_shield_block("kill_switch_engaged", &rec);
             return rec;
         }
 
-        // Check total live notional & daily loss ceiling atomically before sending.
+        // Check idempotency key, total live notional, daily loss, & HWM drawdown ceiling atomically before sending.
         {
             let Ok(mut rt) = self.rt.lock() else {
                 return ExecActionRecord::simple(
@@ -1162,6 +1603,33 @@ impl LiveExecutor {
                     "runtime lock poisoned".into(),
                 );
             };
+            if let Some(ref k) = idem_key
+                && rt.seen_idempotency_set.contains(k)
+            {
+                let rec = ExecActionRecord::simple(
+                    now,
+                    ExecOutcomeKind::Blocked,
+                    req.source.clone(),
+                    plan.symbol,
+                    req.side.clone(),
+                    plan.notional_usd,
+                    format!("duplicate order suppressed by idempotency key '{k}' (clientOrderId={})", plan.client_order_id),
+                );
+                push_action(&mut rt, rec.clone());
+                push_shield_block(
+                    &mut rt,
+                    ShieldBlockRecord {
+                        at: rec.at,
+                        rule: "duplicate_idempotency_key".into(),
+                        source: rec.source.clone(),
+                        symbol: rec.symbol.clone(),
+                        side: rec.side.clone(),
+                        notional_usd: rec.notional_usd,
+                        detail: rec.detail.clone(),
+                    },
+                );
+                return rec;
+            }
             let day = now.div_euclid(DAY_MS);
             if rt.day_bucket != day {
                 rt.day_bucket = day;
@@ -1178,9 +1646,51 @@ impl LiveExecutor {
                     "daily loss limit reached".into(),
                 );
                 push_action(&mut rt, rec.clone());
+                push_shield_block(
+                    &mut rt,
+                    ShieldBlockRecord {
+                        at: rec.at,
+                        rule: "daily_loss_cap_reached".into(),
+                        source: rec.source.clone(),
+                        symbol: rec.symbol.clone(),
+                        side: rec.side.clone(),
+                        notional_usd: rec.notional_usd,
+                        detail: rec.detail.clone(),
+                    },
+                );
                 drop(rt);
                 let _ = self.engage_kill_switch("daily_loss_cap_reached");
                 return rec;
+            }
+            if rt.peak_equity_usd > 0.0 {
+                let dd_pct = (((rt.peak_equity_usd - rt.current_equity_usd).max(0.0)) / rt.peak_equity_usd) * 100.0;
+                if dd_pct >= self.cfg.max_drawdown_pct {
+                    let rec = ExecActionRecord::simple(
+                        now,
+                        ExecOutcomeKind::Killed,
+                        req.source.clone(),
+                        plan.symbol,
+                        req.side.clone(),
+                        plan.notional_usd,
+                        format!("max drawdown ceiling reached (-{dd_pct:.2}% >= -{:.1}%)", self.cfg.max_drawdown_pct),
+                    );
+                    push_action(&mut rt, rec.clone());
+                    push_shield_block(
+                        &mut rt,
+                        ShieldBlockRecord {
+                            at: rec.at,
+                            rule: "max_drawdown_hwm_killed".into(),
+                            source: rec.source.clone(),
+                            symbol: rec.symbol.clone(),
+                            side: rec.side.clone(),
+                            notional_usd: rec.notional_usd,
+                            detail: rec.detail.clone(),
+                        },
+                    );
+                    drop(rt);
+                    let _ = self.engage_kill_switch("max_drawdown_hwm_killed");
+                    return rec;
+                }
             }
             let current_gross: f64 = rt.tracked_positions.values().map(|v| v.abs()).sum();
             if current_gross + plan.notional_usd > self.cfg.max_total_usd + 1e-6 {
@@ -1197,7 +1707,22 @@ impl LiveExecutor {
                     ),
                 );
                 push_action(&mut rt, rec.clone());
+                push_shield_block(
+                    &mut rt,
+                    ShieldBlockRecord {
+                        at: rec.at,
+                        rule: "max_total_notional_cap".into(),
+                        source: rec.source.clone(),
+                        symbol: rec.symbol.clone(),
+                        side: rec.side.clone(),
+                        notional_usd: rec.notional_usd,
+                        detail: rec.detail.clone(),
+                    },
+                );
                 return rec;
+            }
+            if let Some(ref k) = idem_key {
+                record_idempotency_key(&mut rt, k.clone());
             }
         }
 
@@ -1244,11 +1769,14 @@ impl LiveExecutor {
         }
 
         if self.cfg.venue == ExecVenue::Hyperliquid {
-            return self.submit_signal_hyperliquid(req, &plan, now).await;
+            return self
+                .submit_signal_hyperliquid(req, &plan, now, idem_key.as_deref())
+                .await;
         }
 
         // Testnet / Live execution against Binance USD-M Futures REST API.
         let Some(base_url) = self.cfg.mode.base_url() else {
+            self.release_idempotency_key(idem_key.as_deref());
             return ExecActionRecord::simple(
                 now,
                 ExecOutcomeKind::Disabled,
@@ -1269,6 +1797,10 @@ impl LiveExecutor {
             ("timestamp", now.to_string()),
         ];
         if let Err(err) = self.post_signed(base_url, "/fapi/v1/order", &entry_params).await {
+            // Only release idempotency key on provably pre-fill HTTP 4xx rejections (never on timeout/5xx ambiguity).
+            if err.starts_with("HTTP 4") {
+                self.release_idempotency_key(idem_key.as_deref());
+            }
             let rec = ExecActionRecord::simple(
                 now,
                 ExecOutcomeKind::Failed,
@@ -1422,13 +1954,22 @@ impl LiveExecutor {
         self.hl_post_json(&url, &payload).await
     }
 
+    fn release_idempotency_key(&self, key: Option<&str>) {
+        let Some(k) = key else { return };
+        if let Ok(mut rt) = self.rt.lock() {
+            rt.seen_idempotency_set.remove(k);
+        }
+    }
+
     async fn submit_signal_hyperliquid(
         &self,
         req: &SignalOrderRequest,
         plan: &OrderPlan,
         now: i64,
+        idem_key: Option<&str>,
     ) -> ExecActionRecord {
         let Some(base_url) = self.cfg.mode.hl_base_url() else {
+            self.release_idempotency_key(idem_key);
             return ExecActionRecord::simple(
                 now,
                 ExecOutcomeKind::Disabled,
@@ -1442,6 +1983,7 @@ impl LiveExecutor {
         let (asset_id, sz_dec) = match self.hl_resolve_asset(base_url, &plan.symbol).await {
             Ok(v) => v,
             Err(err) => {
+                self.release_idempotency_key(idem_key);
                 let rec = ExecActionRecord::simple(
                     now,
                     ExecOutcomeKind::Blocked,
@@ -1458,6 +2000,7 @@ impl LiveExecutor {
         let is_buy = plan.entry_side == "BUY";
         let raw_sz = hl_sign::round_size(plan.notional_usd / req.entry_price, sz_dec);
         if raw_sz <= 0.0 {
+            self.release_idempotency_key(idem_key);
             let rec = ExecActionRecord::simple(
                 now,
                 ExecOutcomeKind::Blocked,
@@ -1500,6 +2043,7 @@ impl LiveExecutor {
         match self.hl_post_signed(base_url, &action_pack, action_json).await {
             Ok(resp) => {
                 if resp["status"].as_str() != Some("ok") {
+                    self.release_idempotency_key(idem_key);
                     let rec = ExecActionRecord::simple(
                         now,
                         ExecOutcomeKind::Failed,
@@ -1518,6 +2062,7 @@ impl LiveExecutor {
                 let entry_err = entry_st.and_then(|s| s["error"].as_str());
                 let entry_filled = entry_st.and_then(|s| s.get("filled"));
                 if let Some(e) = entry_err {
+                    self.release_idempotency_key(idem_key);
                     let rec = ExecActionRecord::simple(
                         now,
                         ExecOutcomeKind::Failed,
@@ -1531,6 +2076,7 @@ impl LiveExecutor {
                     return rec;
                 }
                 let Some(filled_obj) = entry_filled else {
+                    self.release_idempotency_key(idem_key);
                     let rec = ExecActionRecord::simple(
                         now,
                         ExecOutcomeKind::Failed,
@@ -1817,13 +2363,20 @@ impl LiveExecutor {
         serde_json::from_str(&text).map_err(|e| format!("json parse error: {e}"))
     }
 
-    /// Best-effort cancels open orders across tracked symbols on exchange after kill switch.
-    pub async fn cancel_open_orders_best_effort(&self) {
+    /// Best-effort cancels open orders on exchange after kill switch.
+    /// When `preserve_protective_stops == true` (standard `/kill` without flatten), strictly cancels
+    /// only non-stop / non-reduce-only entry orders so open positions NEVER lose their exchange SL!
+    /// When `preserve_protective_stops == false` (invoked AFTER `/kill flatten`), cancels all open
+    /// orders including Hyperliquid `frontendOpenOrders` triggers.
+    pub async fn cancel_open_orders_best_effort(&self, preserve_protective_stops: bool) {
         if self.cfg.venue == ExecVenue::Hyperliquid {
             let Some(base_url) = self.cfg.mode.hl_base_url() else { return };
             let Some(user) = self.hl_query_user() else { return };
             let url = format!("{base_url}/info");
-            let Ok(val) = self.hl_post_json(&url, &json!({ "type": "openOrders", "user": user })).await else {
+            let Ok(val) = self
+                .hl_post_json(&url, &json!({ "type": "frontendOpenOrders", "user": user }))
+                .await
+            else {
                 return;
             };
             let Some(orders) = val.as_array() else { return };
@@ -1832,6 +2385,11 @@ impl LiveExecutor {
             for o in orders {
                 let Some(coin) = o["coin"].as_str() else { continue };
                 let Some(oid) = o["oid"].as_u64() else { continue };
+                let is_reduce = o["reduceOnly"].as_bool().unwrap_or(false);
+                let is_trigger = o["isTrigger"].as_bool().unwrap_or(false);
+                if preserve_protective_stops && (is_reduce || is_trigger) {
+                    continue;
+                }
                 if let Ok((asset_id, _)) = self.hl_resolve_asset(base_url, coin).await {
                     cancels_pack.push(MsgPack::Map(vec![
                         ("a", MsgPack::Uint(asset_id as u64)),
@@ -1846,12 +2404,51 @@ impl LiveExecutor {
                     ("cancels", MsgPack::Arr(cancels_pack)),
                 ]);
                 let aj = json!({ "type": "cancel", "cancels": cancels_json });
-                let _ = self.hl_post_signed(base_url, &ap, aj).await;
+                if let Err(e) = self.hl_post_signed(base_url, &ap, aj).await {
+                    tracing::error!(error = %e, preserve_protective_stops, "HL cancel_open_orders failed");
+                }
             }
             return;
         }
         let Some(base_url) = self.cfg.mode.base_url() else { return };
         if self.cfg.api_key.is_empty() || self.cfg.api_secret.is_empty() {
+            return;
+        }
+        if preserve_protective_stops {
+            // Cancel ONLY non-reduceOnly, non-stop entry orders so resting STOP_MARKET protection remains intact.
+            let qs = build_signed_query(&[("timestamp", now_ms().to_string())], &self.cfg.api_secret);
+            let url = format!("{base_url}/fapi/v1/openOrders?{qs}");
+            let Ok(res) = self.http.get(&url).header("X-MBX-APIKEY", &self.cfg.api_key).send().await else {
+                return;
+            };
+            if !res.status().is_success() {
+                return;
+            }
+            let Ok(text) = res.text().await else { return };
+            let Ok(rows) = serde_json::from_str::<Vec<Value>>(&text) else { return };
+            for r in rows {
+                let Some(sym) = r["symbol"].as_str() else { continue };
+                let Some(order_id) = r["orderId"].as_i64() else { continue };
+                let reduce_only = r["reduceOnly"].as_bool().unwrap_or(false) || r["closePosition"].as_bool().unwrap_or(false);
+                let otype = r["type"].as_str().unwrap_or("").to_ascii_uppercase();
+                if reduce_only || otype.contains("STOP") || otype.contains("TAKE_PROFIT") {
+                    continue;
+                }
+                let cqs = build_signed_query(
+                    &[
+                        ("symbol", sym.to_string()),
+                        ("orderId", order_id.to_string()),
+                        ("timestamp", now_ms().to_string()),
+                    ],
+                    &self.cfg.api_secret,
+                );
+                let _ = self
+                    .http
+                    .delete(format!("{base_url}/fapi/v1/order?{cqs}"))
+                    .header("X-MBX-APIKEY", &self.cfg.api_key)
+                    .send()
+                    .await;
+            }
             return;
         }
         let syms: Vec<String> = self
@@ -1874,8 +2471,10 @@ impl LiveExecutor {
         }
     }
 
-    /// Spawns a 60s background reconciliation & daily realized-PnL monitor.
-    /// Strictly a no-op unless mode is `testnet` or `live` and armed.
+    /// Spawns immediate startup reconciliation followed by a 60s background reconciliation,
+    /// protective-stop audit, account equity HWM drawdown monitor, and UTC realized-PnL sync.
+    /// Strictly fails closed: BOTH positions and open protective-stop orders must succeed before
+    /// `startup_reconciled` transitions to `true`.
     pub fn spawn_reconcile_loop(self: Arc<Self>) {
         let base_url = match self.cfg.venue {
             ExecVenue::Binance => self.cfg.mode.base_url(),
@@ -1888,14 +2487,30 @@ impl LiveExecutor {
         tokio::spawn(async move {
             let mut iv = tokio::time::interval(Duration::from_secs(60));
             iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            iv.tick().await; // skip immediate boot tick
+            // Run immediate startup reconciliation BEFORE accepting any live entries.
             loop {
                 iv.tick().await;
                 if self.is_killed() {
                     break;
                 }
-                if let Ok(snaps) = self.fetch_exchange_positions(base_url).await {
-                    let _ = self.apply_reconcile_snapshot(&snaps, now_ms());
+                match (
+                    self.fetch_exchange_positions_and_equity(base_url).await,
+                    self.fetch_exchange_open_orders(base_url).await,
+                ) {
+                    (Ok((snaps, equity_opt)), Ok(open_orders)) => {
+                        let _ = self.apply_reconcile_with_stops(&snaps, Some(&open_orders), now_ms());
+                        if let Some(eq) = equity_opt {
+                            let _ = self.sync_account_equity(eq, now_ms());
+                        }
+                    }
+                    (pos_res, ord_res) => {
+                        tracing::warn!(
+                            pos_err = ?pos_res.err(),
+                            ord_err = ?ord_res.err(),
+                            startup_reconciled = self.is_startup_reconciled(),
+                            "live_exec reconcile skipped (both positions and openOrders must succeed)"
+                        );
+                    }
                 }
                 if let Ok(day_pnl) = self.fetch_utc_day_realized_pnl(base_url).await {
                     self.sync_utc_day_realized_pnl(day_pnl, now_ms());
@@ -1904,13 +2519,262 @@ impl LiveExecutor {
         });
     }
 
-    async fn fetch_exchange_positions(&self, base_url: &str) -> Result<Vec<PositionSnapshot>, String> {
+    /// Best-effort emergency flatten of tracked open positions after kill switch (only when explicitly requested).
+    /// Scopes to `tracked_positions` when non-empty (protecting manual trades), rounds strictly to venue lot size,
+    /// requires fresh `allMids` on Hyperliquid, logs all unconfirmed fills, and clears `tracked_positions` only on
+    /// confirmed closes.
+    pub async fn flatten_tracked_positions_best_effort(&self) {
+        let base_url = match self.cfg.venue {
+            ExecVenue::Binance => self.cfg.mode.base_url(),
+            ExecVenue::Hyperliquid => self.cfg.mode.hl_base_url(),
+        };
+        let Some(base_url) = base_url else {
+            if self.cfg.mode == ExecMode::DryRun
+                && let Ok(mut rt) = self.rt.lock()
+            {
+                rt.tracked_positions.clear();
+            }
+            return;
+        };
+        let tracked_syms: HashSet<String> = self
+            .rt
+            .lock()
+            .map(|rt| rt.tracked_positions.keys().map(|s| s.to_ascii_uppercase()).collect())
+            .unwrap_or_default();
+
+        if self.cfg.venue == ExecVenue::Hyperliquid {
+            let Some(user) = self.hl_query_user() else { return };
+            let Ok(body) = self
+                .hl_post_json(&format!("{base_url}/info"), &json!({ "type": "clearinghouseState", "user": user }))
+                .await
+            else {
+                tracing::error!("CRITICAL: HL emergency flatten could not fetch clearinghouseState");
+                return;
+            };
+            let Ok(mids) = self
+                .hl_post_json(&format!("{base_url}/info"), &json!({ "type": "allMids" }))
+                .await
+            else {
+                tracing::error!("CRITICAL: HL emergency flatten refused because live allMids unavailable");
+                return;
+            };
+            if let Some(arr) = body["assetPositions"].as_array() {
+                for item in arr {
+                    let p = &item["position"];
+                    let Some(coin) = p["coin"].as_str() else { continue };
+                    if !tracked_syms.is_empty() && !tracked_syms.contains(&coin.to_ascii_uppercase()) {
+                        continue;
+                    }
+                    let szi: f64 = p["szi"].as_str().and_then(|s| s.parse().ok()).unwrap_or(0.0);
+                    if szi.abs() <= 1e-9 {
+                        continue;
+                    }
+                    let Ok((asset_id, sz_dec)) = self.hl_resolve_asset(base_url, coin).await else { continue };
+                    let Some(mid) = mids
+                        .get(coin)
+                        .and_then(|v| v.as_str())
+                        .and_then(|s| s.parse::<f64>().ok())
+                        .filter(|v| v.is_finite() && *v > 0.0)
+                    else {
+                        tracing::error!(coin, "CRITICAL: HL emergency flatten missing live mid price");
+                        continue;
+                    };
+                    let rounded_sz = hl_sign::round_size(szi.abs(), sz_dec);
+                    if rounded_sz <= 0.0 {
+                        continue;
+                    }
+                    let close_is_buy = szi < 0.0;
+                    let limit_px = if close_is_buy {
+                        mid * (1.0 + HL_CLOSE_SLIPPAGE_PCT)
+                    } else {
+                        mid * (1.0 - HL_CLOSE_SLIPPAGE_PCT)
+                    };
+                    let px_w = hl_sign::to_wire(hl_sign::round_price(limit_px, sz_dec));
+                    let qty_w = hl_sign::to_wire(rounded_sz);
+                    let (ap, aj) = build_hl_reduce_close_action(asset_id, close_is_buy, &px_w, &qty_w);
+                    match self.hl_post_signed(base_url, &ap, aj).await {
+                        Ok(resp) => {
+                            let filled = resp["status"].as_str() == Some("ok")
+                                && resp["response"]["data"]["statuses"]
+                                    .as_array()
+                                    .and_then(|a| a.first())
+                                    .is_some_and(|s| s.get("filled").is_some());
+                            if filled {
+                                if let Ok(mut rt) = self.rt.lock() {
+                                    rt.tracked_positions.remove(coin);
+                                }
+                            } else {
+                                tracing::error!(coin, qty = %qty_w, resp = %resp, "CRITICAL: HL emergency flatten did not confirm fill");
+                            }
+                        }
+                        Err(err) => {
+                            tracing::error!(coin, qty = %qty_w, error = %err, "CRITICAL: HL emergency flatten failed");
+                        }
+                    }
+                }
+            }
+            return;
+        }
+
+        if self.cfg.api_key.is_empty() || self.cfg.api_secret.is_empty() {
+            return;
+        }
+        let qs = build_signed_query(&[("timestamp", now_ms().to_string())], &self.cfg.api_secret);
+        let url = format!("{base_url}/fapi/v2/positionRisk?{qs}");
+        let Ok(res) = self
+            .http
+            .get(&url)
+            .header("X-MBX-APIKEY", &self.cfg.api_key)
+            .send()
+            .await
+        else {
+            tracing::error!("CRITICAL: Binance emergency flatten could not fetch positionRisk");
+            return;
+        };
+        if !res.status().is_success() {
+            tracing::error!(status = res.status().as_u16(), "CRITICAL: Binance emergency flatten positionRisk HTTP error");
+            return;
+        }
+        let Ok(text) = res.text().await else { return };
+        let Ok(rows) = serde_json::from_str::<Vec<Value>>(&text) else { return };
+        for r in rows {
+            let Some(sym) = r["symbol"].as_str() else { continue };
+            if !tracked_syms.is_empty() && !tracked_syms.contains(&sym.to_ascii_uppercase()) {
+                continue;
+            }
+            let amt: f64 = r["positionAmt"].as_str().and_then(|s| s.parse().ok()).unwrap_or(0.0);
+            if amt.abs() <= 1e-9 {
+                continue;
+            }
+            let qdec = qty_decimals(sym);
+            let scale = 10_f64.powi(qdec as i32);
+            let rounded_qty = (amt.abs() * scale).floor() / scale;
+            if rounded_qty <= 0.0 {
+                continue;
+            }
+            let close_side = if amt > 0.0 { "SELL" } else { "BUY" };
+            let params = vec![
+                ("symbol", sym.to_string()),
+                ("side", close_side.to_string()),
+                ("type", "MARKET".to_string()),
+                ("quantity", format!("{rounded_qty:.qdec$}")),
+                ("reduceOnly", "true".to_string()),
+                ("timestamp", now_ms().to_string()),
+            ];
+            match self.post_signed(base_url, "/fapi/v1/order", &params).await {
+                Ok(_) => {
+                    if let Ok(mut rt) = self.rt.lock() {
+                        rt.tracked_positions.remove(sym);
+                    }
+                }
+                Err(err) => {
+                    if err.contains("-2022") {
+                        if let Ok(mut rt) = self.rt.lock() {
+                            rt.tracked_positions.remove(sym);
+                        }
+                    } else {
+                        tracing::error!(symbol = sym, qty = rounded_qty, error = %err, "CRITICAL: Binance emergency flatten failed");
+                    }
+                }
+            }
+        }
+    }
+
+    async fn fetch_exchange_open_orders(&self, base_url: &str) -> Result<Vec<OpenOrderSnapshot>, String> {
+        if self.cfg.venue == ExecVenue::Hyperliquid {
+            let user = self.hl_query_user().ok_or_else(|| "missing HL user address".to_string())?;
+            let url = format!("{base_url}/info");
+            let val = self
+                .hl_post_json(&url, &json!({ "type": "frontendOpenOrders", "user": user }))
+                .await?;
+            let mut out = Vec::new();
+            if let Some(arr) = val.as_array() {
+                for o in arr {
+                    let Some(coin) = o["coin"].as_str() else { continue };
+                    let side = match o["side"].as_str() {
+                        Some("B") | Some("buy") | Some("BUY") => "BUY",
+                        Some("A") | Some("S") | Some("sell") | Some("SELL") => "SELL",
+                        _ => continue, // Never guess side on malformed payload
+                    };
+                    let reduce_only = o["reduceOnly"].as_bool().unwrap_or(false);
+                    let is_trigger = o["isTrigger"].as_bool().unwrap_or(false);
+                    let otype = o["orderType"].as_str().unwrap_or("").to_ascii_lowercase();
+                    let is_stop = is_trigger && (otype.contains("stop") || otype.contains("sl"));
+                    let quantity = o["sz"]
+                        .as_str()
+                        .and_then(|s| s.parse::<f64>().ok())
+                        .or_else(|| o["origSz"].as_str().and_then(|s| s.parse::<f64>().ok()))
+                        .filter(|v| v.is_finite() && *v >= 0.0)
+                        .unwrap_or(0.0);
+                    let close_position = is_stop && reduce_only && quantity <= 0.0;
+                    out.push(OpenOrderSnapshot {
+                        symbol: coin.to_string(),
+                        side: side.to_string(),
+                        reduce_only,
+                        is_stop,
+                        quantity,
+                        close_position,
+                        client_order_id: o["cloid"].as_str().map(str::to_string),
+                    });
+                }
+            }
+            return Ok(out);
+        }
+        let qs = build_signed_query(&[("timestamp", now_ms().to_string())], &self.cfg.api_secret);
+        let url = format!("{base_url}/fapi/v1/openOrders?{qs}");
+        let res = self
+            .http
+            .get(&url)
+            .header("X-MBX-APIKEY", &self.cfg.api_key)
+            .send()
+            .await
+            .map_err(|e| format!("openOrders http error: {e}"))?;
+        if !res.status().is_success() {
+            return Err(format!("openOrders HTTP {}", res.status().as_u16()));
+        }
+        let text = res.text().await.map_err(|e| format!("openOrders body: {e}"))?;
+        let rows: Vec<Value> = serde_json::from_str(&text).map_err(|e| format!("openOrders json: {e}"))?;
+        let mut out = Vec::new();
+        for r in rows {
+            let Some(sym) = r["symbol"].as_str() else { continue };
+            let side = r["side"].as_str().unwrap_or("").to_ascii_uppercase();
+            if side != "BUY" && side != "SELL" {
+                continue;
+            }
+            let close_position = r["closePosition"].as_bool().unwrap_or(false);
+            let reduce_only = r["reduceOnly"].as_bool().unwrap_or(false) || close_position;
+            let otype = r["type"].as_str().unwrap_or("").to_ascii_uppercase();
+            let is_stop = otype.contains("STOP");
+            let quantity = r["origQty"]
+                .as_str()
+                .and_then(|s| s.parse::<f64>().ok())
+                .filter(|v| v.is_finite() && *v >= 0.0)
+                .unwrap_or(0.0);
+            out.push(OpenOrderSnapshot {
+                symbol: sym.to_string(),
+                side,
+                reduce_only,
+                is_stop,
+                quantity,
+                close_position,
+                client_order_id: r["clientOrderId"].as_str().map(str::to_string),
+            });
+        }
+        Ok(out)
+    }
+
+    async fn fetch_exchange_positions_and_equity(&self, base_url: &str) -> Result<(Vec<PositionSnapshot>, Option<f64>), String> {
         if self.cfg.venue == ExecVenue::Hyperliquid {
             let user = self.hl_query_user().ok_or_else(|| "missing HL user address".to_string())?;
             let url = format!("{base_url}/info");
             let body = self
                 .hl_post_json(&url, &json!({ "type": "clearinghouseState", "user": user }))
                 .await?;
+            // Include `>= 0.0` so a liquidated $0.00 account still trips the 100% HWM drawdown kill switch.
+            let equity = body["marginSummary"]["accountValue"]
+                .as_str()
+                .and_then(|s| s.parse::<f64>().ok())
+                .filter(|v| v.is_finite() && *v >= 0.0);
             let mut out = Vec::new();
             if let Some(arr) = body["assetPositions"].as_array() {
                 for item in arr {
@@ -1923,11 +2787,12 @@ impl LiveExecutor {
                         out.push(PositionSnapshot {
                             symbol: coin.to_string(),
                             signed_notional_usd: signed_usd,
+                            quantity: szi.abs(),
                         });
                     }
                 }
             }
-            return Ok(out);
+            return Ok((out, equity));
         }
         let qs = build_signed_query(&[("timestamp", now_ms().to_string())], &self.cfg.api_secret);
         let url = format!("{base_url}/fapi/v2/positionRisk?{qs}");
@@ -1953,10 +2818,30 @@ impl LiveExecutor {
                 out.push(PositionSnapshot {
                     symbol: sym.to_string(),
                     signed_notional_usd: signed_usd,
+                    quantity: amt.abs(),
                 });
             }
         }
-        Ok(out)
+        // Best-effort account equity fetch for HWM drawdown monitoring (includes >= 0.0 for wiped accounts).
+        let acct_qs = build_signed_query(&[("timestamp", now_ms().to_string())], &self.cfg.api_secret);
+        let acct_url = format!("{base_url}/fapi/v2/account?{acct_qs}");
+        let equity = match self
+            .http
+            .get(&acct_url)
+            .header("X-MBX-APIKEY", &self.cfg.api_key)
+            .send()
+            .await
+        {
+            Ok(resp) if resp.status().is_success() => resp
+                .text()
+                .await
+                .ok()
+                .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+                .and_then(|v| v["totalMarginBalance"].as_str().and_then(|s| s.parse::<f64>().ok()))
+                .filter(|v| v.is_finite() && *v >= 0.0),
+            _ => None,
+        };
+        Ok((out, equity))
     }
 
     async fn fetch_utc_day_realized_pnl(&self, base_url: &str) -> Result<f64, String> {
@@ -2007,18 +2892,23 @@ impl LiveExecutor {
         Ok(sum)
     }
 
+    /// Syncs authoritative exchange UTC daily realized PnL and enforces ONLY the daily loss cap
+    /// (never mutates HWM equity, which is strictly owned by `sync_account_equity` to prevent double-counting).
     fn sync_utc_day_realized_pnl(&self, total_day_pnl_usd: f64, now: i64) {
-        let delta = {
+        if !total_day_pnl_usd.is_finite() {
+            return;
+        }
+        let daily_breached = {
             let Ok(mut rt) = self.rt.lock() else { return };
             let day = now.div_euclid(DAY_MS);
             if rt.day_bucket != day {
                 rt.day_bucket = day;
-                rt.daily_realized_pnl_usd = 0.0;
             }
-            total_day_pnl_usd - rt.daily_realized_pnl_usd
+            rt.daily_realized_pnl_usd = total_day_pnl_usd;
+            rt.daily_realized_pnl_usd <= -self.cfg.max_daily_loss_usd
         };
-        if delta.abs() > 1e-6 {
-            let _ = self.note_realized_pnl(delta, now);
+        if daily_breached {
+            let _ = self.engage_kill_switch("daily_loss_cap_reached");
         }
     }
 
@@ -2054,33 +2944,46 @@ impl LiveExecutor {
     pub fn status_json(&self) -> Value {
         let mut allowlist: Vec<String> = self.cfg.allowlist.iter().cloned().collect();
         allowlist.sort();
+        let now = now_ms();
         let killed = self.is_killed();
         let killed_at = self.killed_at.load(Ordering::SeqCst);
+        let startup_reconciled = self.is_startup_reconciled();
         let block = self.cfg.arm_block_reason();
-        let (kill_reason, daily_pnl, positions, recent, last_reconcile) = self
-            .rt
-            .lock()
-            .map(|rt| {
-                let pos: Vec<Value> = rt
-                    .tracked_positions
-                    .iter()
-                    .map(|(s, &u)| json!({ "symbol": s, "signedNotionalUsd": (u * 100.0).round() / 100.0 }))
-                    .collect();
-                (
-                    rt.kill_reason.clone(),
-                    rt.daily_realized_pnl_usd,
-                    pos,
-                    rt.recent_actions.iter().cloned().collect::<Vec<_>>(),
-                    rt.last_reconcile.clone(),
-                )
-            })
-            .unwrap_or_else(|_| (None, 0.0, Vec::new(), Vec::new(), None));
+        let (kill_reason, daily_pnl, peak_eq, cur_eq, max_dd_seen, positions, recent, shield_blocks, last_reconcile) =
+            self.rt
+                .lock()
+                .map(|rt| {
+                    let pos: Vec<Value> = rt
+                        .tracked_positions
+                        .iter()
+                        .map(|(s, &u)| json!({ "symbol": s, "signedNotionalUsd": (u * 100.0).round() / 100.0 }))
+                        .collect();
+                    (
+                        rt.kill_reason.clone(),
+                        rt.daily_realized_pnl_usd,
+                        rt.peak_equity_usd,
+                        rt.current_equity_usd,
+                        rt.max_drawdown_pct_seen,
+                        pos,
+                        rt.recent_actions.iter().cloned().collect::<Vec<_>>(),
+                        rt.shield_blocks.iter().cloned().collect::<Vec<_>>(),
+                        rt.last_reconcile.clone(),
+                    )
+                })
+                .unwrap_or_else(|_| (None, 0.0, 0.0, 0.0, 0.0, Vec::new(), Vec::new(), Vec::new(), None));
+        let cur_dd_pct = if peak_eq > 0.0 {
+            (((peak_eq - cur_eq).max(0.0)) / peak_eq) * 100.0
+        } else {
+            0.0
+        };
+        let blocks_24h = shield_blocks.iter().filter(|b| b.at >= now - DAY_MS).count();
         json!({
             "mode": self.cfg.mode.as_str(),
             "venue": self.cfg.venue.as_str(),
             "hlSignerAddress": self.hl_signer_address(),
             "armed": !killed && block.is_none(),
             "armBlockReason": block,
+            "startupReconciled": startup_reconciled,
             "killed": killed,
             "killedAt": (killed_at > 0).then_some(killed_at),
             "killReason": kill_reason,
@@ -2090,12 +2993,28 @@ impl LiveExecutor {
                 "maxOrderUsd": self.cfg.max_order_usd,
                 "maxTotalUsd": self.cfg.max_total_usd,
                 "maxDailyLossUsd": self.cfg.max_daily_loss_usd,
+                "maxDrawdownPct": self.cfg.max_drawdown_pct,
+                "maxQuoteAgeMs": self.cfg.max_quote_age_ms,
+                "blockEntriesInFreeFall": self.cfg.block_entries_in_free_fall,
+            },
+            "drawdown": {
+                "peakEquityUsd": (peak_eq * 100.0).round() / 100.0,
+                "currentEquityUsd": (cur_eq * 100.0).round() / 100.0,
+                "currentDrawdownPct": (cur_dd_pct * 100.0).round() / 100.0,
+                "maxDrawdownSeenPct": (max_dd_seen * 100.0).round() / 100.0,
+                "maxDrawdownCapPct": self.cfg.max_drawdown_pct,
+            },
+            "permissionBoundary": {
+                "humanApprovalRequired": ["promote_strategy", "change_risk_caps", "enable_live_mode", "apply_nightly_proposals"],
+                "autonomous247Protection": ["exchange_side_stop_loss", "daily_loss_kill", "hwm_drawdown_kill", "reconcile_drift_kill", "free_fall_entry_pause"],
             },
             "dailyRealizedPnlUsd": (daily_pnl * 100.0).round() / 100.0,
             "trackedPositions": positions,
             "lastReconcile": last_reconcile,
+            "shieldBlockCount24h": blocks_24h,
+            "shieldBlocks": shield_blocks,
             "recentActions": recent,
-            "now": now_ms(),
+            "now": now,
         })
     }
 }
@@ -2215,6 +3134,24 @@ fn push_action(rt: &mut LiveExecRuntime, rec: ExecActionRecord) {
     }
 }
 
+fn push_shield_block(rt: &mut LiveExecRuntime, rec: ShieldBlockRecord) {
+    rt.shield_blocks.push_front(rec);
+    while rt.shield_blocks.len() > MAX_SHIELD_BLOCKS {
+        rt.shield_blocks.pop_back();
+    }
+}
+
+fn record_idempotency_key(rt: &mut LiveExecRuntime, key: String) {
+    if rt.seen_idempotency_set.insert(key.clone()) {
+        rt.seen_idempotency_order.push_back(key);
+        while rt.seen_idempotency_order.len() > MAX_IDEMPOTENCY_KEYS {
+            if let Some(old) = rt.seen_idempotency_order.pop_front() {
+                rt.seen_idempotency_set.remove(&old);
+            }
+        }
+    }
+}
+
 fn now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -2222,31 +3159,329 @@ fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
-#[derive(Debug, Deserialize)]
-pub struct KillBody {
-    pub reason: Option<String>,
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StressTestScenario {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub passed: bool,
+    pub what_happened: String,
+    pub safeguard: &'static str,
 }
 
-/// `GET /api/live-exec/status` — guarded by operator auth on proxied hosts.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StressTestSuiteReport {
+    pub all_passed: bool,
+    pub passed_count: usize,
+    pub total_count: usize,
+    pub ran_at: i64,
+    pub scenarios: Vec<StressTestScenario>,
+}
+
+/// Deterministic 7-scenario Failure-Mode Stress Test Suite executed in complete isolation
+/// (zero network I/O, zero mutation of production executor state).
+pub async fn run_failure_mode_stress_tests() -> StressTestSuiteReport {
+    let now = now_ms();
+    let mut scenarios = Vec::with_capacity(7);
+
+    let make_req = |id: i64, quote_ts: Option<i64>, regime: Option<&str>| SignalOrderRequest {
+        source: "wallet_shadow".into(),
+        coin: "BTC".into(),
+        side: "long".into(),
+        entry_price: 90_000.0,
+        stop_price: 89_100.0,
+        risk_mult: 1.0,
+        paper_trade_id: Some(id),
+        max_notional_override_usd: Some(90.0),
+        quote_ts_ms: quote_ts,
+        idempotency_key: None,
+        regime: regime.map(str::to_string),
+    };
+
+    // 1. Flash Crash (-18% HWM equity shock + free-fall regime pause)
+    {
+        let exec = LiveExecutor::new(LiveExecConfig {
+            mode: ExecMode::DryRun,
+            allowlist: ["wallet_shadow".into()].into_iter().collect(),
+            initial_equity_usd: 1_000.0,
+            max_drawdown_pct: 15.0,
+            ..Default::default()
+        });
+        let paused = exec.submit_signal(&make_req(101, Some(now), Some("free_fall"))).await;
+        let killed = exec.sync_account_equity(820.0, now); // -18% crash
+        let blocked_after = exec.submit_signal(&make_req(102, Some(now), Some("calm"))).await;
+        let close_ok = exec
+            .close_signal_position("wallet_shadow", "BTC", "long", 90.0, Some("0.001"), Some("wt_s_1"))
+            .await;
+        let ok = paused.kind == ExecOutcomeKind::Blocked
+            && killed
+            && exec.is_killed()
+            && blocked_after.kind == ExecOutcomeKind::Killed
+            && close_ok.kind == ExecOutcomeKind::DryRunSimulated;
+        scenarios.push(StressTestScenario {
+            id: "flash_crash_drawdown_kill",
+            name: "Flash Crash & -15% HWM Drawdown Kill",
+            passed: ok,
+            what_happened: format!(
+                "FREE FALL entry={:?}; -18% equity shock engaged kill_switch={}; post-kill entry={:?}; protective close={:?}",
+                paused.kind, exec.is_killed(), blocked_after.kind, close_ok.kind
+            ),
+            safeguard: "Shield blocks new entries in FREE FALL, permanently trips kill switch at -15% HWM drawdown, and keeps protective closes allowed 24/7.",
+        });
+    }
+
+    // 2. Duplicate Order / Retry Storm
+    {
+        let exec = LiveExecutor::new(LiveExecConfig {
+            mode: ExecMode::DryRun,
+            allowlist: ["wallet_shadow".into()].into_iter().collect(),
+            max_total_usd: 500.0,
+            ..Default::default()
+        });
+        let req = make_req(202, Some(now), Some("calm"));
+        let p1 = build_entry_and_stop_orders_for_venue(&req, 100.0, now, ExecVenue::Binance).unwrap();
+        let p2 = build_entry_and_stop_orders_for_venue(&req, 100.0, now + 9_500, ExecVenue::Binance).unwrap();
+        let first = exec.submit_signal(&req).await;
+        let dup = exec.submit_signal(&req).await;
+        let ok = p1.client_order_id == p2.client_order_id
+            && first.kind == ExecOutcomeKind::DryRunSimulated
+            && dup.kind == ExecOutcomeKind::Blocked
+            && dup.detail.contains("duplicate order suppressed");
+        scenarios.push(StressTestScenario {
+            id: "duplicate_order_idempotency",
+            name: "Duplicate Order / Retry Storm",
+            passed: ok,
+            what_happened: format!(
+                "Retry generated identical clientOrderId={}; 1st={:?}, 2nd={:?} ({})",
+                p1.client_order_id, first.kind, dup.kind, dup.detail
+            ),
+            safeguard: "Deterministic SHA-256 clientOrderId/cloid + submit_lock idempotency cache blocks double fills.",
+        });
+    }
+
+    // 3. Missed / Missing Protective Stop Order
+    {
+        let exec = LiveExecutor::new(LiveExecConfig {
+            mode: ExecMode::DryRun,
+            allowlist: ["wallet_shadow".into()].into_iter().collect(),
+            ..Default::default()
+        });
+        let _ = exec.submit_signal(&make_req(303, Some(now), Some("calm"))).await;
+        let rep = exec.apply_reconcile_with_stops(
+            &[PositionSnapshot { symbol: "BTCUSDT".into(), signed_notional_usd: 90.0, quantity: 0.001 }],
+            Some(&[]), // Zero resting reduce-only stop orders!
+            now,
+        );
+        let ok = !rep.ok
+            && rep.mismatches.iter().any(|m| m.contains("NO resting reduce-only SELL stop"))
+            && exec.is_killed();
+        scenarios.push(StressTestScenario {
+            id: "missed_protective_stop",
+            name: "Missed Exchange-Side Protective Stop",
+            passed: ok,
+            what_happened: format!(
+                "Reconcile ok={} (mismatches={}); kill_switch={}",
+                rep.ok,
+                rep.mismatches.join("; "),
+                exec.is_killed()
+            ),
+            safeguard: "Startup & periodic reconciliation audits open reduce-only stop orders for every position and trips kill switch if unprotected.",
+        });
+    }
+
+    // 4. Stale Price Feed
+    {
+        let exec = LiveExecutor::new(LiveExecConfig {
+            mode: ExecMode::DryRun,
+            allowlist: ["wallet_shadow".into()].into_iter().collect(),
+            max_quote_age_ms: 30_000,
+            ..Default::default()
+        });
+        let stale_req = make_req(404, Some(now - 90_000), Some("calm"));
+        let res = exec.submit_signal(&stale_req).await;
+        let ok = res.kind == ExecOutcomeKind::Blocked && res.detail.contains("stale price feed");
+        scenarios.push(StressTestScenario {
+            id: "stale_price_feed",
+            name: "Stale Price Feed (>30s Quote Age)",
+            passed: ok,
+            what_happened: format!("90s-old quote outcome={:?} ({})", res.kind, res.detail),
+            safeguard: "Shield validates quote_ts_ms age against maxQuoteAgeMs before planning any order.",
+        });
+    }
+
+    // 5. API Timeout / Unknown Fill State & Startup Gate
+    {
+        let exec = LiveExecutor::new(LiveExecConfig {
+            mode: ExecMode::Testnet,
+            allowlist: ["wallet_shadow".into()].into_iter().collect(),
+            api_key: "test_k".into(),
+            api_secret: "test_s".into(),
+            require_startup_reconcile: true,
+            ..Default::default()
+        });
+        let pre_boot = exec.submit_signal(&make_req(505, Some(now), Some("calm"))).await;
+        // Exchange actually filled a $120 position during an earlier API timeout, unknown locally:
+        let drift = exec.apply_reconcile_with_stops(
+            &[PositionSnapshot { symbol: "ETHUSDT".into(), signed_notional_usd: 120.0, quantity: 0.05 }],
+            Some(&[OpenOrderSnapshot {
+                symbol: "ETHUSDT".into(),
+                side: "SELL".into(),
+                reduce_only: true,
+                is_stop: true,
+                quantity: 0.05,
+                close_position: false,
+                client_order_id: None,
+            }]),
+            now,
+        );
+        let ok = pre_boot.kind == ExecOutcomeKind::Blocked
+            && pre_boot.detail.contains("startup exchange")
+            && !drift.ok
+            && exec.is_killed();
+        scenarios.push(StressTestScenario {
+            id: "api_timeout_reconcile_drift",
+            name: "API Timeout / Unknown Fill & Startup Gate",
+            passed: ok,
+            what_happened: format!(
+                "Pre-reconcile live entry={:?}; phantom $120 ETH fill caught by reconcile (ok={}) -> kill_switch={}",
+                pre_boot.kind, drift.ok, exec.is_killed()
+            ),
+            safeguard: "Live entries stay blocked until startup reconciliation succeeds; any phantom exchange position trips kill switch.",
+        });
+    }
+
+    // 6. UTC Midnight Timezone Rollover (resets daily PnL, preserves HWM drawdown!)
+    {
+        let exec = LiveExecutor::new(LiveExecConfig {
+            mode: ExecMode::DryRun,
+            allowlist: ["wallet_shadow".into()].into_iter().collect(),
+            initial_equity_usd: 1_000.0,
+            max_daily_loss_usd: 100.0,
+            max_drawdown_pct: 15.0,
+            ..Default::default()
+        });
+        let day1_end = 1_700_006_399_000; // 23:59:59 UTC
+        let day2_start = day1_end + 2_000; // 00:00:01 UTC next day
+        let hit1 = exec.note_realized_pnl(-80.0, day1_end); // -8% HWM, daily -$80 (< -$100 cap)
+        let hit2 = exec.note_realized_pnl(-80.0, day2_start); // daily resets to -$80, BUT HWM is now -$160 (-16% >= 15%!)
+        let ok = !hit1 && hit2 && exec.is_killed();
+        scenarios.push(StressTestScenario {
+            id: "utc_midnight_timezone_rollover",
+            name: "UTC Midnight Rollover vs Cumulative Drawdown",
+            passed: ok,
+            what_happened: format!(
+                "Day1 -$80 killed={hit1}; Day2 00:00:01 UTC -$80 reset daily bucket but breached -16% HWM -> killed={hit2}"
+            ),
+            safeguard: "UTC day_bucket resets daily PnL cleanly at 00:00 UTC without ever erasing peak-to-trough HWM drawdown.",
+        });
+    }
+
+    // 7. Partial Fill Accounting
+    {
+        let exec = LiveExecutor::new(LiveExecConfig {
+            mode: ExecMode::DryRun,
+            venue: ExecVenue::Hyperliquid,
+            allowlist: ["wallet_shadow".into()].into_iter().collect(),
+            max_order_usd: 100.0,
+            max_total_usd: 200.0,
+            ..Default::default()
+        });
+        let r_open = exec.submit_signal(&make_req(707, Some(now), Some("calm"))).await;
+        // Simulate partial fill close (50% closed, 50% remaining) and verify exact remaining notional matches exchange!
+        let half = r_open.notional_usd * 0.5;
+        let _ = exec.close_signal_position("wallet_shadow", "BTC", "long", half, Some("0.0005"), None).await;
+        let recon_mid = exec.apply_reconcile_with_stops(
+            &[PositionSnapshot { symbol: "BTC".into(), signed_notional_usd: half, quantity: 0.0005 }],
+            Some(&[OpenOrderSnapshot {
+                symbol: "BTC".into(),
+                side: "SELL".into(),
+                reduce_only: true,
+                is_stop: true,
+                quantity: 0.0005,
+                close_position: false,
+                client_order_id: r_open.stop_client_order_id.clone(),
+            }]),
+            now,
+        );
+        let _ = exec.close_signal_position("wallet_shadow", "BTC", "long", half, Some("0.0005"), None).await;
+        let recon_flat = exec.apply_reconcile_snapshot(&[], now);
+        let ok = r_open.kind == ExecOutcomeKind::DryRunSimulated && recon_mid.ok && recon_flat.ok && !exec.is_killed();
+        scenarios.push(StressTestScenario {
+            id: "partial_fill_accounting",
+            name: "Partial Fill Notional & Reconciliation Accounting",
+            passed: ok,
+            what_happened: format!(
+                "Opened ${:.2}, closed half (${:.2}), mid-reconcile ok={}, final flat-reconcile ok={}",
+                r_open.notional_usd, half, recon_mid.ok, recon_flat.ok
+            ),
+            safeguard: "Tracks exact filled totalSz * avgPx and fractional closes so partial fills reconcile with zero phantom drift.",
+        });
+    }
+
+    let passed_count = scenarios.iter().filter(|s| s.passed).count();
+    let total_count = scenarios.len();
+    StressTestSuiteReport {
+        all_passed: passed_count == total_count,
+        passed_count,
+        total_count,
+        ran_at: now,
+        scenarios,
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KillBody {
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub flatten_positions: bool,
+}
+
+/// `GET /api/live-exec/status` — strictly admin-guarded on proxied hosts (prevents cross-tenant exposure).
 pub async fn get_status(State(state): State<AppState>, headers: HeaderMap) -> ApiResult<Json<Value>> {
-    require_operator_auth(&state, &headers, "read live execution status").await?;
+    require_strict_admin_auth(&state, &headers, "read live execution status")?;
     Ok(Json(state.live_exec.status_json()))
 }
 
-/// `POST /api/live-exec/kill` — strictly admin-guarded emergency kill switch.
+/// `GET /api/live-exec/stress-test` — runs isolated deterministic 7-scenario failure-mode stress suite.
+pub async fn get_stress_test(State(state): State<AppState>, headers: HeaderMap) -> ApiResult<Json<Value>> {
+    require_strict_admin_auth(&state, &headers, "run execution stress-test diagnostics")?;
+    let report = run_failure_mode_stress_tests().await;
+    let val = serde_json::to_value(report)
+        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, format!("serialize stress test: {e}")))?;
+    Ok(Json(val))
+}
+
+/// `POST /api/live-exec/kill` — strictly admin-guarded emergency kill switch (optional `flattenPositions: true`).
+/// When `flattenPositions == false`, preserves resting protective stops while cancelling entry orders.
+/// When `flattenPositions == true`, flattens tracked positions FIRST and then cancels all remaining orders.
 pub async fn post_kill(
     State(state): State<AppState>,
     headers: HeaderMap,
     body: Option<Json<KillBody>>,
 ) -> ApiResult<Json<Value>> {
     require_strict_admin_auth(&state, &headers, "engage live execution kill switch")?;
-    let reason = body
-        .and_then(|Json(b)| b.reason)
-        .unwrap_or_else(|| "api_kill_switch".into());
-    let resp = state.live_exec.engage_kill_switch(&reason);
+    let (reason, flatten) = match body {
+        Some(Json(b)) => (
+            b.reason.unwrap_or_else(|| "api_kill_switch".into()),
+            b.flatten_positions,
+        ),
+        None => ("api_kill_switch".into(), false),
+    };
+    let mut resp = state.live_exec.engage_kill_switch(&reason);
+    if let Some(obj) = resp.as_object_mut() {
+        obj.insert("flattenRequested".into(), json!(flatten));
+        obj.insert("protectiveStopsPreserved".into(), json!(!flatten));
+    }
     let exec = state.live_exec.clone();
     tokio::spawn(async move {
-        exec.cancel_open_orders_best_effort().await;
+        if flatten {
+            exec.flatten_tracked_positions_best_effort().await;
+            exec.cancel_open_orders_best_effort(false).await;
+        } else {
+            exec.cancel_open_orders_best_effort(true).await;
+        }
     });
     Ok(Json(resp))
 }
@@ -2265,6 +3500,9 @@ mod tests {
             risk_mult,
             paper_trade_id: Some(42),
             max_notional_override_usd: None,
+            quote_ts_ms: None,
+            idempotency_key: None,
+            regime: None,
         }
     }
 
@@ -2338,6 +3576,9 @@ mod tests {
             risk_mult: 1.0,
             paper_trade_id: Some(7),
             max_notional_override_usd: Some(50.0),
+            quote_ts_ms: None,
+            idempotency_key: None,
+            regime: None,
         };
         let p_short = build_entry_and_stop_orders(&short_5pct, 10_000.0, 1).unwrap();
         assert!(p_short.notional_usd <= 50.0 + 1e-6);
@@ -2366,8 +3607,10 @@ mod tests {
         assert!(r1.detail.contains("STOP_MARKET"));
         assert!(r1.quantity.is_some() && r1.stop_client_order_id.is_some());
 
-        // Second order would exceed $150 total cap ($90 + $90 > $150) -> blocked!
-        let r2 = exec.submit_signal(&sample_req("gate_alert", 1.0)).await;
+        // Second order (distinct id) would exceed $150 total cap ($90 + $90 > $150) -> blocked!
+        let mut req2 = sample_req("gate_alert", 1.0);
+        req2.paper_trade_id = Some(43);
+        let r2 = exec.submit_signal(&req2).await;
         assert_eq!(r2.kind, ExecOutcomeKind::Blocked);
         assert!(r2.detail.contains("total live notional cap"));
 
@@ -2376,7 +3619,9 @@ mod tests {
             .close_signal_position("gate_alert", "BTC", "long", r1.notional_usd, r1.quantity.as_deref(), r1.stop_client_order_id.as_deref())
             .await;
         assert_eq!(rc.kind, ExecOutcomeKind::DryRunSimulated);
-        let r3 = exec.submit_signal(&sample_req("gate_alert", 1.0)).await;
+        let mut req3 = sample_req("gate_alert", 1.0);
+        req3.paper_trade_id = Some(44);
+        let r3 = exec.submit_signal(&req3).await;
         assert_eq!(r3.kind, ExecOutcomeKind::DryRunSimulated);
 
         // Daily loss reaching -$50 auto-engages kill switch.
@@ -2406,7 +3651,7 @@ mod tests {
 
         // Unexpected exchange position triggers mismatch & engages kill switch!
         let bad = exec.apply_reconcile_snapshot(
-            &[PositionSnapshot { symbol: "ETHUSDT".into(), signed_notional_usd: 250.0 }],
+            &[PositionSnapshot { symbol: "ETHUSDT".into(), signed_notional_usd: 250.0, quantity: 0.1 }],
             2000,
         );
         assert!(!bad.ok);
@@ -2504,6 +3749,9 @@ mod tests {
             risk_mult: 1.0,
             paper_trade_id: Some(8),
             max_notional_override_usd: Some(50.0),
+            quote_ts_ms: None,
+            idempotency_key: None,
+            regime: None,
         };
         let r_btc = dry_hl.submit_signal(&btc_micro).await;
         assert_eq!(r_btc.kind, ExecOutcomeKind::DryRunSimulated, "$50 BTC must work on HL 5-decimal sizing");
@@ -2521,6 +3769,9 @@ mod tests {
             risk_mult: 1.0,
             paper_trade_id: Some(7),
             max_notional_override_usd: Some(80.0),
+            quote_ts_ms: None,
+            idempotency_key: None,
+            regime: None,
         };
         let r1 = dry_hl.submit_signal(&hype_req).await;
         assert_eq!(r1.kind, ExecOutcomeKind::DryRunSimulated);
@@ -2531,5 +3782,64 @@ mod tests {
             .await;
         assert_eq!(rc.kind, ExecOutcomeKind::DryRunSimulated);
         assert_eq!(rc.symbol, "HYPE");
+    }
+
+    #[tokio::test]
+    async fn all_seven_failure_mode_stress_tests_pass() {
+        let report = run_failure_mode_stress_tests().await;
+        assert_eq!(report.total_count, 7);
+        for s in &report.scenarios {
+            assert!(s.passed, "stress test {} failed: {}", s.id, s.what_happened);
+        }
+        assert!(report.all_passed);
+    }
+
+    #[test]
+    fn exchange_equity_sync_never_double_counts_realized_pnl_and_handles_zero_equity_and_dust_stops() {
+        // 1. Winning day must NOT double-count +$250 into peak_equity and falsely kill on next 60s tick!
+        let exec = LiveExecutor::new(LiveExecConfig {
+            mode: ExecMode::DryRun,
+            allowlist: ["wallet_shadow".into()].into_iter().collect(),
+            max_daily_loss_usd: 100.0,
+            max_drawdown_pct: 15.0,
+            ..Default::default()
+        });
+        assert!(!exec.sync_account_equity(1_000.0, 1_000));
+        assert!(!exec.sync_account_equity(1_250.0, 2_000)); // +$250 winning day
+        exec.sync_utc_day_realized_pnl(250.0, 2_000);
+        // Next tick reads same $1,250 equity -> MUST NOT falsely trip kill switch!
+        assert!(!exec.sync_account_equity(1_250.0, 3_000));
+        assert!(!exec.is_killed());
+
+        // 2. Wiped $0.00 equity MUST trip 100% HWM drawdown kill switch!
+        assert!(exec.sync_account_equity(0.0, 4_000));
+        assert!(exec.is_killed());
+
+        // 3. Dust protective stop covering <95% of open position quantity MUST fail stop audit!
+        let gaps = reconcile_protective_stops(
+            &[PositionSnapshot { symbol: "BTCUSDT".into(), signed_notional_usd: 1_000.0, quantity: 0.01 }],
+            &[OpenOrderSnapshot {
+                symbol: "BTCUSDT".into(),
+                side: "SELL".into(),
+                reduce_only: true,
+                is_stop: true,
+                quantity: 0.001, // only 10% covered!
+                close_position: false,
+                client_order_id: None,
+            }],
+        );
+        assert_eq!(gaps.len(), 1);
+        assert!(gaps[0].contains("<95%"));
+
+        // 4. Explicit policy file failure MUST fail closed on Testnet/Live!
+        let bad_pol = LiveExecConfig {
+            mode: ExecMode::Testnet,
+            allowlist: ["wallet_shadow".into()].into_iter().collect(),
+            api_key: "k".into(),
+            api_secret: "s".into(),
+            explicit_policy_failed: true,
+            ..Default::default()
+        };
+        assert!(bad_pol.arm_block_reason().is_some_and(|r| r.contains("TRADOOR_POLICY_FILE")));
     }
 }

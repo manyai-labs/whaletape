@@ -59,6 +59,10 @@ pub struct AppState {
     pub market_maker: Arc<crate::market_maker::MarketMaker>,
     /// Opt-in micro-capital live execution adapter (strictly `off` by default).
     pub live_exec: Arc<crate::live_exec::LiveExecutor>,
+    /// Schema-validated deterministic trading policy & plain-English rules.
+    pub trading_policy: Arc<crate::trading_policy::LoadedTradingPolicy>,
+    /// Deterministic market regime classifier (`calm` | `ranging` | `nervous` | `free_fall`).
+    pub market_regime: Arc<crate::market_regime::MarketRegimeService>,
     /// Event-driven multi-pillar confluence alert tracker & ring buffer.
     pub confluence_alerts: Arc<whale_alerts::ConfluenceAlerts>,
     /// Absent when no Telegram bot token was given.
@@ -258,7 +262,11 @@ pub fn router(state: AppState, data_dir: PathBuf, web_dir: Option<PathBuf>) -> R
         .route("/ai-trader/sheet", get(crate::ai_trader::get_sheet))
         .route("/daily-report", get(crate::daily_report::get_daily_report))
         .route("/live-exec/status", get(crate::live_exec::get_status))
+        .route("/live-exec/policy", get(crate::trading_policy::get_policy))
+        .route("/live-exec/stress-test", get(crate::live_exec::get_stress_test))
         .route("/live-exec/kill", axum::routing::post(crate::live_exec::post_kill))
+        .route("/whales/regime", get(crate::market_regime::get_regime))
+        .route("/whales/nightly-review", get(crate::market_regime::get_nightly_review))
         .route("/whales/visual/heatmap.png", get(heatmap_vision::get_heatmap_png))
         .route("/whales/visual/verify", axum::routing::post(decisions::post_visual_verify))
         .route("/whales/positions", get(whale_positions))

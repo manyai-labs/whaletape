@@ -47,6 +47,7 @@ mod news_story;
 mod news_tg;
 mod ai_trader;
 mod market_maker;
+mod market_regime;
 mod daily_report;
 mod news_wm;
 mod notify;
@@ -66,6 +67,7 @@ mod signals;
 mod telegram;
 mod trade_hub;
 mod trades;
+mod trading_policy;
 mod training;
 mod whale_alerts;
 mod whale_brief;
@@ -298,6 +300,15 @@ struct Cli {
     /// UTC hour the daily report goes out (0-23). 12 UTC is 7:00 in Toronto in winter.
     #[arg(long, env = "TRADOOR_DAILY_REPORT_HOUR_UTC", default_value_t = 12)]
     daily_report_hour_utc: u32,
+    /// Optional path to a structured, schema-validated trading policy JSON file.
+    #[arg(long, env = "TRADOOR_POLICY_FILE", default_value = "")]
+    policy_file: String,
+    /// Night Shift read-only post-trade diagnostic review (`reports/improvements.md`): `on` or `off`. Never auto-applies.
+    #[arg(long, env = "TRADOOR_NIGHTLY_REVIEW", default_value = "off")]
+    nightly_review: String,
+    /// Optional UTC hour override for the Night Shift diagnostic review (0-23; defaults to policy file or 02:00 UTC).
+    #[arg(long, env = "TRADOOR_NIGHTLY_REVIEW_HOUR_UTC")]
+    nightly_review_hour_utc: Option<u32>,
 }
 
 #[derive(Subcommand)]
@@ -552,7 +563,16 @@ async fn main() -> anyhow::Result<()> {
             confluence_alerts.load(&pool).await;
             let market_maker = market_maker::MarketMaker::new(&cli.market_maker, cli.market_maker_daily_loss_usd);
             market_maker.start(work.clone(), doh.clone(), confluence_alerts.clone());
-            let live_exec = live_exec::LiveExecutor::from_env();
+            let mut loaded_policy = trading_policy::load_policy(&cli.data_dir, Some(&cli.policy_file));
+            if matches!(cli.nightly_review.trim().to_ascii_lowercase().as_str(), "on" | "true" | "1" | "yes") {
+                loaded_policy.policy.nightly_review.enabled = true;
+            }
+            if let Some(h) = cli.nightly_review_hour_utc {
+                loaded_policy.policy.nightly_review.hour_utc = h.min(23);
+            }
+            let trading_policy = Arc::new(loaded_policy);
+            let market_regime = market_regime::MarketRegimeService::new();
+            let live_exec = live_exec::LiveExecutor::from_env_with_policy(&trading_policy);
             let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
             let state = api::AppState {
                 econ,
@@ -571,6 +591,8 @@ async fn main() -> anyhow::Result<()> {
                 ai_trader,
                 market_maker,
                 live_exec,
+                trading_policy,
+                market_regime,
                 confluence_alerts,
                 telegram,
                 discord,
@@ -599,6 +621,8 @@ async fn main() -> anyhow::Result<()> {
             news::spawn(state.clone());
             ai_trader::spawn(state.clone());
             daily_report::spawn(state.clone(), daily_report::parse_schedule(&cli.daily_report, cli.daily_report_hour_utc));
+            market_regime::spawn_nightly_review(state.clone());
+            state.market_regime.clone().spawn_refresher(state.clone());
             retention::spawn(state.work.clone(), state.market_maker.epoch_ms());
             state.live_exec.clone().spawn_reconcile_loop();
             let app = api::router(state, cli.data_dir.clone(), cli.web_dir.clone());
