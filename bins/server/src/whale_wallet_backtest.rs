@@ -80,6 +80,7 @@ fn default_size_value() -> f64 { 20.0 }
 fn default_leverage() -> f64 { 2.0 }
 fn default_slippage_bps() -> f64 { 5.0 }
 fn default_fee_bps() -> f64 { 4.5 }
+fn default_funding_bps_8h() -> f64 { crate::trading_policy::DEFAULT_FUNDING_BPS_8H }
 fn default_min_consensus() -> usize { 1 }
 fn default_max_positions() -> usize { 6 }
 
@@ -102,6 +103,9 @@ pub struct BacktestConfig {
     pub slippage_bps: f64,
     #[serde(default = "default_fee_bps")]
     pub fee_bps: f64,
+    /// Perpetual funding cost drag in basis points per 8 hours (default 1.0 bps/8h; 0 disables).
+    #[serde(default = "default_funding_bps_8h")]
+    pub funding_bps_8h: f64,
     #[serde(default)]
     pub stop_loss_pct: Option<f64>,
     #[serde(default)]
@@ -125,6 +129,7 @@ impl Default for BacktestConfig {
             lag_ms: 0,
             slippage_bps: default_slippage_bps(),
             fee_bps: default_fee_bps(),
+            funding_bps_8h: default_funding_bps_8h(),
             stop_loss_pct: None,
             take_profit_pct: None,
             coins: Vec::new(),
@@ -148,6 +153,8 @@ pub struct WalletCopyTrade {
     pub gross_pnl_usd: f64,
     pub fees_usd: f64,
     pub slippage_usd: f64,
+    #[serde(default)]
+    pub funding_usd: f64,
     pub net_pnl_usd: f64,
     pub return_pct: f64,
     pub exit_reason: String,
@@ -194,11 +201,15 @@ pub struct BacktestSummary {
     pub avg_loss_usd: f64,
     pub sharpe: f64,
     pub sortino: f64,
+    pub calmar: f64,
     pub total_fees_usd: f64,
     pub total_slippage_usd: f64,
+    pub total_funding_usd: f64,
     pub avg_hold_ms: i64,
     pub benchmark_coin: Option<String>,
     pub benchmark_return_pct: Option<f64>,
+    pub benchmark_max_drawdown_pct: Option<f64>,
+    pub benchmark_sharpe: Option<f64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -502,6 +513,11 @@ pub fn simulate_wallet_copy(
     } else {
         0.0
     };
+    let funding_rate_8h = if cfg.funding_bps_8h.is_finite() {
+        cfg.funding_bps_8h.clamp(0.0, 50.0) / 10_000.0
+    } else {
+        0.0
+    };
     let sl_pct = cfg
         .stop_loss_pct
         .filter(|v| v.is_finite() && *v > 0.0 && *v < 95.0);
@@ -609,8 +625,15 @@ pub fn simulate_wallet_copy(
         let exit_fee = (exec_exit_px * pos.qty) * fee_rate;
         let total_fees = pos.entry_fee + exit_fee;
         let total_slip = pos.entry_slip_usd + exit_slip_usd;
+        let clamped_exit_t = exit_time.max(pos.entry_time);
+        let hold_ms = (clamped_exit_t - pos.entry_time).max(0) as f64;
+        let funding_usd = if funding_rate_8h > 0.0 && hold_ms > 0.0 {
+            pos.notional_usd * funding_rate_8h * (hold_ms / (8.0 * 3_600_000.0))
+        } else {
+            0.0
+        };
         let eq_before = *equity;
-        let raw_net = gross_pnl - total_slip - total_fees;
+        let raw_net = gross_pnl - total_slip - total_fees - funding_usd;
         let net_pnl = raw_net.max(-pos.margin_usd.min(eq_before));
         *equity = (*equity + net_pnl).max(0.0);
         if *equity > *peak_equity {
@@ -642,23 +665,24 @@ pub fn simulate_wallet_copy(
             coin: pos.coin,
             side: if pos.dir > 0 { "long".into() } else { "short".into() },
             entry_time: pos.entry_time,
-            exit_time: exit_time.max(pos.entry_time),
+            exit_time: clamped_exit_t,
             entry_px: finite(pos.exec_entry_px),
             exit_px: finite(exec_exit_px),
             notional_usd: finite(pos.notional_usd),
             gross_pnl_usd: finite(gross_pnl),
             fees_usd: finite(total_fees),
             slippage_usd: finite(total_slip),
+            funding_usd: finite(funding_usd),
             net_pnl_usd: finite(net_pnl),
             return_pct: finite(return_pct),
             exit_reason: exit_reason.to_string(),
             source_wallet: pos.source_wallet,
         });
         equity_curve.push(EquityPoint {
-            t: exit_time.max(pos.entry_time),
+            t: clamped_exit_t,
             equity: finite(*equity),
             drawdown_pct: finite(dd_pct),
-            benchmark_equity: bench_eq_at(exit_time.max(pos.entry_time)),
+            benchmark_equity: bench_eq_at(clamped_exit_t),
         });
     };
 
@@ -942,6 +966,7 @@ pub fn simulate_wallet_copy(
     let mut gross_loss = 0.0f64;
     let mut total_fees = 0.0f64;
     let mut total_slip = 0.0f64;
+    let mut total_funding = 0.0f64;
     let mut total_hold_ms: i128 = 0;
 
     let mut coin_map: HashMap<String, (usize, usize, f64, f64)> = HashMap::new();
@@ -960,6 +985,7 @@ pub fn simulate_wallet_copy(
         }
         total_fees += t.fees_usd;
         total_slip += t.slippage_usd;
+        total_funding += t.funding_usd;
         total_hold_ms += i128::from(t.exit_time.saturating_sub(t.entry_time).max(0));
         let entry = coin_map.entry(t.coin.clone()).or_insert((0, 0, 0.0, 0.0));
         entry.0 += 1;
@@ -1044,10 +1070,21 @@ pub fn simulate_wallet_copy(
         (0.0, 0.0)
     };
 
+    let span_days_all = (end_t.saturating_sub(start_t).max(DAY_MS) as f64) / (DAY_MS as f64);
+    let calmar = if total_trades > 0 {
+        let ann_ret = net_profit_pct * (365.0 / span_days_all);
+        (ann_ret / max_dd_pct.max(0.5)).clamp(-50.0, 50.0)
+    } else {
+        0.0
+    };
+
     let benchmark_return_pct = match (bench_start_px, bench_series.and_then(|s| resolve_benchmark_price(s, end_t))) {
         (Some(s), Some(e)) if s > 0.0 && e.is_finite() => Some(finite(((e - s) / s) * 100.0)),
         _ => None,
     };
+    let (benchmark_max_drawdown_pct, benchmark_sharpe) = bench_series
+        .map(|s| compute_benchmark_risk(s, start_t, end_t))
+        .unwrap_or((None, None));
 
     let mut by_coin: Vec<CoinBreakdown> = coin_map
         .into_iter()
@@ -1091,16 +1128,62 @@ pub fn simulate_wallet_copy(
             avg_loss_usd: finite(avg_loss_usd),
             sharpe: finite(sharpe),
             sortino: finite(sortino),
+            calmar: finite(calmar),
             total_fees_usd: finite(total_fees),
             total_slippage_usd: finite(total_slip),
+            total_funding_usd: finite(total_funding),
             avg_hold_ms,
             benchmark_coin,
             benchmark_return_pct,
+            benchmark_max_drawdown_pct,
+            benchmark_sharpe,
         },
         equity_curve: downsample_equity(equity_curve, MAX_EQUITY_POINTS),
         by_coin,
         trades,
     }
+}
+
+/// Computes buy-and-hold max drawdown % and annualized Sharpe over `[start_t, end_t]`.
+fn compute_benchmark_risk(series: &[CandlePoint], start_t: i64, end_t: i64) -> (Option<f64>, Option<f64>) {
+    let pts: Vec<f64> = series
+        .iter()
+        .filter(|c| c.t >= start_t && c.t <= end_t && c.c.is_finite() && c.c > 0.0)
+        .map(|c| c.c)
+        .collect();
+    if pts.len() < 2 {
+        return (None, None);
+    }
+    let mut peak = pts[0];
+    let mut max_dd = 0.0f64;
+    let mut rets = Vec::with_capacity(pts.len() - 1);
+    for w in pts.windows(2) {
+        let prev = w[0];
+        let cur = w[1];
+        if cur > peak {
+            peak = cur;
+        }
+        let dd = ((peak - cur).max(0.0) / peak) * 100.0;
+        if dd > max_dd {
+            max_dd = dd;
+        }
+        rets.push((cur - prev) / prev);
+    }
+    let span_days = (end_t.saturating_sub(start_t).max(DAY_MS) as f64) / (DAY_MS as f64);
+    let n = rets.len() as f64;
+    let mean = rets.iter().sum::<f64>() / n;
+    let var = if rets.len() >= 2 {
+        rets.iter().map(|r| (r - mean).powi(2)).sum::<f64>() / (n - 1.0)
+    } else {
+        0.0
+    };
+    let std = var.sqrt();
+    let sharpe = if std > 1e-12 {
+        Some(((mean / std) * (n * (365.0 / span_days)).sqrt()).clamp(-20.0, 20.0))
+    } else {
+        Some(0.0)
+    };
+    (Some(finite(max_dd)), sharpe.map(finite))
 }
 
 // ---------------------------------------------------------------- Cached Fetcher Service
@@ -1355,12 +1438,21 @@ impl WalletBacktestService {
     }
 
     pub async fn fetch_candles(&self, coin: &str, days: u32) -> anyhow::Result<Vec<CandlePoint>> {
+        self.fetch_candles_with_ttl(coin, days, CACHE_TTL).await
+    }
+
+    pub async fn fetch_candles_with_ttl(
+        &self,
+        coin: &str,
+        days: u32,
+        ttl: Duration,
+    ) -> anyhow::Result<Vec<CandlePoint>> {
         let canon = canonical_coin(coin);
         let days = days.clamp(1, 90);
         let key = (canon.clone(), days);
         if let Ok(cache) = self.candles_cache.lock()
             && let Some((at, rows)) = cache.get(&key)
-            && at.elapsed() < CACHE_TTL
+            && at.elapsed() < ttl
         {
             return Ok(rows.clone());
         }
@@ -1368,7 +1460,7 @@ impl WalletBacktestService {
         let _singleflight = gate.lock().await;
         if let Ok(cache) = self.candles_cache.lock()
             && let Some((at, rows)) = cache.get(&key)
-            && at.elapsed() < CACHE_TTL
+            && at.elapsed() < ttl
         {
             return Ok(rows.clone());
         }
@@ -1564,6 +1656,315 @@ pub fn evaluate_lead_lag_copyability(
         retention_5m_pct: (retention * 10.0).round() / 10.0,
         avg_hold_ms,
         hft_warning,
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WalkForwardPeriod {
+    pub index: usize,
+    pub from_ms: i64,
+    pub to_ms: i64,
+    pub trades: usize,
+    pub net_profit_pct: f64,
+    pub max_drawdown_pct: f64,
+    pub sharpe: f64,
+    pub calmar: f64,
+    pub total_costs_usd: f64,
+    pub benchmark_return_pct: Option<f64>,
+    pub benchmark_max_drawdown_pct: Option<f64>,
+    pub beat_benchmark_risk_adj: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WalkForwardGate {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub passed: bool,
+    pub detail: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WalkForwardExam {
+    pub passed: bool,
+    /// `"PASS" | "WARN" | "REFUSE"`
+    pub verdict: &'static str,
+    pub active_periods: usize,
+    pub positive_periods: usize,
+    pub total_periods: usize,
+    pub gates: Vec<WalkForwardGate>,
+    pub refuse_reasons: Vec<String>,
+    pub periods: Vec<WalkForwardPeriod>,
+}
+
+/// Evaluates realistic out-of-sample Walk-Forward Quant Exam gates across rolling non-overlapping
+/// chronological windows (zero future peeking, deducting fees + slippage + funding).
+/// Replaces unrealistic "beat buy-and-hold in every period" with positive out-of-sample expectancy,
+/// sample size, window consistency, risk-adjusted benchmark outperformance (lower DD OR higher Sharpe/Calmar),
+/// and +1m lag survival.
+pub fn evaluate_walk_forward_exam(
+    series: &[WalletFillSeries],
+    candles: &HashMap<String, Vec<CandlePoint>>,
+    base_cfg: &BacktestConfig,
+    full_result: &WalletBacktestResult,
+    copyability: &LeadLagCopyability,
+    gates_cfg: &crate::trading_policy::QuantExamGates,
+) -> WalkForwardExam {
+    let coin_filter: HashSet<String> = base_cfg
+        .coins
+        .iter()
+        .map(|c| canonical_coin(c))
+        .filter(|c| !c.is_empty())
+        .collect();
+    let lag_ms = base_cfg.lag_ms.clamp(0, 3_600_000);
+
+    let mut min_t = i64::MAX;
+    let mut max_t = i64::MIN;
+    for s in series {
+        for f in &s.fills {
+            if !coin_filter.is_empty() && !coin_filter.contains(&f.coin) {
+                continue;
+            }
+            if f.time < min_t {
+                min_t = f.time;
+            }
+            if f.time > max_t {
+                max_t = f.time;
+            }
+        }
+    }
+    if min_t == i64::MAX || max_t <= min_t {
+        for (coin, pts) in candles {
+            if !coin_filter.is_empty() && !coin_filter.contains(coin) {
+                continue;
+            }
+            if let Some(first) = pts.first() {
+                min_t = min_t.min(first.t);
+            }
+            if let Some(last) = pts.last() {
+                max_t = max_t.max(last.t);
+            }
+        }
+    }
+    let span_ms = if max_t > min_t { max_t - min_t } else { 0 };
+    let num_periods: usize = if span_ms >= 20 * DAY_MS {
+        4
+    } else if span_ms >= 6 * DAY_MS {
+        3
+    } else if span_ms > 0 {
+        2
+    } else {
+        0
+    };
+
+    let mut periods = Vec::with_capacity(num_periods);
+    if num_periods > 0 {
+        let step = (span_ms / (num_periods as i64)).max(1);
+        for i in 0..num_periods {
+            let p_start = min_t.saturating_add((i as i64).saturating_mul(step));
+            let p_end = if i + 1 == num_periods {
+                max_t.saturating_add(1)
+            } else {
+                min_t.saturating_add(((i + 1) as i64).saturating_mul(step))
+            };
+            let win_series: Vec<WalletFillSeries> = series
+                .iter()
+                .map(|ws| {
+                    // Strip leading orphan `Close *` fills per coin so closing a prior-window position
+                    // never invents a phantom new entry inside this rolling window.
+                    let mut opened_coins: HashSet<String> = HashSet::new();
+                    let mut fills = Vec::new();
+                    for f in &ws.fills {
+                        if f.time < p_start || f.time.saturating_add(lag_ms) >= p_end {
+                            continue;
+                        }
+                        if !coin_filter.is_empty() && !coin_filter.contains(&f.coin) {
+                            continue;
+                        }
+                        let is_close = f.dir.to_ascii_lowercase().starts_with("close");
+                        if is_close && !opened_coins.contains(&f.coin) {
+                            continue;
+                        }
+                        if !is_close {
+                            opened_coins.insert(f.coin.clone());
+                        }
+                        fills.push(f.clone());
+                    }
+                    WalletFillSeries {
+                        wallet: ws.wallet.clone(),
+                        label: ws.label.clone(),
+                        account_value: ws.account_value,
+                        fills,
+                    }
+                })
+                .collect();
+            // Strictly slice candles whose close (`c.t + bar_ms`) occurs at or before `p_end` (zero future lookahead).
+            let mut win_candles: HashMap<String, Vec<CandlePoint>> = HashMap::new();
+            for (coin, pts) in candles {
+                let bar_ms = infer_bar_ms(pts);
+                let sliced: Vec<CandlePoint> = pts
+                    .iter()
+                    .filter(|c| c.t >= p_start.saturating_sub(3_600_000) && c.t.saturating_add(bar_ms) <= p_end)
+                    .cloned()
+                    .collect();
+                if !sliced.is_empty() {
+                    win_candles.insert(coin.clone(), sliced);
+                }
+            }
+            let r = simulate_wallet_copy(&win_series, &win_candles, base_cfg);
+            let s = &r.summary;
+            let beat_risk_adj = match (s.benchmark_return_pct, s.benchmark_max_drawdown_pct, s.benchmark_sharpe) {
+                (Some(bret), Some(bdd), Some(bsh)) => {
+                    s.total_trades > 0
+                        && s.net_profit_pct > 0.0
+                        && ((s.max_drawdown_pct < bdd && (s.net_profit_pct >= 0.5 || s.net_profit_pct >= bret))
+                            || s.sharpe > bsh
+                            || s.net_profit_pct >= bret)
+                }
+                (Some(bret), _, _) => s.total_trades > 0 && s.net_profit_pct > 0.0 && s.net_profit_pct >= bret,
+                _ => s.total_trades > 0 && s.net_profit_pct > 0.0,
+            };
+            periods.push(WalkForwardPeriod {
+                index: i + 1,
+                from_ms: p_start,
+                to_ms: p_end.saturating_sub(1),
+                trades: s.total_trades,
+                net_profit_pct: finite(s.net_profit_pct),
+                max_drawdown_pct: finite(s.max_drawdown_pct),
+                sharpe: finite(s.sharpe),
+                calmar: finite(s.calmar),
+                total_costs_usd: finite(s.total_fees_usd + s.total_slippage_usd + s.total_funding_usd),
+                benchmark_return_pct: s.benchmark_return_pct,
+                benchmark_max_drawdown_pct: s.benchmark_max_drawdown_pct,
+                beat_benchmark_risk_adj: beat_risk_adj,
+            });
+        }
+    }
+
+    let active_periods = periods.iter().filter(|p| p.trades > 0).count();
+    let positive_periods = periods
+        .iter()
+        .filter(|p| p.trades > 0 && p.net_profit_pct > 0.0)
+        .count();
+    let pos_ratio = if active_periods > 0 {
+        (positive_periods as f64) / (active_periods as f64)
+    } else {
+        0.0
+    };
+
+    let sum = &full_result.summary;
+    let total_costs = sum.total_fees_usd + sum.total_slippage_usd + sum.total_funding_usd;
+    let sample_ok = sum.total_trades >= gates_cfg.min_total_trades && active_periods >= gates_cfg.min_active_periods;
+    let expectancy_ok = sum.total_trades > 0 && sum.net_profit_pct > 0.0 && sum.expectancy_usd > 0.0;
+    let consistency_ok = active_periods >= gates_cfg.min_active_periods && pos_ratio >= gates_cfg.min_positive_period_ratio;
+    let dd_ok = sum.max_drawdown_pct <= gates_cfg.max_drawdown_pct;
+    let bench_edge_ok = if !gates_cfg.require_benchmark_risk_edge {
+        dd_ok
+    } else if !dd_ok || sum.net_profit_pct <= 0.0 {
+        false
+    } else {
+        match (sum.benchmark_return_pct, sum.benchmark_max_drawdown_pct, sum.benchmark_sharpe) {
+            (Some(bret), Some(bdd), Some(bsh)) => {
+                (sum.max_drawdown_pct < bdd && (sum.net_profit_pct >= 0.5 || sum.net_profit_pct >= bret))
+                    || sum.sharpe > bsh
+                    || (sum.net_profit_pct > bret && sum.max_drawdown_pct <= bdd + 2.0)
+            }
+            (Some(bret), _, _) => sum.net_profit_pct >= bret || (sum.net_profit_pct >= 0.5 && sum.max_drawdown_pct <= gates_cfg.max_drawdown_pct * 0.5),
+            _ => dd_ok,
+        }
+    };
+    let lag_ok = sum.total_trades > 0
+        && !copyability.hft_warning
+        && copyability.net_pct_1m >= gates_cfg.min_lag_1m_net_pct;
+
+    let bench_detail = match (sum.benchmark_return_pct, sum.benchmark_max_drawdown_pct, sum.benchmark_sharpe) {
+        (Some(bret), Some(bdd), Some(bsh)) => format!(
+            "Strat {:+.1}% / DD {:.1}% / Sh {:.2} vs B&H {:+.1}% / DD {:.1}% / Sh {:.2}",
+            sum.net_profit_pct, sum.max_drawdown_pct, sum.sharpe, bret, bdd, bsh
+        ),
+        (Some(bret), _, _) => format!(
+            "Strat {:+.1}% / DD {:.1}% vs B&H {:+.1}% (max DD cap {:.0}%)",
+            sum.net_profit_pct, sum.max_drawdown_pct, bret, gates_cfg.max_drawdown_pct
+        ),
+        _ => format!(
+            "DD {:.1}% (max {:.0}%), Calmar {:.2}",
+            sum.max_drawdown_pct, gates_cfg.max_drawdown_pct, sum.calmar
+        ),
+    };
+
+    let gates = vec![
+        WalkForwardGate {
+            id: "sample_size",
+            label: "Sample & Windows",
+            passed: sample_ok,
+            detail: format!(
+                "{}/{} trades across {}/{} active windows",
+                sum.total_trades, gates_cfg.min_total_trades, active_periods, gates_cfg.min_active_periods
+            ),
+        },
+        WalkForwardGate {
+            id: "positive_expectancy",
+            label: "Net Expectancy (Post-Cost)",
+            passed: expectancy_ok,
+            detail: format!(
+                "{:+.2}% net (${:+.2}/trade after ${:.2} fees+slip+funding)",
+                sum.net_profit_pct, sum.expectancy_usd, total_costs
+            ),
+        },
+        WalkForwardGate {
+            id: "period_consistency",
+            label: "Rolling Window Consistency",
+            passed: consistency_ok,
+            detail: format!(
+                "{positive_periods}/{active_periods} active windows positive ({:.0}% vs {:.0}% min)",
+                pos_ratio * 100.0,
+                gates_cfg.min_positive_period_ratio * 100.0
+            ),
+        },
+        WalkForwardGate {
+            id: "benchmark_risk_edge",
+            label: "Risk-Adjusted vs Benchmark",
+            passed: bench_edge_ok,
+            detail: bench_detail,
+        },
+        WalkForwardGate {
+            id: "copyability_lag",
+            label: "+1m Lag Survival",
+            passed: lag_ok,
+            detail: format!(
+                "+1m {:+.2}%, +5m {:+.2}% ({})",
+                copyability.net_pct_1m, copyability.net_pct_5m, copyability.label
+            ),
+        },
+    ];
+
+    let refuse_reasons: Vec<String> = gates
+        .iter()
+        .filter(|g| !g.passed)
+        .map(|g| format!("{}: {}", g.label, g.detail))
+        .collect();
+
+    let critical_ok = sample_ok && expectancy_ok && dd_ok && bench_edge_ok && lag_ok;
+    let all_passed = critical_ok && consistency_ok;
+    let verdict = if all_passed {
+        "PASS"
+    } else if critical_ok && refuse_reasons.len() <= 1 {
+        "WARN"
+    } else {
+        "REFUSE"
+    };
+
+    WalkForwardExam {
+        passed: all_passed,
+        verdict,
+        active_periods,
+        positive_periods,
+        total_periods: periods.len(),
+        gates,
+        refuse_reasons,
+        periods,
     }
 }
 
@@ -1894,6 +2295,14 @@ pub async fn post_wallet_backtest(
 
     let result = simulate_wallet_copy(&series, &candles, &req.config);
     let copyability = evaluate_lead_lag_copyability(&series, &candles, &req.config);
+    let walk_forward_exam = evaluate_walk_forward_exam(
+        &series,
+        &candles,
+        &req.config,
+        &result,
+        &copyability,
+        &state.trading_policy.policy.quant_gates,
+    );
     let total_fills: usize = series.iter().map(|s| s.fills.len()).sum();
 
     let mut payload = json!({
@@ -1906,8 +2315,10 @@ pub async fn post_wallet_backtest(
         "toMs": to_ms,
         "totalFills": total_fills,
         "config": req.config,
+        "quantGates": state.trading_policy.policy.quant_gates,
         "result": result,
         "copyability": copyability,
+        "walkForwardExam": walk_forward_exam,
     });
     if req.include_raw {
         // Compact candle tuples [t, o, h, l, c] keep JSON payload small for instant browser re-sims.
@@ -2391,5 +2802,87 @@ mod tests {
         let losing_copy = evaluate_lead_lag_copyability(&losing_series, &HashMap::new(), &BacktestConfig::default());
         assert_eq!(losing_copy.retention_5m_pct, 0.0);
         assert_ne!(losing_copy.label, "High (Copyable)");
+    }
+
+    #[test]
+    fn funding_cost_calmar_and_walk_forward_exam_pass_vs_refuse() {
+        let base_t = 1_750_000_000_000i64;
+        // 24 days of hourly BTC candles with a realistic -12% mid-period pullback & recovery.
+        let mut btc_candles = Vec::new();
+        for h in 0..(24 * 24) {
+            let t = base_t + h * 3_600_000;
+            let px = if h < 200 {
+                100_000.0 + (h as f64) * 20.0
+            } else if h < 340 {
+                104_000.0 - ((h - 200) as f64) * 90.0 // pullback down to ~91,400 (-12.1% DD)
+            } else {
+                91_400.0 + ((h - 340) as f64) * 50.0
+            };
+            btc_candles.push(CandlePoint { t, o: px, h: px * 1.003, l: px * 0.997, c: px });
+        }
+        let mut candles = HashMap::new();
+        candles.insert("BTC".to_string(), btc_candles.clone());
+
+        // Strong multi-window swing wallet: 10 trades spread evenly across 23 days (all 4 periods), ~12h hold each.
+        let mut good_fills = Vec::new();
+        for i in 0..10i64 {
+            let open_t = base_t + i * (2 * DAY_MS + 10 * 3_600_000);
+            let close_t = open_t + 12 * 3_600_000;
+            let entry_px = 100_000.0;
+            let exit_px = if i % 4 == 3 { 98_500.0 } else { 103_500.0 }; // 75% win rate, small controlled losses
+            good_fills.push(fill(open_t, "BTC", "buy", "Open Long", entry_px, 1.0, 0.0));
+            good_fills.push(fill(close_t, "BTC", "sell", "Close Long", exit_px, 1.0, 1.0));
+        }
+        let good_series = vec![WalletFillSeries {
+            wallet: "0x1111111111111111111111111111111111111111".into(),
+            label: Some("Consistent Swing".into()),
+            account_value: 200_000.0,
+            fills: good_fills,
+        }];
+        let cfg = BacktestConfig {
+            funding_bps_8h: 2.0, // explicit 2 bps / 8h funding drag
+            ..Default::default()
+        };
+        let res = simulate_wallet_copy(&good_series, &candles, &cfg);
+        assert!(res.summary.total_funding_usd > 0.0, "funding must be charged on multi-hour holds");
+        assert!(res.summary.calmar > 0.0);
+        assert!(res.summary.benchmark_max_drawdown_pct.unwrap_or(0.0) > 10.0);
+        let copy = evaluate_lead_lag_copyability(&good_series, &candles, &cfg);
+        let exam = evaluate_walk_forward_exam(
+            &good_series,
+            &candles,
+            &cfg,
+            &res,
+            &copy,
+            &crate::trading_policy::QuantExamGates::default(),
+        );
+        assert_eq!(exam.total_periods, 4);
+        assert!(exam.active_periods >= 3);
+        assert_eq!(exam.verdict, "PASS", "consistent low-DD basket must pass exam: {:?}", exam.refuse_reasons);
+        assert!(exam.passed);
+
+        // Losing / under-sampled basket MUST be REFUSED with explicit reasons!
+        let bad_series = vec![WalletFillSeries {
+            wallet: "0x2222222222222222222222222222222222222222".into(),
+            label: Some("Loser".into()),
+            account_value: 50_000.0,
+            fills: vec![
+                fill(base_t + DAY_MS, "BTC", "buy", "Open Long", 100_000.0, 1.0, 0.0),
+                fill(base_t + DAY_MS + 3_600_000, "BTC", "sell", "Close Long", 94_000.0, 1.0, 1.0),
+            ],
+        }];
+        let bad_res = simulate_wallet_copy(&bad_series, &candles, &cfg);
+        let bad_copy = evaluate_lead_lag_copyability(&bad_series, &candles, &cfg);
+        let bad_exam = evaluate_walk_forward_exam(
+            &bad_series,
+            &candles,
+            &cfg,
+            &bad_res,
+            &bad_copy,
+            &crate::trading_policy::QuantExamGates::default(),
+        );
+        assert_eq!(bad_exam.verdict, "REFUSE");
+        assert!(!bad_exam.passed);
+        assert!(!bad_exam.refuse_reasons.is_empty());
     }
 }
