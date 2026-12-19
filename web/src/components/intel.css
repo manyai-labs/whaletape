@@ -618,6 +618,12 @@ button.wi-kpi:focus-visible {
   color: var(--bull);
 }
 
+.wi-badge.bear {
+  border-color: color-mix(in oklab, var(--bear) 55%, var(--border));
+  background: color-mix(in oklab, var(--bear) 14%, var(--surface));
+  color: var(--bear);
+}
+
 .wi-badge.warn {
   border-color: color-mix(in oklab, var(--warn) 60%, var(--border));
   background: color-mix(in oklab, var(--warn) 22%, var(--surface));

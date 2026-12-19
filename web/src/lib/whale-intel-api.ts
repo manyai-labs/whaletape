@@ -12,13 +12,17 @@ import type {
   LeaderboardSort,
   LeaderboardWindow,
   LiquidityMagnetMap,
+  MarketRegimeSnapshot,
   MultiVenueLeaderboardSnapshot,
   ShadowPromotionStatus,
   ShadowStrategiesResponse,
   ShadowStrategySummary,
   ShadowTradeItem,
+  ShieldStatusSnapshot,
   SmartCohortsResponse,
   SmartLeaderboardSnapshot,
+  StressTestSuiteReport,
+  TradingPolicyResponse,
   WalletBacktestApiResponse,
   WalletBacktestConfig,
   WalletFill,
@@ -259,4 +263,21 @@ export function fetchConsensusFlips(hours = 24, limit = 20): Promise<{ hours: nu
 export function fetchLiquidityMagnetMap(coin: string): Promise<LiquidityMagnetMap> {
   const p = new URLSearchParams({ coin: coin.trim().toUpperCase() });
   return apiJson<LiquidityMagnetMap>(`/api/whales/liquidity-map?${p.toString()}`);
+}
+
+export function fetchMarketRegime(coin: string): Promise<MarketRegimeSnapshot> {
+  const p = new URLSearchParams({ coin: canonicalCoin(coin) });
+  return apiJson<MarketRegimeSnapshot>(`/api/whales/regime?${p.toString()}`);
+}
+
+export function fetchShieldStatus(): Promise<ShieldStatusSnapshot> {
+  return apiJson<ShieldStatusSnapshot>('/api/live-exec/status');
+}
+
+export function fetchTradingPolicy(): Promise<TradingPolicyResponse> {
+  return apiJson<TradingPolicyResponse>('/api/live-exec/policy');
+}
+
+export function fetchStressTestSuite(): Promise<StressTestSuiteReport> {
+  return apiJson<StressTestSuiteReport>('/api/live-exec/stress-test');
 }

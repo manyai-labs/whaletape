@@ -8,6 +8,10 @@ import type {
   CoinBreakdown,
   EquityPoint,
   LeadLagCopyability,
+  QuantExamGates,
+  WalkForwardExam,
+  WalkForwardGate,
+  WalkForwardPeriod,
   WalletBacktestConfig,
   WalletBacktestReport,
   WalletCopyTrade,
@@ -29,6 +33,7 @@ export const DEFAULT_WALLET_BT_CONFIG: WalletBacktestConfig = {
   lagMs: 0,
   slippageBps: 5,
   feeBps: 4.5,
+  fundingBps8h: 1.0,
   stopLossPct: null,
   takeProfitPct: null,
   coins: [],
@@ -156,6 +161,8 @@ export function simulateWalletCopy(
   const lagMs = Number.isFinite(cfg.lagMs) ? clamp(Math.round(cfg.lagMs), 0, 3_600_000) : 0;
   const slip = Number.isFinite(cfg.slippageBps) ? clamp(cfg.slippageBps, 0, 200) / 10_000 : 0;
   const feeRate = Number.isFinite(cfg.feeBps) ? clamp(cfg.feeBps, 0, 100) / 10_000 : 0;
+  const fundingRate8h =
+    cfg.fundingBps8h === undefined ? 1.0 / 10_000 : Number.isFinite(cfg.fundingBps8h) ? clamp(cfg.fundingBps8h, 0, 50) / 10_000 : 0;
   const slPct = cfg.stopLossPct !== null && Number.isFinite(cfg.stopLossPct) && cfg.stopLossPct > 0 && cfg.stopLossPct < 95 ? cfg.stopLossPct : null;
   const tpPct = cfg.takeProfitPct !== null && Number.isFinite(cfg.takeProfitPct) && cfg.takeProfitPct > 0 && cfg.takeProfitPct < 10_000 ? cfg.takeProfitPct : null;
   const inverse = cfg.mode.toLowerCase() === 'inverse';
@@ -213,8 +220,11 @@ export function simulateWalletCopy(
     const exitFee = execExitPx * pos.qty * feeRate;
     const totalFees = pos.entryFee + exitFee;
     const totalSlip = pos.entrySlipUsd + exitSlipUsd;
+    const tOut = Math.max(exitTime, pos.entryTime);
+    const holdMs = Math.max(0, tOut - pos.entryTime);
+    const fundingUsd = fundingRate8h > 0 && holdMs > 0 ? pos.notionalUsd * fundingRate8h * (holdMs / (8 * 3_600_000)) : 0;
     const eqBefore = equity;
-    const rawNet = grossPnl - totalSlip - totalFees;
+    const rawNet = grossPnl - totalSlip - totalFees - fundingUsd;
     const netPnl = Math.max(rawNet, -Math.min(pos.marginUsd, eqBefore));
     equity = Math.max(0, equity + netPnl);
     if (equity > peakEquity) peakEquity = equity;
@@ -224,7 +234,6 @@ export function simulateWalletCopy(
     if (ddPct > maxDdPct) maxDdPct = ddPct;
     if (eqBefore > 0) tradeReturns.push(netPnl / eqBefore);
     const returnPct = pos.marginUsd > 0 ? (netPnl / pos.marginUsd) * 100 : 0;
-    const tOut = Math.max(exitTime, pos.entryTime);
     trades.push({
       id: trades.length + 1,
       coin: pos.coin,
@@ -237,6 +246,7 @@ export function simulateWalletCopy(
       grossPnlUsd: finite(grossPnl),
       feesUsd: finite(totalFees),
       slippageUsd: finite(totalSlip),
+      fundingUsd: finite(fundingUsd),
       netPnlUsd: finite(netPnl),
       returnPct: finite(returnPct),
       exitReason,
@@ -384,6 +394,7 @@ export function simulateWalletCopy(
   let grossLoss = 0;
   let totalFees = 0;
   let totalSlip = 0;
+  let totalFunding = 0;
   let totalHold = 0;
   const coinMap = new Map<string, { trades: number; wins: number; pnl: number; vol: number }>();
 
@@ -399,6 +410,7 @@ export function simulateWalletCopy(
     }
     totalFees += t.feesUsd;
     totalSlip += t.slippageUsd;
+    totalFunding += t.fundingUsd ?? 0;
     totalHold += Math.max(0, t.exitTime - t.entryTime);
     const cur = coinMap.get(t.coin) ?? { trades: 0, wins: 0, pnl: 0, vol: 0 };
     cur.trades++;
@@ -433,9 +445,13 @@ export function simulateWalletCopy(
     else if (mean > 0) sortino = 20;
   }
 
+  const spanDaysAll = Math.max(DAY_MS, endT - startT) / DAY_MS;
+  const calmar = totalTrades > 0 ? clamp((netProfitPct * (365 / spanDaysAll)) / Math.max(0.5, maxDdPct), -50, 50) : 0;
+
   const benchEndPx = resolveBenchmarkPrice(benchSeries, endT);
   const benchmarkReturnPct =
     benchStartPx && benchEndPx && benchStartPx > 0 ? finite(((benchEndPx - benchStartPx) / benchStartPx) * 100) : null;
+  const { maxDdPct: benchmarkMaxDrawdownPct, sharpe: benchmarkSharpe } = computeBenchmarkRisk(benchSeries, startT, endT);
 
   const byCoin: CoinBreakdown[] = [...coinMap.entries()]
     .map(([coin, s]) => ({
@@ -467,15 +483,247 @@ export function simulateWalletCopy(
       avgLossUsd: finite(avgLossUsd),
       sharpe: finite(sharpe),
       sortino: finite(sortino),
+      calmar: finite(calmar),
       totalFeesUsd: finite(totalFees),
       totalSlippageUsd: finite(totalSlip),
+      totalFundingUsd: finite(totalFunding),
       avgHoldMs,
       benchmarkCoin,
       benchmarkReturnPct,
+      benchmarkMaxDrawdownPct,
+      benchmarkSharpe,
     },
     equityCurve: downsampleEquity(equityCurve, MAX_EQUITY_POINTS),
     byCoin,
     trades,
+  };
+}
+
+function computeBenchmarkRisk(
+  series: readonly CandleTuple[] | undefined,
+  startT: number,
+  endT: number,
+): { maxDdPct: number | null; sharpe: number | null } {
+  if (!series || series.length < 2) return { maxDdPct: null, sharpe: null };
+  const pts: number[] = [];
+  for (const c of series) {
+    if (c[0] >= startT && c[0] <= endT && Number.isFinite(c[4]) && c[4] > 0) pts.push(c[4]);
+  }
+  if (pts.length < 2) return { maxDdPct: null, sharpe: null };
+  let peak = pts[0]!;
+  let maxDd = 0;
+  const rets: number[] = [];
+  for (let i = 1; i < pts.length; i++) {
+    const prev = pts[i - 1]!;
+    const cur = pts[i]!;
+    if (cur > peak) peak = cur;
+    const dd = (Math.max(0, peak - cur) / peak) * 100;
+    if (dd > maxDd) maxDd = dd;
+    rets.push((cur - prev) / prev);
+  }
+  const spanDays = Math.max(DAY_MS, endT - startT) / DAY_MS;
+  const n = rets.length;
+  const mean = rets.reduce((a, b) => a + b, 0) / n;
+  const variance = n >= 2 ? rets.reduce((a, r) => a + (r - mean) ** 2, 0) / (n - 1) : 0;
+  const std = Math.sqrt(variance);
+  const sharpe = std > 1e-12 ? clamp((mean / std) * Math.sqrt(n * (365 / spanDays)), -20, 20) : 0;
+  return { maxDdPct: finite(maxDd), sharpe: finite(sharpe) };
+}
+
+const DEFAULT_QUANT_GATES: QuantExamGates = {
+  minTotalTrades: 8,
+  minActivePeriods: 2,
+  minPositivePeriodRatio: 0.5,
+  maxDrawdownPct: 20,
+  requireBenchmarkRiskEdge: true,
+  minLag1mNetPct: 0,
+};
+
+/** Pure 1:1 twin of backend `evaluate_walk_forward_exam`: realistic rolling out-of-sample quant exam. */
+export function evaluateWalkForwardExam(
+  wallets: readonly WalletFillSeries[],
+  candles: Readonly<Record<string, readonly CandleTuple[]>>,
+  baseCfg: WalletBacktestConfig,
+  fullResult: WalletBacktestReport,
+  copyability: LeadLagCopyability,
+  gatesOverride?: Partial<QuantExamGates>,
+): WalkForwardExam {
+  const g: QuantExamGates = {
+    minTotalTrades: gatesOverride?.minTotalTrades ?? DEFAULT_QUANT_GATES.minTotalTrades,
+    minActivePeriods: gatesOverride?.minActivePeriods ?? DEFAULT_QUANT_GATES.minActivePeriods,
+    minPositivePeriodRatio: gatesOverride?.minPositivePeriodRatio ?? DEFAULT_QUANT_GATES.minPositivePeriodRatio,
+    maxDrawdownPct: gatesOverride?.maxDrawdownPct ?? DEFAULT_QUANT_GATES.maxDrawdownPct,
+    requireBenchmarkRiskEdge: gatesOverride?.requireBenchmarkRiskEdge ?? DEFAULT_QUANT_GATES.requireBenchmarkRiskEdge,
+    minLag1mNetPct: gatesOverride?.minLag1mNetPct ?? DEFAULT_QUANT_GATES.minLag1mNetPct,
+  };
+  const coinFilter = new Set(baseCfg.coins.map(canonicalCoin).filter(Boolean));
+  const lagMs = Number.isFinite(baseCfg.lagMs) ? clamp(Math.round(baseCfg.lagMs), 0, 3_600_000) : 0;
+
+  let minT = Number.POSITIVE_INFINITY;
+  let maxT = Number.NEGATIVE_INFINITY;
+  for (const s of wallets) {
+    for (const f of s.fills) {
+      if (coinFilter.size > 0 && !coinFilter.has(f.coin)) continue;
+      if (f.time < minT) minT = f.time;
+      if (f.time > maxT) maxT = f.time;
+    }
+  }
+  if (!Number.isFinite(minT) || maxT <= minT) {
+    for (const [coin, pts] of Object.entries(candles)) {
+      if (coinFilter.size > 0 && !coinFilter.has(coin)) continue;
+      if (pts.length > 0) {
+        minT = Math.min(minT, pts[0]![0]);
+        maxT = Math.max(maxT, pts[pts.length - 1]![0]);
+      }
+    }
+  }
+  const spanMs = Number.isFinite(minT) && maxT > minT ? maxT - minT : 0;
+  const numPeriods = spanMs >= 20 * DAY_MS ? 4 : spanMs >= 6 * DAY_MS ? 3 : spanMs > 0 ? 2 : 0;
+  const periods: WalkForwardPeriod[] = [];
+
+  if (numPeriods > 0) {
+    const step = Math.max(1, Math.floor(spanMs / numPeriods));
+    for (let i = 0; i < numPeriods; i++) {
+      const pStart = minT + i * step;
+      const pEnd = i + 1 === numPeriods ? maxT + 1 : minT + (i + 1) * step;
+      const winSeries: WalletFillSeries[] = wallets.map((ws) => {
+        // Strip leading orphan `Close *` fills per coin so closing a prior-window position never invents a phantom entry.
+        const openedCoins = new Set<string>();
+        const fills: WalletFill[] = [];
+        for (const f of ws.fills) {
+          if (f.time < pStart || f.time + lagMs >= pEnd) continue;
+          if (coinFilter.size > 0 && !coinFilter.has(f.coin)) continue;
+          const isClose = f.dir.toLowerCase().startsWith('close');
+          if (isClose && !openedCoins.has(f.coin)) continue;
+          if (!isClose) openedCoins.add(f.coin);
+          fills.push(f);
+        }
+        return {
+          wallet: ws.wallet,
+          label: ws.label,
+          accountValue: ws.accountValue,
+          fills,
+        };
+      });
+      // Strictly slice candles whose close (`c[0] + barMs`) occurs at or before `pEnd` (zero future lookahead).
+      const winCandles: Record<string, CandleTuple[]> = {};
+      for (const [coin, pts] of Object.entries(candles)) {
+        const barMs = inferBarMs(pts);
+        const sliced = pts.filter((c) => c[0] >= pStart - 3_600_000 && c[0] + barMs <= pEnd);
+        if (sliced.length > 0) winCandles[coin] = sliced;
+      }
+      const r = simulateWalletCopy(winSeries, winCandles, baseCfg);
+      const s = r.summary;
+      const bret = s.benchmarkReturnPct;
+      const bdd = s.benchmarkMaxDrawdownPct ?? null;
+      const bsh = s.benchmarkSharpe ?? null;
+      const beatRiskAdj =
+        s.totalTrades > 0 &&
+        s.netProfitPct > 0 &&
+        (bret !== null && bdd !== null && bsh !== null
+          ? (s.maxDrawdownPct < bdd && (s.netProfitPct >= 0.5 || s.netProfitPct >= bret)) ||
+            s.sharpe > bsh ||
+            s.netProfitPct >= bret
+          : bret !== null
+            ? s.netProfitPct >= bret
+            : true);
+      periods.push({
+        index: i + 1,
+        fromMs: pStart,
+        toMs: pEnd - 1,
+        trades: s.totalTrades,
+        netProfitPct: finite(s.netProfitPct),
+        maxDrawdownPct: finite(s.maxDrawdownPct),
+        sharpe: finite(s.sharpe),
+        calmar: finite(s.calmar ?? 0),
+        totalCostsUsd: finite(s.totalFeesUsd + s.totalSlippageUsd + (s.totalFundingUsd ?? 0)),
+        benchmarkReturnPct: bret,
+        benchmarkMaxDrawdownPct: bdd,
+        beatBenchmarkRiskAdj: beatRiskAdj,
+      });
+    }
+  }
+
+  const activePeriods = periods.filter((p) => p.trades > 0).length;
+  const positivePeriods = periods.filter((p) => p.trades > 0 && p.netProfitPct > 0).length;
+  const posRatio = activePeriods > 0 ? positivePeriods / activePeriods : 0;
+
+  const sum = fullResult.summary;
+  const totalCosts = sum.totalFeesUsd + sum.totalSlippageUsd + (sum.totalFundingUsd ?? 0);
+  const sampleOk = sum.totalTrades >= g.minTotalTrades && activePeriods >= g.minActivePeriods;
+  const expectancyOk = sum.totalTrades > 0 && sum.netProfitPct > 0 && sum.expectancyUsd > 0;
+  const consistencyOk = activePeriods >= g.minActivePeriods && posRatio >= g.minPositivePeriodRatio;
+  const ddOk = sum.maxDrawdownPct <= g.maxDrawdownPct;
+  const bret = sum.benchmarkReturnPct;
+  const bdd = sum.benchmarkMaxDrawdownPct ?? null;
+  const bsh = sum.benchmarkSharpe ?? null;
+  const benchEdgeOk = !g.requireBenchmarkRiskEdge
+    ? ddOk
+    : ddOk &&
+      sum.netProfitPct > 0 &&
+      (bret !== null && bdd !== null && bsh !== null
+        ? (sum.maxDrawdownPct < bdd && (sum.netProfitPct >= 0.5 || sum.netProfitPct >= bret)) ||
+          sum.sharpe > bsh ||
+          (sum.netProfitPct > bret && sum.maxDrawdownPct <= bdd + 2)
+        : bret !== null
+          ? sum.netProfitPct >= bret || (sum.netProfitPct >= 0.5 && sum.maxDrawdownPct <= g.maxDrawdownPct * 0.5)
+          : true);
+  const lagOk = sum.totalTrades > 0 && !copyability.hftWarning && copyability.netPct1m >= g.minLag1mNetPct;
+
+  const benchDetail =
+    bret !== null && bdd !== null && bsh !== null
+      ? `Strat ${sum.netProfitPct >= 0 ? '+' : ''}${sum.netProfitPct.toFixed(1)}% / DD ${sum.maxDrawdownPct.toFixed(1)}% / Sh ${sum.sharpe.toFixed(2)} vs B&H ${bret >= 0 ? '+' : ''}${bret.toFixed(1)}% / DD ${bdd.toFixed(1)}% / Sh ${bsh.toFixed(2)}`
+      : bret !== null
+        ? `Strat ${sum.netProfitPct >= 0 ? '+' : ''}${sum.netProfitPct.toFixed(1)}% / DD ${sum.maxDrawdownPct.toFixed(1)}% vs B&H ${bret >= 0 ? '+' : ''}${bret.toFixed(1)}% (max DD cap ${g.maxDrawdownPct.toFixed(0)}%)`
+        : `DD ${sum.maxDrawdownPct.toFixed(1)}% (max ${g.maxDrawdownPct.toFixed(0)}%), Calmar ${(sum.calmar ?? 0).toFixed(2)}`;
+
+  const gates: WalkForwardGate[] = [
+    {
+      id: 'sample_size',
+      label: 'Sample & Windows',
+      passed: sampleOk,
+      detail: `${sum.totalTrades}/${g.minTotalTrades} trades across ${activePeriods}/${g.minActivePeriods} active windows`,
+    },
+    {
+      id: 'positive_expectancy',
+      label: 'Net Expectancy (Post-Cost)',
+      passed: expectancyOk,
+      detail: `${sum.netProfitPct >= 0 ? '+' : ''}${sum.netProfitPct.toFixed(2)}% net ($${sum.expectancyUsd >= 0 ? '+' : ''}${sum.expectancyUsd.toFixed(2)}/trade after $${totalCosts.toFixed(2)} fees+slip+funding)`,
+    },
+    {
+      id: 'period_consistency',
+      label: 'Rolling Window Consistency',
+      passed: consistencyOk,
+      detail: `${positivePeriods}/${activePeriods} active windows positive (${Math.round(posRatio * 100)}% vs ${Math.round(g.minPositivePeriodRatio * 100)}% min)`,
+    },
+    {
+      id: 'benchmark_risk_edge',
+      label: 'Risk-Adjusted vs Benchmark',
+      passed: benchEdgeOk,
+      detail: benchDetail,
+    },
+    {
+      id: 'copyability_lag',
+      label: '+1m Lag Survival',
+      passed: lagOk,
+      detail: `+1m ${copyability.netPct1m >= 0 ? '+' : ''}${copyability.netPct1m.toFixed(2)}%, +5m ${copyability.netPct5m >= 0 ? '+' : ''}${copyability.netPct5m.toFixed(2)}% (${copyability.label})`,
+    },
+  ];
+
+  const refuseReasons = gates.filter((gItem) => !gItem.passed).map((gItem) => `${gItem.label}: ${gItem.detail}`);
+  const criticalOk = sampleOk && expectancyOk && ddOk && benchEdgeOk && lagOk;
+  const allPassed = criticalOk && consistencyOk;
+  const verdict: 'PASS' | 'WARN' | 'REFUSE' = allPassed ? 'PASS' : criticalOk && refuseReasons.length <= 1 ? 'WARN' : 'REFUSE';
+
+  return {
+    passed: allPassed,
+    verdict,
+    activePeriods,
+    positivePeriods,
+    totalPeriods: periods.length,
+    gates,
+    refuseReasons,
+    periods,
   };
 }
 
@@ -547,7 +795,8 @@ function safeIso(ms: number): string {
 }
 
 export function tradesToCsv(trades: readonly WalletCopyTrade[]): string {
-  const header = 'id,coin,side,entryTime,exitTime,entryPx,exitPx,notionalUsd,grossPnlUsd,feesUsd,slippageUsd,netPnlUsd,returnPct,exitReason,sourceWallet';
+  const header =
+    'id,coin,side,entryTime,exitTime,entryPx,exitPx,notionalUsd,grossPnlUsd,feesUsd,slippageUsd,fundingUsd,netPnlUsd,returnPct,exitReason,sourceWallet';
   const rows = trades.map((t) =>
     [
       csvCell(t.id),
@@ -561,6 +810,7 @@ export function tradesToCsv(trades: readonly WalletCopyTrade[]): string {
       csvCell(finite(t.grossPnlUsd).toFixed(2)),
       csvCell(finite(t.feesUsd).toFixed(2)),
       csvCell(finite(t.slippageUsd).toFixed(2)),
+      csvCell(finite(t.fundingUsd ?? 0).toFixed(2)),
       csvCell(finite(t.netPnlUsd).toFixed(2)),
       csvCell(finite(t.returnPct).toFixed(2)),
       csvCell(t.exitReason, true),

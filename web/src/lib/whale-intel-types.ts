@@ -170,6 +170,7 @@ export interface WalletBacktestConfig {
   lagMs: number;
   slippageBps: number;
   feeBps: number;
+  fundingBps8h?: number;
   stopLossPct: number | null;
   takeProfitPct: number | null;
   coins: string[];
@@ -189,6 +190,7 @@ export interface WalletCopyTrade {
   grossPnlUsd: number;
   feesUsd: number;
   slippageUsd: number;
+  fundingUsd?: number;
   netPnlUsd: number;
   returnPct: number;
   exitReason: string;
@@ -229,11 +231,15 @@ export interface BacktestSummary {
   avgLossUsd: number;
   sharpe: number;
   sortino: number;
+  calmar?: number;
   totalFeesUsd: number;
   totalSlippageUsd: number;
+  totalFundingUsd?: number;
   avgHoldMs: number;
   benchmarkCoin: string | null;
   benchmarkReturnPct: number | null;
+  benchmarkMaxDrawdownPct?: number | null;
+  benchmarkSharpe?: number | null;
 }
 
 export interface WalletBacktestReport {
@@ -254,6 +260,48 @@ export interface LeadLagCopyability {
   hftWarning: boolean;
 }
 
+export interface WalkForwardPeriod {
+  index: number;
+  fromMs: number;
+  toMs: number;
+  trades: number;
+  netProfitPct: number;
+  maxDrawdownPct: number;
+  sharpe: number;
+  calmar: number;
+  totalCostsUsd: number;
+  benchmarkReturnPct: number | null;
+  benchmarkMaxDrawdownPct: number | null;
+  beatBenchmarkRiskAdj: boolean;
+}
+
+export interface WalkForwardGate {
+  id: string;
+  label: string;
+  passed: boolean;
+  detail: string;
+}
+
+export interface WalkForwardExam {
+  passed: boolean;
+  verdict: 'PASS' | 'WARN' | 'REFUSE';
+  activePeriods: number;
+  positivePeriods: number;
+  totalPeriods: number;
+  gates: WalkForwardGate[];
+  refuseReasons: string[];
+  periods: WalkForwardPeriod[];
+}
+
+export interface QuantExamGates {
+  minTotalTrades: number;
+  minActivePeriods: number;
+  minPositivePeriodRatio: number;
+  maxDrawdownPct: number;
+  requireBenchmarkRiskEdge: boolean;
+  minLag1mNetPct: number;
+}
+
 export interface WalletBacktestApiResponse {
   venue?: BacktestVenue;
   wallets: string[];
@@ -264,8 +312,10 @@ export interface WalletBacktestApiResponse {
   toMs: number;
   totalFills: number;
   config: WalletBacktestConfig;
+  quantGates?: QuantExamGates;
   result: WalletBacktestReport;
   copyability?: LeadLagCopyability;
+  walkForwardExam?: WalkForwardExam;
   series?: WalletFillSeries[];
   candles?: Record<string, CandleTuple[]>;
 }
@@ -488,4 +538,104 @@ export interface LiquidityMagnetMap {
   nearestBidMagnet: LiquidityMagnetLevel | null;
   asks: LiquidityMagnetLevel[];
   bids: LiquidityMagnetLevel[];
+}
+
+export type MarketRegimeKind = 'calm' | 'ranging' | 'nervous' | 'free_fall';
+
+export interface RegimePlaybook {
+  sizeMult: number;
+  extraConsensus: number;
+  maxStopPct: number;
+  blockNewEntries: boolean;
+  summary: string;
+}
+
+export interface MarketRegimeSnapshot {
+  coin: string;
+  regime: MarketRegimeKind;
+  label: string;
+  confidence: number;
+  reasons: string[];
+  playbook: RegimePlaybook;
+  metrics: {
+    price: number | null;
+    ret1hPct: number | null;
+    ret4hPct: number | null;
+    drawdown24hPct: number | null;
+    atr15mPct: number | null;
+    range24hPct: number | null;
+    efficiency24h: number | null;
+    fundingRate8h: number | null;
+    liq1hUsd: number;
+    longLiq1hUsd: number;
+    dataSource: string;
+    asOfMs: number;
+  };
+}
+
+export interface ShieldBlockRecord {
+  at: number;
+  rule: string;
+  source: string;
+  symbol: string;
+  side: string;
+  notionalUsd: number;
+  detail: string;
+}
+
+export interface ShieldStatusSnapshot {
+  mode: 'off' | 'dry_run' | 'testnet' | 'live';
+  venue: string;
+  armed: boolean;
+  armBlockReason: string | null;
+  startupReconciled: boolean;
+  killed: boolean;
+  killReason: string | null;
+  dailyRealizedPnlUsd: number;
+  caps: {
+    maxOrderUsd: number;
+    maxTotalUsd: number;
+    maxDailyLossUsd: number;
+    maxDrawdownPct: number;
+    maxQuoteAgeMs: number;
+    blockEntriesInFreeFall: boolean;
+  };
+  drawdown: {
+    peakEquityUsd: number;
+    currentEquityUsd: number;
+    currentDrawdownPct: number;
+    maxDrawdownSeenPct: number;
+    maxDrawdownCapPct: number;
+  };
+  permissionBoundary: {
+    humanApprovalRequired: string[];
+    autonomous247Protection: string[];
+  };
+  shieldBlockCount24h: number;
+  shieldBlocks: ShieldBlockRecord[];
+}
+
+export interface TradingPolicyResponse {
+  valid: boolean;
+  explicitPolicyFailed?: boolean;
+  source: string;
+  warnings: string[];
+  policy?: { quantGates?: QuantExamGates };
+  plainEnglish: string;
+}
+
+export interface StressTestScenario {
+  id: string;
+  name: string;
+  passed: boolean;
+  whatHappened: string;
+  safeguard: string;
+}
+
+export interface StressTestSuiteReport {
+  allPassed: boolean;
+  passedCount: number;
+  totalCount: number;
+  ranAt: number;
+  scenarios: StressTestScenario[];
 }

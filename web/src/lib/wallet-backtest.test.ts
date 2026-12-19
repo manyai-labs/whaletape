@@ -1,7 +1,14 @@
 /// <reference lib="deno.ns" />
 import { assert, assertEquals } from 'jsr:@std/assert@1';
-import { canonicalCoin, DEFAULT_WALLET_BT_CONFIG, evaluateLeadLagCopyability, simulateWalletCopy, tradesToCsv } from './wallet-backtest.ts';
-import type { CandleTuple, WalletFill, WalletFillSeries } from './whale-intel-types.ts';
+import {
+  canonicalCoin,
+  DEFAULT_WALLET_BT_CONFIG,
+  evaluateLeadLagCopyability,
+  evaluateWalkForwardExam,
+  simulateWalletCopy,
+  tradesToCsv,
+} from './wallet-backtest.ts';
+import type { CandleTuple, WalletBacktestConfig, WalletFill, WalletFillSeries } from './whale-intel-types.ts';
 
 function fill(time: number, coin: string, side: 'buy' | 'sell', dir: string, px: number, sz: number, startPosition: number): WalletFill {
   const signed = side === 'buy' ? sz : -sz;
@@ -181,7 +188,11 @@ Deno.test('wallet backtest handles multi-wallet consensus, proportional sizing, 
   assert(res.summary.netProfitUsd > 0);
 
   const csv = tradesToCsv(res.trades);
-  assert(csv.startsWith('id,coin,side,entryTime,exitTime,entryPx,exitPx,notionalUsd,grossPnlUsd,feesUsd,slippageUsd,netPnlUsd,returnPct,exitReason,sourceWallet\n'));
+  assert(
+    csv.startsWith(
+      'id,coin,side,entryTime,exitTime,entryPx,exitPx,notionalUsd,grossPnlUsd,feesUsd,slippageUsd,fundingUsd,netPnlUsd,returnPct,exitReason,sourceWallet\n',
+    ),
+  );
   assert(csv.includes('SOL,long,'));
 });
 
@@ -292,4 +303,82 @@ Deno.test('evaluateLeadLagCopyability differentiates sub-bar +1m/+5m lag and fla
   const empty = evaluateLeadLagCopyability([], {}, DEFAULT_WALLET_BT_CONFIG);
   assertEquals(empty.label, 'No trades');
   assertEquals(empty.hftWarning, false);
+});
+
+Deno.test('funding drag, Calmar, benchmark DD, and evaluateWalkForwardExam PASS vs REFUSE', () => {
+  const DAY = 86_400_000;
+  const baseT = 1_750_000_000_000;
+  const btcCandles: CandleTuple[] = [];
+  for (let h = 0; h < 24 * 24; h++) {
+    const t = baseT + h * 3_600_000;
+    const px = h < 200 ? 100_000 + h * 20 : h < 340 ? 104_000 - (h - 200) * 90 : 91_400 + (h - 340) * 50;
+    btcCandles.push([t, px, px * 1.003, px * 0.997, px]);
+  }
+  const candles = { BTC: btcCandles };
+
+  const goodFills: WalletFill[] = [];
+  for (let i = 0; i < 10; i++) {
+    const openT = baseT + i * (2 * DAY + 10 * 3_600_000);
+    const closeT = openT + 12 * 3_600_000;
+    const exitPx = i % 4 === 3 ? 98_500 : 103_500;
+    goodFills.push(fill(openT, 'BTC', 'buy', 'Open Long', 100_000, 1, 0));
+    goodFills.push(fill(closeT, 'BTC', 'sell', 'Close Long', exitPx, 1, 1));
+  }
+  const goodSeries: WalletFillSeries[] = [
+    { wallet: '0x1111111111111111111111111111111111111111', accountValue: 200_000, fills: goodFills },
+  ];
+  const cfg = { ...DEFAULT_WALLET_BT_CONFIG, fundingBps8h: 2.0 };
+  const res = simulateWalletCopy(goodSeries, candles, cfg);
+  assert((res.summary.totalFundingUsd ?? 0) > 0, 'funding drag must be charged');
+  assert((res.summary.calmar ?? 0) > 0);
+  assert((res.summary.benchmarkMaxDrawdownPct ?? 0) > 10);
+
+  const copy = evaluateLeadLagCopyability(goodSeries, candles, cfg);
+  const exam = evaluateWalkForwardExam(goodSeries, candles, cfg, res, copy);
+  assertEquals(exam.totalPeriods, 4);
+  assertEquals(exam.verdict, 'PASS');
+  assertEquals(exam.passed, true);
+
+  const badSeries: WalletFillSeries[] = [
+    {
+      wallet: '0x2222222222222222222222222222222222222222',
+      accountValue: 50_000,
+      fills: [
+        fill(baseT + DAY, 'BTC', 'buy', 'Open Long', 100_000, 1, 0),
+        fill(baseT + DAY + 3_600_000, 'BTC', 'sell', 'Close Long', 94_000, 1, 1),
+      ],
+    },
+  ];
+  const badRes = simulateWalletCopy(badSeries, candles, cfg);
+  const badCopy = evaluateLeadLagCopyability(badSeries, candles, cfg);
+  const badExam = evaluateWalkForwardExam(badSeries, candles, cfg, badRes, badCopy);
+  assertEquals(badExam.verdict, 'REFUSE');
+  assertEquals(badExam.passed, false);
+  assert(badExam.refuseReasons.length > 0);
+
+  // Explicit fundingBps8h: 0 produces strictly 0 funding; undefined defaults to 1.0 bps/8h exact math; CSV reconciles fundingUsd.
+  const zeroFund = simulateWalletCopy(goodSeries, candles, { ...DEFAULT_WALLET_BT_CONFIG, fundingBps8h: 0 });
+  assertEquals(zeroFund.summary.totalFundingUsd, 0);
+  const defFundCfg: WalletBacktestConfig = { ...DEFAULT_WALLET_BT_CONFIG, slippageBps: 0, feeBps: 0 };
+  delete defFundCfg.fundingBps8h;
+  const eightHrSeries: WalletFillSeries[] = [
+    {
+      wallet: '0x3333333333333333333333333333333333333333',
+      accountValue: 100_000,
+      fills: [
+        fill(baseT, 'BTC', 'buy', 'Open Long', 100_000, 1, 0),
+        fill(baseT + 8 * 3_600_000, 'BTC', 'sell', 'Close Long', 105_000, 1, 1),
+      ],
+    },
+  ];
+  const defRes = simulateWalletCopy(eightHrSeries, {}, defFundCfg);
+  // $10,000 * 20% * 2x = $4,000 notional * 1 bps over 8h = $0.40 funding
+  assert(Math.abs((defRes.summary.totalFundingUsd ?? 0) - 0.4) < 1e-6);
+  const csvWithFund = tradesToCsv(defRes.trades);
+  assert(csvWithFund.includes(',0.40,'));
+
+  // WARN verdict when critical gates pass (including +1m lag) but period consistency fails via stricter custom gate
+  const warnExam = evaluateWalkForwardExam(goodSeries, candles, cfg, res, copy, { minPositivePeriodRatio: 1.01 });
+  assertEquals(warnExam.verdict, 'WARN');
+  assertEquals(warnExam.passed, false);
 });
