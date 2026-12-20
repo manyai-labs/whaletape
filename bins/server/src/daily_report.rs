@@ -107,6 +107,9 @@ fn mm_line(s: &Value) -> String {
     let day = s["dayPnl"].as_f64().unwrap_or(0.0);
     let edge = s["edge"].as_f64().unwrap_or(0.0);
     let inv = s["inventoryPnl"].as_f64().unwrap_or(0.0);
+    let a60 = s["alpha60sPnl"].as_f64();
+    let beta_pnl = s["inventoryBetaPnl"].as_f64();
+    let fund = s["fundingPnl"].as_f64().unwrap_or(0.0);
     let vol = s["volumeUsd"].as_f64().unwrap_or(0.0);
     let state_tag = mm_state_tag(s);
     let bal_note = s["endingBalanceUsd"]
@@ -117,6 +120,10 @@ fn mm_line(s: &Value) -> String {
         })
         .unwrap_or_default();
     let beta_note = s["betaDeltaUsd"].as_f64().map_or_else(String::new, |bd| format!(" · βΔ {}", signed_usd(bd)));
+    let decomp_note = match (a60, beta_pnl) {
+        (Some(a), Some(b)) => format!(" · 60sα {} / β {} / fund {}", signed_usd(a), signed_usd(b), signed_usd(fund)),
+        _ => String::new(),
+    };
     let be_note = if vol > 0.0 {
         let be = s["breakevenFeeBps"].as_f64().unwrap_or(zero_fee / vol * 1e4);
         format!(" · BE {be:+.1}bp")
@@ -127,7 +134,7 @@ fn mm_line(s: &Value) -> String {
     let fills_24h = w["fills"].as_u64().unwrap_or(0);
     let mo = &w["markoutBps"];
     format!(
-        "  {name}: {} [0-fee {}]{bal_note} (day {}{state_tag}){beta_note} · edge {} · inv {} · fees -${fees:.2} · {fills_24h} fills (24h) · mo 1/10/60s {}/{}/{} bp{be_note}",
+        "  {name}: {} [0-fee {}]{bal_note} (day {}{state_tag}){beta_note}{decomp_note} · edge {} · inv {} · fees -${fees:.2} · {fills_24h} fills (24h) · mo 1/10/60s {}/{}/{} bp{be_note}",
         signed_usd(pnl),
         signed_usd(zero_fee),
         signed_usd(day),

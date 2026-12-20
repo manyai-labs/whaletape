@@ -2929,7 +2929,8 @@ mod tests {
             "SELECT id, bypass_prefilter, reclass_count, meta_json FROM news_story WHERE id = -1 LIMIT 1",
             "SELECT id, story_id, primary_coin FROM news_event_eval WHERE coin = 'ZZTEST' LIMIT 1",
             "SELECT id, jev_lean_p, oai_lean_p, jev_edge_p, oai_edge_p FROM ai_trade_decision WHERE coin = 'ZZTEST' LIMIT 1",
-            "SELECT id, strategy, kind, mo_1s, mo_10s, mo_60s FROM mm_fill WHERE symbol = 'ZZTEST' LIMIT 1",
+            "SELECT id, strategy, kind, mo_1s, mo_10s, mo_60s, hawkes_exposed FROM mm_fill WHERE symbol = 'ZZTEST' LIMIT 1",
+            "SELECT id, strategy, symbol, pos, mark_price, rate, payment_usd FROM mm_funding WHERE symbol = 'ZZTEST' LIMIT 1",
             "SELECT strategy, hwm_equity, hwm_killed_at, updated_at FROM mm_risk_state WHERE strategy = 'zztest' LIMIT 1",
         ] {
             let r = client.query(q, &[]).await.unwrap_or_else(|e| panic!("schema check failed for `{q}`: {e}"));

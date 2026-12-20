@@ -34,6 +34,14 @@ use tradoor_venues::Venue;
 
 use crate::api::{ApiError, ApiResult, AppState};
 use crate::dns::Doh;
+use crate::mm_exec::{MakerExecutor, QuoteIntent, TargetQuote};
+use crate::mm_guard::{CrossVenueHawkes, GuardTransition, SideExposure};
+use crate::mm_quant::{
+    compute_glft_quote, parse_depth5, symbol_idx, CausalOfi, CovarianceTracker, Depth5Book, ImpactEstimator, MetaAllocator,
+    MetaCandidate, ZeroReturnBurst, QUANT_SYMBOLS,
+};
+use crate::mm_replay::{TapeEvent, TapeRecorder};
+use crate::trade_hub::TradeHub;
 use crate::trades;
 
 /// Binance's retail maker fee (VIP 0), paid on passive fills.
@@ -50,7 +58,7 @@ pub const DEFAULT_REFRESH_MS: i64 = 500;
 pub const DEFAULT_DAILY_LOSS_USD: f64 = 0.0;
 
 /// A new or moved quote can fill only this long after it was placed.
-const LATENCY_MS: i64 = 150;
+pub(crate) const LATENCY_MS: i64 = 150;
 /// Markout horizons, in milliseconds: 1 s, 10 s and 60 s after a fill.
 const MARKOUTS_MS: [i64; 3] = [1_000, 10_000, 60_000];
 /// Nothing from Binance for this long means the socket is gone.
@@ -108,7 +116,7 @@ const BTC_WHALE_CONTAGION_MULT: f64 = 0.7;
 const DAY_MS: i64 = 86_400_000;
 /// Residual notional under this threshold (USDT) counts as flat.
 const FLAT_USD: f64 = 1.0;
-const STRATEGIES: [&str; 3] = ["fixed", "stoikov", "flow"];
+pub(crate) const STRATEGIES: [&str; 4] = ["fixed", "stoikov", "flow", "glft"];
 
 /// Binance perpetuals' price step, per coin.
 fn tick(symbol: &str) -> f64 {
@@ -285,6 +293,18 @@ fn strategy_config(strategy: &str) -> StrategyConfig {
             twap_slices: 4,
             twap_interval_ms: 20_000,
         },
+        "glft" => StrategyConfig {
+            max_gross_usd: 9_500.0,
+            beta_soft_usd: 3_500.0,
+            beta_hard_usd: 5_000.0,
+            soft_daily_pct: 0.015,
+            hard_daily_pct: 0.035,
+            emerg_daily_pct: 0.05,
+            hwm_kill_pct: 0.07,
+            passive_unwind_ms: 60_000,
+            twap_slices: 4,
+            twap_interval_ms: 20_000,
+        },
         _ => StrategyConfig {
             max_gross_usd: 7_250.0,
             beta_soft_usd: 3_500.0,
@@ -359,6 +379,20 @@ pub struct StrategyCtx {
     pub gross_usd: f64,
     /// Active BTC whale contagion `(dir, conflict)` for ETH/SOL on `flow` when BTC `|score| >= 3`.
     pub btc_whale_contagion: (f64, f64),
+    /// Active cross-venue `FAST_PERP + BTC` Hawkes-Exp adverse-selection exposure for this symbol.
+    pub hawkes_exposure: SideExposure,
+    /// Paper 2 Feys `3×3` covariance multi-asset effective clip inventory (`q_eff_i`).
+    pub q_eff_clips: f64,
+    pub has_cov_clips: bool,
+    /// Papers 3 + 5-causal: strictly causal L1–L5 delta-OFI drift in `bp / s`.
+    pub mu_ofi_bps_s: f64,
+    /// Paper 1 Prop 5: unconditional `@aggTrade` 2s impact estimate `\hat{\xi}` in bp.
+    pub xi_bps: f64,
+    /// Paper 8: State-3 zero-return burst active (L1 imbalance inverts -> zero OFI, widen defensively).
+    pub burst_active: bool,
+    /// Paper 4: latest Binance 8h perpetual funding rate & next settlement timestamp.
+    pub funding_rate_8h: f64,
+    pub next_funding_ms: i64,
 }
 
 impl Default for StrategyCtx {
@@ -368,6 +402,14 @@ impl Default for StrategyCtx {
             beta_delta_usd: 0.0,
             gross_usd: 0.0,
             btc_whale_contagion: (0.0, 0.0),
+            hawkes_exposure: SideExposure::default(),
+            q_eff_clips: 0.0,
+            has_cov_clips: false,
+            mu_ofi_bps_s: 0.0,
+            xi_bps: 0.5,
+            burst_active: false,
+            funding_rate_8h: 0.0,
+            next_funding_ms: 0,
         }
     }
 }
@@ -380,8 +422,12 @@ pub enum Model {
     /// Infinite-horizon GLFT volatility-scaled spread, inverse-vol sizing, exponential taper,
     /// cross-coin skew, and 4x/2.5x vol-regime pause.
     Stoikov { gamma: f64, kappa: f64, horizon_s: f64 },
-    /// `Stoikov` + microprice, muted `lean` (0.25), asymmetric whale/flow widening, and BTC contagion.
+    /// `Stoikov` + microprice, muted `lean` (0.25), asymmetric whale/flow widening, BTC contagion & Hawkes guard.
     Flow { gamma: f64, kappa: f64, horizon_s: f64, lean: f64, widen: f64 },
+    /// Unified Phase 2 model: exact integer-clip GLFT (Paper 1) + Feys `3×3` covariance & variance penalty
+    /// (Paper 2) + strictly causal L1–L5 delta-OFI CARA drift (Papers 3 & 5) + O(1) zero-return burst
+    /// defense (Paper 8) + Feys-damped funding skew (Paper 4) + `FAST_PERP+BTC` Hawkes guard (Phase 1).
+    Glft { gamma: f64, kappa: f64, base_a: f64 },
 }
 
 impl Model {
@@ -390,6 +436,7 @@ impl Model {
             Self::Fixed => "fixed",
             Self::Stoikov { .. } => "stoikov",
             Self::Flow { .. } => "flow",
+            Self::Glft { .. } => "glft",
         }
     }
 }
@@ -431,6 +478,7 @@ pub fn default_bots_with_refresh(refresh_ms: i64) -> Vec<Params> {
         Model::Fixed,
         Model::Stoikov { gamma, kappa, horizon_s },
         Model::Flow { gamma, kappa, horizon_s, lean: 0.25, widen: 1.0 },
+        Model::Glft { gamma: 0.08, kappa: 0.14, base_a: 0.08 },
     ];
     let mut bots = Vec::new();
     for model in models {
@@ -443,6 +491,7 @@ pub fn default_bots_with_refresh(refresh_ms: i64) -> Vec<Params> {
                 (Model::Fixed, _) => (10.0, 500.0, 2_500.0),
                 (Model::Stoikov { .. }, _) => (floor, 500.0, 2_500.0),
                 (Model::Flow { .. }, _) => (floor, 500.0, 2_000.0),
+                (Model::Glft { .. }, _) => (floor, 500.0, 2_500.0),
             };
             bots.push(Params {
                 strategy: model.name(),
@@ -491,6 +540,8 @@ struct Quote {
     live_at: i64,
     /// When its cancel reaches the exchange; `i64::MAX` while it stands.
     dead_at: i64,
+    /// Optional resting queue volume ahead at `price` (populated by Phase 3 L2 deterministic replay).
+    queue_ahead: f64,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -509,12 +560,39 @@ pub struct Fill {
     pub pos_after: f64,
     /// Execution classification: `"maker"`, `"unwind_passive"`, `"unwind_twap"`, `"unwind_ioc"`.
     pub kind: &'static str,
+    /// Paired A/B counterfactual tag: true if the cross-venue FAST_PERP+BTC Hawkes-Exp guard
+    /// was firing against this fill's side early enough (`at - LATENCY_MS`) to cancel it.
+    pub hawkes_exposed: bool,
+}
+
+/// One 8-hour Binance perpetual funding cashflow settled on an open paper position.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FundingEvent {
+    pub id: String,
+    pub at: i64,
+    pub strategy: &'static str,
+    pub symbol: &'static str,
+    pub pos: f64,
+    pub mark_price: f64,
+    pub rate: f64,
+    pub payment_usd: f64,
+}
+
+/// Latest Binance `@markPrice@1s` snapshot for one perpetual symbol.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct MarkFunding {
+    pub mark_price: f64,
+    pub rate: f64,
+    pub next_funding_ms: i64,
+    pub last_settled_ms: i64,
 }
 
 struct Pending {
     id: String,
     at: i64,
     price: f64,
+    notional: f64,
+    fee: f64,
     buy: bool,
     next: usize,
 }
@@ -526,6 +604,11 @@ pub struct Bot {
     cash: f64,
     fees: f64,
     edge: f64,
+    /// Cumulative 8h perpetual funding cashflows (already reflected in `cash`).
+    funding_pnl: f64,
+    /// Paper 9a variance decomposition: cumulative gross 60s markout USD and fees on 60s-graded fills.
+    alpha60s_gross: f64,
+    alpha60s_fees: f64,
     fills: u64,
     volume: f64,
     bid: Option<Quote>,
@@ -542,7 +625,7 @@ pub struct Bot {
     vol_n: u64,
     vol_mid: f64,
     vol_at: i64,
-    /// Rolling 24h history of 1-minute volatility (bp) for `stoikov` 4x/2.5x vol pause.
+    /// Rolling 24h history of 1-minute volatility (bp) for model 4x/2.5x vol pause.
     vol_hist_1m: VecDeque<(i64, f64)>,
     vol_hist_last_at: i64,
     vol_paused: bool,
@@ -554,14 +637,22 @@ pub struct Bot {
     whale: Option<WhaleAlert>,
     /// Last active BTC contagion state (observability for `Model::Flow` on ETH/SOL).
     btc_contagion_active: bool,
+    /// Last active cross-venue Hawkes-Exp exposure mirrored for JSON observability.
+    hawkes_exposure: SideExposure,
+    /// Phase 2 mirrored telemetry for JSON observability.
+    burst_active: bool,
+    ofi_bps_per_s: f64,
+    xi_bps: f64,
+    funding_rate_8h: f64,
     /// The half spread last quoted, in bp.
     half_bps: f64,
     /// Last known middle price (loaded from saved fills so restarts value inventory before the first live tick).
     last_mid: f64,
-    /// UTC day number (`now / DAY_MS`), equity and cumulative fees at the start of that day.
+    /// UTC day number (`now / DAY_MS`), equity, cumulative fees and cumulative funding at the start of that day.
     day_id: i64,
     day_start_equity: f64,
     day_start_fees: f64,
+    day_start_funding: f64,
     /// Strategy's latest risk state mirrored onto the bot for quoting & JSON.
     risk_state: RiskState,
 }
@@ -593,6 +684,9 @@ impl Bot {
             cash: 0.0,
             fees: 0.0,
             edge: 0.0,
+            funding_pnl: 0.0,
+            alpha60s_gross: 0.0,
+            alpha60s_fees: 0.0,
             fills: 0,
             volume: 0.0,
             bid: None,
@@ -615,11 +709,17 @@ impl Bot {
             flow_at: 0,
             whale: None,
             btc_contagion_active: false,
+            hawkes_exposure: SideExposure::default(),
+            burst_active: false,
+            ofi_bps_per_s: 0.0,
+            xi_bps: 0.5,
+            funding_rate_8h: 0.0,
             half_bps: 0.0,
             last_mid: 0.0,
             day_id: 0,
             day_start_equity: 0.0,
             day_start_fees: 0.0,
+            day_start_funding: 0.0,
             risk_state: RiskState::Normal,
         }
     }
@@ -648,6 +748,46 @@ impl Bot {
         self.day_pnl() + self.day_fees()
     }
 
+    fn day_funding_pnl(&self) -> f64 {
+        self.funding_pnl - self.day_start_funding
+    }
+
+    /// Paper 9a net repeatable 60-second markout alpha (after fees on 60s-graded fills).
+    fn alpha60s_pnl(&self) -> f64 {
+        self.alpha60s_gross - self.alpha60s_fees
+    }
+
+    /// Paper 9a residual `>60s` unhedged directional inventory beta (`pnl == alpha60s_pnl + inventory_beta_pnl + funding_pnl`).
+    fn inventory_beta_pnl(&self) -> f64 {
+        self.equity() - self.alpha60s_pnl() - self.funding_pnl
+    }
+
+    /// Applies one Binance 8-hour perpetual funding settlement (`payment = -pos * mark * rate`).
+    fn settle_funding(&mut self, mark_price: f64, rate: f64, settlement_ms: i64) -> Option<FundingEvent> {
+        if !(mark_price.is_finite() && mark_price > 0.0 && rate.is_finite()) {
+            return None;
+        }
+        if (self.pos * mark_price).abs() <= FLAT_USD {
+            return None;
+        }
+        let payment_usd = -self.pos * mark_price * rate;
+        if !payment_usd.is_finite() {
+            return None;
+        }
+        self.cash += payment_usd;
+        self.funding_pnl += payment_usd;
+        Some(FundingEvent {
+            id: format!("{}:{}:{settlement_ms}", self.p.strategy, self.p.symbol),
+            at: settlement_ms,
+            strategy: self.p.strategy,
+            symbol: self.p.symbol,
+            pos: self.pos,
+            mark_price,
+            rate,
+            payment_usd,
+        })
+    }
+
     fn pos_usd(&self) -> f64 {
         self.pos * self.mark()
     }
@@ -672,7 +812,7 @@ impl Bot {
     pub fn effective_sizing(&self) -> (f64, f64) {
         match self.p.model {
             Model::Fixed => (self.p.order_usd, self.p.max_pos_usd),
-            Model::Stoikov { .. } => {
+            Model::Stoikov { .. } | Model::Glft { .. } => {
                 let q0 = self.inv_vol_clip();
                 let cap = (5.0 * q0).clamp(1_250.0, 4_000.0);
                 (q0, cap)
@@ -697,13 +837,14 @@ impl Bot {
         }
     }
 
-    /// Rolls the UTC-day equity & fee baselines when the clock enters a new UTC day.
+    /// Rolls the UTC-day equity, fee & funding baselines when the clock enters a new UTC day.
     fn roll_day(&mut self, now: i64) {
         let d = now.div_euclid(DAY_MS);
         if d != self.day_id {
             if self.day_id != 0 {
                 self.day_start_equity = self.equity();
                 self.day_start_fees = self.fees;
+                self.day_start_funding = self.funding_pnl;
             }
             self.day_id = d;
         }
@@ -770,15 +911,15 @@ impl Bot {
                     self.vol_hist_1m.pop_front();
                 }
             }
-            if matches!(self.p.model, Model::Stoikov { .. }) {
-                if let Some(med) = self.vol_median_1m_bps() {
-                    if !self.vol_paused && v1m > VOL_PAUSE_ENTER_MULT * med {
-                        self.vol_paused = true;
-                        tracing::warn!(symbol = self.p.symbol, vol_1m_bps = v1m, median_bps = med, "stoikov vol-regime pause entered");
-                    } else if self.vol_paused && v1m < VOL_PAUSE_EXIT_MULT * med {
-                        self.vol_paused = false;
-                        tracing::info!(symbol = self.p.symbol, vol_1m_bps = v1m, median_bps = med, "stoikov vol-regime pause cleared");
-                    }
+            if !matches!(self.p.model, Model::Fixed)
+                && let Some(med) = self.vol_median_1m_bps()
+            {
+                if !self.vol_paused && v1m > VOL_PAUSE_ENTER_MULT * med {
+                    self.vol_paused = true;
+                    tracing::warn!(strategy = self.p.strategy, symbol = self.p.symbol, vol_1m_bps = v1m, median_bps = med, "model vol-regime pause entered");
+                } else if self.vol_paused && v1m < VOL_PAUSE_EXIT_MULT * med {
+                    self.vol_paused = false;
+                    tracing::info!(strategy = self.p.strategy, symbol = self.p.symbol, vol_1m_bps = v1m, median_bps = med, "model vol-regime pause cleared");
                 }
             }
         }
@@ -820,11 +961,11 @@ impl Bot {
                 let mid = book.mid();
                 let pos_usd = self.pos * mid;
                 if pos_usd > FLAT_USD {
-                    let q = Quote { price: book.ask, qty: self.pos.abs(), live_at: 0, dead_at: i64::MAX };
+                    let q = Quote { price: book.ask, qty: self.pos.abs(), live_at: 0, dead_at: i64::MAX, queue_ahead: 0.0 };
                     let half = ((book.ask - mid) / mid * 1e4).max(0.0);
                     return (None, Some(q), half, self.p.half_floor_bps);
                 } else if pos_usd < -FLAT_USD {
-                    let q = Quote { price: book.bid, qty: self.pos.abs(), live_at: 0, dead_at: i64::MAX };
+                    let q = Quote { price: book.bid, qty: self.pos.abs(), live_at: 0, dead_at: i64::MAX, queue_ahead: 0.0 };
                     let half = ((mid - book.bid) / mid * 1e4).max(0.0);
                     return (Some(q), None, half, self.p.half_floor_bps);
                 } else {
@@ -851,7 +992,7 @@ impl Bot {
         let abs_u = u_raw.abs();
         let inv = u_raw.clamp(-1.0, 1.0);
         let coin_reduce_only = abs_u >= REDUCE_ONLY_U;
-        let vol_pause_ro = matches!(self.p.model, Model::Stoikov { .. }) && self.vol_paused;
+        let vol_pause_ro = !matches!(self.p.model, Model::Fixed) && self.vol_paused;
 
         // Compute quote distances (in bp from `mid`) and flow/whale pulls.
         let (bid_bps, ask_bps, base_half, pull_bid, pull_ask, bid_tox_mult, ask_tox_mult) = match self.p.model {
@@ -884,29 +1025,55 @@ impl Bot {
                 let (w, conflict) = self.whale_signal(now);
                 let (btc_w, btc_conflict) = ctx.btc_whale_contagion;
 
-                // Pull endangered side on strong local whale alert, unless heavily loaded (>50% cap)
-                // and needing that exit side open to reduce risk.
-                let pull_bid = w <= -WHALE_PULL && inv >= -0.5;
-                let pull_ask = w >= WHALE_PULL && inv <= 0.5;
+                // Pull endangered side on strong local whale alert OR cross-venue FAST_PERP+BTC
+                // Hawkes-Exp burst, NEVER blocking inventory-reducing exits when heavily loaded.
+                let hawkes_pull_bid = ctx.hawkes_exposure.bid_exposed && !(pos_usd < -FLAT_USD && abs_u > 0.25) && !coin_reduce_only;
+                let hawkes_pull_ask = ctx.hawkes_exposure.ask_exposed && !(pos_usd > FLAT_USD && abs_u > 0.25) && !coin_reduce_only;
+                let pull_bid = (w <= -WHALE_PULL && inv >= -0.5) || hawkes_pull_bid;
+                let pull_ask = (w >= WHALE_PULL && inv <= 0.5) || hawkes_pull_ask;
+
+                // Bug #1 & #2 fix: match Stoikov's minimum inventory retreat floor (`0.55 * inv * h`)
+                // and cross-coin portfolio beta-delta reservation skew so `flow` unwinds symmetrically.
+                let beta_ratio = (ctx.beta_delta_usd / cfg.beta_hard_usd).clamp(-1.0, 1.0);
+                let port_skew = symbol_beta(self.p.symbol) * beta_ratio * 0.45 * h;
+                let min_inv_skew = inv * 0.55 * h;
+                let eff_inv_shift = if inv >= 0.0 { inv_shift.max(min_inv_skew) } else { inv_shift.min(min_inv_skew) };
+                let raw_shift = eff_inv_shift + port_skew;
 
                 // Defensive-only flow/whale model: never tighten quotes into short-term micro-bursts
                 // (live 60s markouts showed chasing flow caused -3.7 to -5.4 bp adverse selection).
-                let (mut bd, mut ad) = asymmetric_skew_distances(h, floor, inv_shift, coin_reduce_only);
+                let (mut bd, mut ad) = asymmetric_skew_distances(h, floor, raw_shift, coin_reduce_only);
 
-                // Never allow flow, microprice, or whale signals to tighten either side below `h`.
-                if f > 0.0 || w > 0.0 || btc_w > 0.0 {
+                // Bug #3 fix: never clobber an inventory-reducing side back up to `h`. Only prevent
+                // flow/whale signals from tightening a flat or accumulating side below `h`.
+                if (f > 0.0 || w > 0.0 || btc_w > 0.0) && inv >= -0.05 {
                     bd = bd.max(h);
                 }
-                if f < 0.0 || w < 0.0 || btc_w < 0.0 {
+                if (f < 0.0 || w < 0.0 || btc_w < 0.0) && inv <= 0.05 {
                     ad = ad.max(h);
                 }
 
                 // Asymmetric widening on the endangered side only (purely additive >= 0).
-                let micro_bps = if mid > 0.0 { (book.micro() - mid) / mid * 1e4 } else { 0.0 };
+                // Bug #5 fix: damp widening & exempt conflict on the inventory-reducing side so
+                // bounces (`inv > 0, f > 0` or `inv < 0, f < 0`) unwind cleanly instead of jamming shut.
+                // Paper 8: zero microprice during State-3 zero-return bursts (L1 imbalance inverts!).
+                let micro_bps = if !ctx.burst_active && mid > 0.0 { (book.micro() - mid) / mid * 1e4 } else { 0.0 };
                 let micro_bid_p = (-micro_bps / h.max(1.0)).clamp(0.0, 1.0) * lean;
                 let micro_ask_p = (micro_bps / h.max(1.0)).clamp(0.0, 1.0) * lean;
-                let bid_pressure = (-f).max(0.0) + (-w).max(0.0) + (-btc_w).max(0.0) + conflict + btc_conflict + micro_bid_p;
-                let ask_pressure = f.max(0.0) + w.max(0.0) + btc_w.max(0.0) + conflict + btc_conflict + micro_ask_p;
+                let conflict_all = conflict + btc_conflict;
+                let red_damp = (1.0 - inv.abs()).clamp(0.0, 1.0);
+                let bid_reducing = pos_usd < -FLAT_USD;
+                let ask_reducing = pos_usd > FLAT_USD;
+
+                let bid_conf = if bid_reducing && inv.abs() > 0.25 { 0.0 } else { conflict_all };
+                let ask_conf = if ask_reducing && inv.abs() > 0.25 { 0.0 } else { conflict_all };
+                let bid_scale = if bid_reducing { red_damp } else { 1.0 };
+                let ask_scale = if ask_reducing { red_damp } else { 1.0 };
+
+                let bid_pressure =
+                    ((-f).max(0.0) + (-w).max(0.0) + (-btc_w).max(0.0) + bid_conf + micro_bid_p) * bid_scale;
+                let ask_pressure =
+                    (f.max(0.0) + w.max(0.0) + btc_w.max(0.0) + ask_conf + micro_ask_p) * ask_scale;
                 bd += h * widen * bid_pressure;
                 ad += h * widen * ask_pressure;
 
@@ -919,6 +1086,51 @@ impl Bot {
                 let bid_tox = (1.0 - 0.5 * bid_pressure.min(1.0)).max(0.25);
                 let ask_tox = (1.0 - 0.5 * ask_pressure.min(1.0)).max(0.25);
                 (bd, ad, h, pull_bid, pull_ask, bid_tox, ask_tox)
+            }
+            Model::Glft { gamma, kappa, base_a } => {
+                if self.vol_n < VOL_WARMUP {
+                    return (None, None, 0.0, 0.0);
+                }
+                // Paper 1 exact integer clip count (`q = pos_usd / q0`, NOT normalized `u`),
+                // elevated to Paper 2 Feys `3×3` covariance multi-asset effective clips when available.
+                let q_local = pos_usd / q0.max(1.0);
+                let q_eff = if ctx.has_cov_clips { ctx.q_eff_clips } else { q_local };
+                let gq = compute_glft_quote(
+                    gamma,
+                    kappa,
+                    base_a,
+                    self.var_s,
+                    q_eff,
+                    ctx.xi_bps,
+                    ctx.mu_ofi_bps_s,
+                    ctx.funding_rate_8h,
+                    ctx.next_funding_ms,
+                    now,
+                    ctx.burst_active,
+                    floor,
+                    MAX_HALF_SPREAD_BPS,
+                    spread_mult,
+                );
+                let h = gq.base_half_bps;
+                let (mut bd, mut ad) = asymmetric_skew_distances(h, floor, gq.raw_shift_bps, coin_reduce_only);
+
+                // Paper 8: during State-3 zero-return bursts, OFI is already zeroed inside `compute_glft_quote`;
+                // also defensively widen non-reducing side(s) by +25% of base half-spread.
+                if ctx.burst_active {
+                    let bid_reducing = pos_usd < -FLAT_USD;
+                    let ask_reducing = pos_usd > FLAT_USD;
+                    if !bid_reducing {
+                        bd = (bd + 0.25 * h).min(MAX_HALF_SPREAD_BPS);
+                    }
+                    if !ask_reducing {
+                        ad = (ad + 0.25 * h).min(MAX_HALF_SPREAD_BPS);
+                    }
+                }
+
+                // Phase 1 `FAST_PERP + BTC` Hawkes-Exp adverse-selection pull (never blocks heavy exits).
+                let pull_bid = ctx.hawkes_exposure.bid_exposed && !(pos_usd < -FLAT_USD && abs_u > 0.25) && !coin_reduce_only;
+                let pull_ask = ctx.hawkes_exposure.ask_exposed && !(pos_usd > FLAT_USD && abs_u > 0.25) && !coin_reduce_only;
+                (bd, ad, h, pull_bid, pull_ask, 1.0, 1.0)
             }
         };
 
@@ -1023,6 +1235,7 @@ impl Bot {
                 qty: usd_amt / mid,
                 live_at: 0,
                 dead_at: i64::MAX,
+                queue_ahead: 0.0,
             })
         };
         let (qb, qa) = (side(bid_px, buy_usd, pull_bid), side(ask_px, sell_usd, pull_ask));
@@ -1042,7 +1255,21 @@ impl Bot {
     }
 
     /// A new best bid and ask: move quotes that are off, and return markouts now due as `(fill id, horizon index, bps)`.
+    #[cfg(test)]
     pub fn on_book_with_ctx(&mut self, book: Book, ctx: StrategyCtx, now: i64) -> Vec<(String, usize, f64)> {
+        self.on_book_with_ctx_opts(book, ctx, now, LATENCY_MS, None)
+    }
+
+    /// Extended book update supporting custom placement/cancel latency and L2 depth5 queue-ahead
+    /// initialization (used identically by Phase 3 deterministic LOB replay).
+    pub(crate) fn on_book_with_ctx_opts(
+        &mut self,
+        book: Book,
+        ctx: StrategyCtx,
+        now: i64,
+        latency_ms: i64,
+        depth5: Option<&Depth5Book>,
+    ) -> Vec<(String, usize, f64)> {
         if !book.ok() {
             return Vec::new();
         }
@@ -1050,6 +1277,11 @@ impl Bot {
         self.last_mid = book.mid();
         self.risk_state = ctx.risk_state;
         self.btc_contagion_active = ctx.btc_whale_contagion.0 != 0.0 || ctx.btc_whale_contagion.1 > 0.0;
+        self.hawkes_exposure = ctx.hawkes_exposure;
+        self.burst_active = ctx.burst_active;
+        self.ofi_bps_per_s = ctx.mu_ofi_bps_s;
+        self.xi_bps = ctx.xi_bps;
+        self.funding_rate_8h = ctx.funding_rate_8h;
         self.sample_vol(book.mid(), now);
 
         let (want_bid, want_ask, half, base_half) = self.targets(book, ctx, now);
@@ -1078,62 +1310,123 @@ impl Bot {
                 let adverse_danger = retreating && (margin_bps < floor * 0.65 || bps > base_half * 0.45);
                 let qty_shrink = w.qty < h.qty * 0.85;
                 let qty_changed = (h.qty - w.qty).abs() > h.qty.max(1e-9) * 0.15;
-                let placed = h.live_at - LATENCY_MS;
+                let placed = h.live_at - latency_ms;
                 let fresh_whale = whale_at.is_some_and(|t| t > placed);
                 adverse_danger || qty_shrink || ((bps > requote || qty_changed) && (now >= placed + refresh || fresh_whale)) || bps > base_half
             }
             (None, None) => false,
             _ => true,
         };
-        let replace = |have: &mut Option<Quote>, old: &mut Option<Quote>, want: Option<Quote>| {
+        let replace = |have: &mut Option<Quote>, old: &mut Option<Quote>, want: Option<Quote>, is_bid: bool| {
             if let Some(q) = have.take().filter(|q| q.live_at <= now) {
-                *old = Some(Quote { dead_at: now + LATENCY_MS, ..q });
+                *old = Some(Quote { dead_at: now + latency_ms, ..q });
             }
-            *have = want.map(|q| Quote { live_at: now + LATENCY_MS, ..q });
+            *have = want.map(|q| {
+                let qa = depth5.map_or(0.0, |d| d.queue_ahead(is_bid, q.price));
+                Quote { live_at: now + latency_ms, queue_ahead: qa, ..q }
+            });
         };
         if off(&self.bid, &want_bid, true) {
-            replace(&mut self.bid, &mut self.old_bid, want_bid);
+            replace(&mut self.bid, &mut self.old_bid, want_bid, true);
             self.requotes += 1;
         }
         if off(&self.ask, &want_ask, false) {
-            replace(&mut self.ask, &mut self.old_ask, want_ask);
+            replace(&mut self.ask, &mut self.old_ask, want_ask, false);
             self.requotes += 1;
         }
         let mid = book.mid();
         let mut due = Vec::new();
+        let mut alpha60s_gross_add = 0.0;
+        let mut alpha60s_fees_add = 0.0;
         self.pending.retain_mut(|f| {
             while f.next < MARKOUTS_MS.len() && now >= f.at + MARKOUTS_MS[f.next] {
                 let dir = if f.buy { 1.0 } else { -1.0 };
-                due.push((f.id.clone(), f.next, dir * (mid - f.price) / f.price * 1e4));
+                let bps = dir * (mid - f.price) / f.price * 1e4;
+                if f.next == 2 {
+                    alpha60s_gross_add += bps * f.notional / 1e4;
+                    alpha60s_fees_add += f.fee;
+                }
+                due.push((f.id.clone(), f.next, bps));
                 f.next += 1;
             }
             f.next < MARKOUTS_MS.len()
         });
+        self.alpha60s_gross += alpha60s_gross_add;
+        self.alpha60s_fees += alpha60s_fees_add;
         due
     }
 
     /// A trade printed: fill a live quote it went through.
+    #[cfg(test)]
     pub fn on_trade(&mut self, price: f64, qty: f64, buyer_took: bool, now: i64) -> Option<Fill> {
+        self.on_trade_opts(price, qty, buyer_took, now, false)
+    }
+
+    /// Extended trade matcher supporting Phase 3 deterministic LOB replay (`realistic_lob == true`):
+    /// - **Full-fill-on-trade-through:** strictly trading past our resting quote price clears all
+    ///   queue ahead and fills our full resting `q.qty` (eliminating dust-partial-fill bias!).
+    /// - **Queue-depletion fill at touch:** trading exactly at `q.price` first consumes `q.queue_ahead`,
+    ///   then fills our quote with any remaining trade volume.
+    pub(crate) fn on_trade_opts(
+        &mut self,
+        price: f64,
+        qty: f64,
+        buyer_took: bool,
+        now: i64,
+        realistic_lob: bool,
+    ) -> Option<Fill> {
         self.add_flow(if buyer_took { price * qty } else { -price * qty }, now);
         let mid = self.book.mid();
         if mid <= 0.0 {
             return None;
         }
         let buy = !buyer_took;
-        let fills = |q: &Option<Quote>| {
-            q.is_some_and(|q| now >= q.live_at && now < q.dead_at && if buy { price < q.price } else { price > q.price })
+        let matches_quote = |q: &Option<Quote>| {
+            q.is_some_and(|q| {
+                if now < q.live_at || now >= q.dead_at {
+                    return false;
+                }
+                if realistic_lob {
+                    if buy { price <= q.price + 1e-9 } else { price >= q.price - 1e-9 }
+                } else if buy {
+                    price < q.price
+                } else {
+                    price > q.price
+                }
+            })
         };
         let (cur, old) = if buy { (&mut self.bid, &mut self.old_bid) } else { (&mut self.ask, &mut self.old_ask) };
-        let quote = if fills(cur) {
+        let quote = if matches_quote(cur) {
             cur
-        } else if fills(old) {
+        } else if matches_quote(old) {
             old
         } else {
             return None;
         };
         let q = quote.as_mut()?;
-        let fill_qty = q.qty.min(qty);
         let fill_price = q.price;
+        let traded_through = if buy { price < fill_price - 1e-9 } else { price > fill_price + 1e-9 };
+        let fill_qty = if realistic_lob {
+            if traded_through {
+                // Price traded strictly through our level: entire resting queue at this price cleared.
+                q.queue_ahead = 0.0;
+                q.qty
+            } else {
+                // Touch print at our exact level: deplete queue ahead first, then fill remainder.
+                if q.queue_ahead >= qty {
+                    q.queue_ahead -= qty;
+                    return None;
+                }
+                let avail = qty - q.queue_ahead;
+                q.queue_ahead = 0.0;
+                q.qty.min(avail)
+            }
+        } else {
+            q.qty.min(qty)
+        };
+        if fill_qty <= 0.0 {
+            return None;
+        }
         q.qty -= fill_qty;
         if q.qty * fill_price < FLAT_USD {
             *quote = None;
@@ -1185,7 +1478,7 @@ impl Bot {
         self.volume += notional;
         self.seq += 1;
         let id = format!("{}:{}:{now}:{}", self.p.strategy, self.p.symbol, self.seq);
-        self.pending.push(Pending { id: id.clone(), at: now, price: fill_price, buy, next: 0 });
+        self.pending.push(Pending { id: id.clone(), at: now, price: fill_price, notional, fee, buy, next: 0 });
         Fill {
             id,
             at: now,
@@ -1199,6 +1492,7 @@ impl Bot {
             edge,
             pos_after: self.pos,
             kind,
+            hawkes_exposed: false,
         }
     }
 
@@ -1240,7 +1534,7 @@ impl Bot {
         } else {
             None
         };
-        json!({
+        let mut out = json!({
             "strategy": self.p.strategy,
             "symbol": self.p.symbol,
             "params": {
@@ -1274,19 +1568,33 @@ impl Bot {
             "effectiveCapUsd": eff_cap_live,
             "effectiveOrderUsd": eff_q0_live,
             "invUtil": inv_util,
-            "pnl": equity,
-            "zeroFeePnl": zero_fee_pnl,
-            "dayPnl": day_pnl,
-            "dayZeroFeePnl": day_zero_fee_pnl,
-            "edge": self.edge,
-            "vwEdgeBps": vw_edge_bps(self.edge, self.volume),
-            "breakevenFeeBps": breakeven_fee_bps(zero_fee_pnl, self.volume),
-            "fees": self.fees,
-            "inventoryPnl": equity + self.fees - self.edge,
-            "fills": self.fills,
-            "volumeUsd": self.volume,
-            "requotes": self.requotes,
-        })
+        });
+        if let Some(map) = out.as_object_mut() {
+            map.insert("hawkesExposedSide".into(), json!(self.hawkes_exposure.exposed_label()));
+            map.insert("hawkesFromBtc".into(), json!(self.hawkes_exposure.from_btc_contagion));
+            map.insert("burstActive".into(), json!(self.burst_active));
+            map.insert("ofiBpsPerS".into(), json!(self.ofi_bps_per_s));
+            map.insert("xiBps".into(), json!(self.xi_bps));
+            map.insert("fundingRate8h".into(), json!(self.funding_rate_8h));
+            map.insert("pnl".into(), json!(equity));
+            map.insert("zeroFeePnl".into(), json!(zero_fee_pnl));
+            map.insert("dayPnl".into(), json!(day_pnl));
+            map.insert("dayZeroFeePnl".into(), json!(day_zero_fee_pnl));
+            map.insert("dayFundingPnl".into(), json!(self.day_funding_pnl()));
+            map.insert("fundingPnl".into(), json!(self.funding_pnl));
+            map.insert("alpha60sGrossPnl".into(), json!(self.alpha60s_gross));
+            map.insert("alpha60sPnl".into(), json!(self.alpha60s_pnl()));
+            map.insert("inventoryBetaPnl".into(), json!(self.inventory_beta_pnl()));
+            map.insert("edge".into(), json!(self.edge));
+            map.insert("vwEdgeBps".into(), json!(vw_edge_bps(self.edge, self.volume)));
+            map.insert("breakevenFeeBps".into(), json!(breakeven_fee_bps(zero_fee_pnl, self.volume)));
+            map.insert("fees".into(), json!(self.fees));
+            map.insert("inventoryPnl".into(), json!(equity + self.fees - self.edge));
+            map.insert("fills".into(), json!(self.fills));
+            map.insert("volumeUsd".into(), json!(self.volume));
+            map.insert("requotes".into(), json!(self.requotes));
+        }
+        out
     }
 }
 
@@ -1335,30 +1643,45 @@ impl Default for StrategyRisk {
     }
 }
 
-struct RiskPersist {
-    strategy: &'static str,
-    hwm_equity: f64,
-    hwm_killed_at: Option<i64>,
-    updated_at: i64,
+pub(crate) struct RiskPersist {
+    pub(crate) strategy: &'static str,
+    pub(crate) hwm_equity: f64,
+    pub(crate) hwm_killed_at: Option<i64>,
+    pub(crate) updated_at: i64,
 }
 
 enum Write {
     Fill(Fill),
     Markout(String, usize, f64),
+    Funding(FundingEvent),
     RiskState(RiskPersist),
 }
 
-struct Engine {
-    bots: Vec<Bot>,
+pub(crate) struct Engine {
+    pub(crate) bots: Vec<Bot>,
     risk: HashMap<&'static str, StrategyRisk>,
     equity_usd: f64,
     daily_loss_override_usd: f64,
     /// Latest BTC whale alert for `flow` cross-coin defense on ETH & SOL.
     btc_whale: Option<WhaleAlert>,
+    /// Latest Binance `@markPrice@1s` snapshot per symbol for exact 8h funding accounting & skew.
+    mark_funding: HashMap<String, MarkFunding>,
+    /// Latest cross-venue Hawkes-Exp exposure per symbol (pushed on transition or refreshed on book).
+    pub(crate) hawkes_exposures: HashMap<String, SideExposure>,
+    /// Paper 2: Feys rolling `3×3` realized covariance matrix `\Sigma_t` across BTC/ETH/SOL.
+    cov: CovarianceTracker,
+    /// Papers 3 & 5-causal: strictly causal top-5 `@depth5@100ms` delta-OFI per symbol.
+    ofi: HashMap<String, CausalOfi>,
+    /// Latest top-5 L2 depth per symbol (shared with Phase 3 deterministic replay queue-ahead).
+    depth5: HashMap<String, Depth5Book>,
+    /// Paper 1 Prop 5: unconditional `@aggTrade` 2s impact estimator `\hat{\xi}` per symbol.
+    impact: HashMap<String, ImpactEstimator>,
+    /// Paper 8: O(1) zero-return State-3 burst detector per symbol.
+    burst: HashMap<String, ZeroReturnBurst>,
 }
 
 impl Engine {
-    fn new(bots: Vec<Bot>, equity_usd: f64, daily_loss_override_usd: f64) -> Self {
+    pub(crate) fn new(bots: Vec<Bot>, equity_usd: f64, daily_loss_override_usd: f64) -> Self {
         let mut risk = HashMap::new();
         for &s in &STRATEGIES {
             risk.insert(s, StrategyRisk::default());
@@ -1373,7 +1696,55 @@ impl Engine {
                 0.0
             },
             btc_whale: None,
+            mark_funding: HashMap::new(),
+            hawkes_exposures: HashMap::new(),
+            cov: CovarianceTracker::default(),
+            ofi: HashMap::new(),
+            depth5: HashMap::new(),
+            impact: HashMap::new(),
+            burst: HashMap::new(),
         }
+    }
+
+    /// Processes a Binance `@depth5@100ms` snapshot, updating strictly causal L1–L5 delta-OFI
+    /// and storing the latest L2 queue depths for Phase 3 deterministic replay.
+    pub(crate) fn on_depth5(&mut self, symbol: &str, depth: Depth5Book, now: i64) {
+        if !depth.ok() {
+            return;
+        }
+        self.ofi.entry(symbol.to_string()).or_default().on_depth5(depth, now);
+        self.depth5.insert(symbol.to_string(), depth);
+    }
+
+    /// Processes a Binance `@markPrice@1s` update, settling exact 8-hour perpetual funding
+    /// across all open paper positions whenever `next_funding_ms` rolls past the prior settlement time.
+    pub(crate) fn on_mark_price(&mut self, symbol: &str, mark_price: f64, rate: f64, next_funding_ms: i64, now: i64) -> Vec<FundingEvent> {
+        if !(mark_price.is_finite() && mark_price > 0.0 && rate.is_finite()) {
+            return Vec::new();
+        }
+        let mut events = Vec::new();
+        let entry = self.mark_funding.entry(symbol.to_string()).or_default();
+        if entry.next_funding_ms > 0
+            && next_funding_ms > entry.next_funding_ms
+            && entry.next_funding_ms > entry.last_settled_ms
+            && now >= entry.next_funding_ms - 5_000
+        {
+            let settle_ms = entry.next_funding_ms;
+            let settle_mark = if entry.mark_price > 0.0 { entry.mark_price } else { mark_price };
+            let settle_rate = entry.rate;
+            entry.last_settled_ms = settle_ms;
+            for b in self.bots.iter_mut().filter(|b| b.p.symbol == symbol) {
+                if let Some(ev) = b.settle_funding(settle_mark, settle_rate, settle_ms) {
+                    events.push(ev);
+                }
+            }
+        }
+        entry.mark_price = mark_price;
+        entry.rate = rate;
+        if next_funding_ms > 0 {
+            entry.next_funding_ms = next_funding_ms;
+        }
+        events
     }
 
     fn on_whale(&mut self, coin: &str, bias: &str, score: i32, now: i64) {
@@ -1413,39 +1784,216 @@ impl Engine {
         (beta_delta, gross)
     }
 
+    pub(crate) fn strategy_equity(&self, strategy: &str) -> f64 {
+        self.bots.iter().filter(|b| b.p.strategy == strategy).map(Bot::equity).sum()
+    }
+
+    /// Returns `(vip0_pnl, zero_fee_pnl, funding_pnl)` across all coins for `strategy`.
+    pub(crate) fn strategy_pnl_summary(&self, strategy: &str) -> (f64, f64, f64) {
+        let mut pnl = 0.0;
+        let mut zf = 0.0;
+        let mut fund = 0.0;
+        for b in self.bots.iter().filter(|b| b.p.strategy == strategy) {
+            pnl += b.equity();
+            zf += b.zero_fee_equity();
+            fund += b.funding_pnl;
+        }
+        (pnl, zf, fund)
+    }
+
+    /// Portfolio integer-clip vector `[q_BTC, q_ETH, q_SOL]` for `strategy`, where `q_k = pos_usd_k / q0_k`.
+    fn strategy_clip_vector(&self, strategy: &str) -> [f64; 3] {
+        let mut q = [0.0f64; 3];
+        for b in self.bots.iter().filter(|b| b.p.strategy == strategy) {
+            if let Some(i) = symbol_idx(b.p.symbol) {
+                let (q0, _) = b.effective_sizing();
+                if q0 > 0.0 {
+                    q[i] = b.pos_usd() / q0;
+                }
+            }
+        }
+        q
+    }
+
     fn strategy_ctx(&self, strategy: &str, symbol: &str, now: i64) -> StrategyCtx {
         let (beta_delta_usd, gross_usd) = self.portfolio_exposure(strategy);
         let risk_state = self.risk.get(strategy).map_or(RiskState::Normal, |r| r.state);
         let btc_whale_contagion = self.btc_contagion_signal(strategy, symbol, now);
-        StrategyCtx { risk_state, beta_delta_usd, gross_usd, btc_whale_contagion }
+        let hawkes_exposure = self.hawkes_exposures.get(symbol).copied().unwrap_or_default();
+        let (q_eff_clips, has_cov_clips) = if let Some(idx) = symbol_idx(symbol) {
+            let clips = self.strategy_clip_vector(strategy);
+            let betas = [symbol_beta("BTCUSDT"), symbol_beta("ETHUSDT"), symbol_beta("SOLUSDT")];
+            (self.cov.effective_clips(idx, clips, betas), true)
+        } else {
+            (0.0, false)
+        };
+        let mu_ofi_bps_s = self.ofi.get(symbol).map_or(0.0, |o| o.drift_bps_per_s(now));
+        let xi_bps = self.impact.get(symbol).map_or(0.5, ImpactEstimator::xi_bps);
+        let burst_active = self.burst.get(symbol).is_some_and(|b| b.is_active(now));
+        let mf = self.mark_funding.get(symbol).copied().unwrap_or_default();
+        StrategyCtx {
+            risk_state,
+            beta_delta_usd,
+            gross_usd,
+            btc_whale_contagion,
+            hawkes_exposure,
+            q_eff_clips,
+            has_cov_clips,
+            mu_ofi_bps_s,
+            xi_bps,
+            burst_active,
+            funding_rate_8h: mf.rate,
+            next_funding_ms: mf.next_funding_ms,
+        }
     }
 
-    /// Processes a book update across all strategies on `symbol`, returning due markouts.
-    fn on_book(&mut self, symbol: &str, book: Book, now: i64) -> Vec<(String, usize, f64)> {
+    /// Applies an immediate cross-venue Hawkes-Exp guard state transition for `symbol`,
+    /// pulling/restoring quotes immediately on guarded bots without waiting for the next book tick.
+    pub(crate) fn on_guard_exposure(&mut self, symbol: &str, exposure: SideExposure, now: i64) -> Vec<(String, usize, f64)> {
+        self.on_guard_exposure_opts(symbol, exposure, now, LATENCY_MS, false)
+    }
+
+    pub(crate) fn on_guard_exposure_opts(
+        &mut self,
+        symbol: &str,
+        exposure: SideExposure,
+        now: i64,
+        latency_ms: i64,
+        use_depth5_queue: bool,
+    ) -> Vec<(String, usize, f64)> {
+        self.hawkes_exposures.insert(symbol.to_string(), exposure);
+        let latest_book = self
+            .bots
+            .iter()
+            .find(|b| b.p.symbol == symbol && b.book.ok())
+            .map(|b| b.book);
+        let Some(book) = latest_book else {
+            return Vec::new();
+        };
+        let d5 = use_depth5_queue.then(|| self.depth5.get(symbol).copied()).flatten();
         let mut due = Vec::new();
         for &s in &STRATEGIES {
             let ctx = self.strategy_ctx(s, symbol, now);
             for b in self.bots.iter_mut().filter(|b| b.p.strategy == s && b.p.symbol == symbol) {
-                due.extend(b.on_book_with_ctx(book, ctx, now));
+                due.extend(b.on_book_with_ctx_opts(book, ctx, now, latency_ms, d5.as_ref()));
             }
         }
         due
     }
 
-    /// Processes a live trade print across all strategies on `symbol`.
-    fn on_trade(&mut self, symbol: &str, price: f64, qty: f64, buyer_took: bool, now: i64) -> Vec<Fill> {
+    /// Processes a book update across all strategies on `symbol`, returning due markouts.
+    pub(crate) fn on_book(&mut self, symbol: &str, book: Book, now: i64) -> Vec<(String, usize, f64)> {
+        self.on_book_opts(symbol, book, now, LATENCY_MS, false)
+    }
+
+    pub(crate) fn on_book_opts(
+        &mut self,
+        symbol: &str,
+        book: Book,
+        now: i64,
+        latency_ms: i64,
+        use_depth5_queue: bool,
+    ) -> Vec<(String, usize, f64)> {
+        if book.ok() {
+            let mid = book.mid();
+            self.cov.on_mid(symbol, mid, now);
+            self.impact.entry(symbol.to_string()).or_default().on_mid(mid, now);
+            self.burst.entry(symbol.to_string()).or_default().on_book(mid, now);
+        }
+        let d5 = use_depth5_queue.then(|| self.depth5.get(symbol).copied()).flatten();
+        let mut due = Vec::new();
+        for &s in &STRATEGIES {
+            let ctx = self.strategy_ctx(s, symbol, now);
+            for b in self.bots.iter_mut().filter(|b| b.p.strategy == s && b.p.symbol == symbol) {
+                due.extend(b.on_book_with_ctx_opts(book, ctx, now, latency_ms, d5.as_ref()));
+            }
+        }
+        due
+    }
+
+    /// Processes a live trade print across all strategies on `symbol`, updating the unconditional
+    /// Paper 1 Prop 5 impact estimator and tagging each fill with paired `hawkes_exposed`.
+    pub(crate) fn on_trade_with_guard(
+        &mut self,
+        symbol: &str,
+        price: f64,
+        qty: f64,
+        buyer_took: bool,
+        now: i64,
+        hawkes: Option<&CrossVenueHawkes>,
+    ) -> Vec<Fill> {
+        self.on_trade_opts(symbol, price, qty, buyer_took, now, hawkes, LATENCY_MS, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn on_trade_opts(
+        &mut self,
+        symbol: &str,
+        price: f64,
+        qty: f64,
+        buyer_took: bool,
+        now: i64,
+        hawkes: Option<&CrossVenueHawkes>,
+        latency_ms: i64,
+        realistic_lob: bool,
+    ) -> Vec<Fill> {
+        let mid_ref = self
+            .bots
+            .iter()
+            .find(|b| b.p.symbol == symbol && b.book.ok())
+            .map(|b| b.book.mid())
+            .unwrap_or(price);
+        self.impact
+            .entry(symbol.to_string())
+            .or_default()
+            .on_trade(mid_ref, price * qty, buyer_took, now);
         let mut fills = Vec::new();
         for b in self.bots.iter_mut().filter(|b| b.p.symbol == symbol) {
-            if let Some(f) = b.on_trade(price, qty, buyer_took, now) {
+            if let Some(mut f) = b.on_trade_opts(price, qty, buyer_took, now, realistic_lob) {
+                if let Some(h) = hawkes {
+                    f.hawkes_exposed = h.was_fill_exposed_at(symbol, f.buy, now - latency_ms);
+                }
                 fills.push(f);
             }
         }
         fills
     }
 
+    /// JSON summary of Phase 2 quant state (Feys covariance, causal OFI, impact, burst, funding).
+    fn quant_status_json(&self, now: i64) -> Value {
+        let per_symbol: Vec<Value> = QUANT_SYMBOLS
+            .iter()
+            .map(|&sym| {
+                let ofi = self.ofi.get(sym);
+                let burst = self.burst.get(sym);
+                let mf = self.mark_funding.get(sym).copied().unwrap_or_default();
+                json!({
+                    "symbol": sym,
+                    "ofiNormalized": ofi.map_or(0.0, |o| o.normalized_ofi(now)),
+                    "ofiBpsPerS": ofi.map_or(0.0, |o| o.drift_bps_per_s(now)),
+                    "xiBps": self.impact.get(sym).map_or(0.5, ImpactEstimator::xi_bps),
+                    "burstActive": burst.is_some_and(|b| b.is_active(now)),
+                    "burstTriggers": burst.map_or(0, ZeroReturnBurst::triggers),
+                    "fundingRate8h": mf.rate,
+                    "nextFundingMs": mf.next_funding_ms,
+                    "hasDepth5": self.depth5.contains_key(sym),
+                })
+            })
+            .collect();
+        json!({
+            "covariance": self.cov.status_json(),
+            "symbols": per_symbol,
+        })
+    }
+
+    #[cfg(test)]
+    fn on_trade(&mut self, symbol: &str, price: f64, qty: f64, buyer_took: bool, now: i64) -> Vec<Fill> {
+        self.on_trade_with_guard(symbol, price, qty, buyer_took, now, None)
+    }
+
     /// Evaluates UTC day rolls, HWM tracking, risk state transitions, and executes due TWAP/IOC
     /// unwind fills. Returns `(synthetic_unwind_fills, risk_state_snapshots_to_persist)`.
-    fn eval_risk(&mut self, now: i64) -> (Vec<Fill>, Vec<RiskPersist>) {
+    pub(crate) fn eval_risk(&mut self, now: i64) -> (Vec<Fill>, Vec<RiskPersist>) {
         let today = now.div_euclid(DAY_MS);
         for b in &mut self.bots {
             b.roll_day(now);
@@ -1715,6 +2263,10 @@ fn restore_strategy_risk(
 
 pub struct MarketMaker {
     engine: Mutex<Engine>,
+    hawkes: Arc<CrossVenueHawkes>,
+    meta_allocator: Mutex<MetaAllocator>,
+    recorder: Mutex<Option<TapeRecorder>>,
+    exec: Mutex<Option<Arc<MakerExecutor>>>,
     on: bool,
     equity_usd: f64,
     refresh_ms: i64,
@@ -1776,12 +2328,49 @@ impl MarketMaker {
         let bots = default_bots_with_refresh(refresh_ms).into_iter().map(Bot::new).collect();
         Arc::new(Self {
             engine: Mutex::new(Engine::new(bots, equity_usd, limit)),
+            hawkes: CrossVenueHawkes::from_env(),
+            meta_allocator: Mutex::new(MetaAllocator::default()),
+            recorder: Mutex::new(None),
+            exec: Mutex::new(None),
             on,
             equity_usd,
             refresh_ms,
             daily_loss_limit_usd: limit,
             epoch_ms,
         })
+    }
+
+    /// Attaches the Phase 4 dedicated `POST_ONLY`/`GTX` maker execution adapter (strictly `off` by default).
+    pub fn attach_exec(&self, exec: Arc<MakerExecutor>) {
+        if let Ok(mut slot) = self.exec.lock() {
+            *slot = Some(exec);
+        }
+    }
+
+    fn emit_exec_intents(&self, eng: &Engine, symbol: &str, now: i64) {
+        let Some(exec) = self.exec.lock().ok().and_then(|g| g.clone()) else { return };
+        if !exec.is_armed() {
+            return;
+        }
+        for b in eng.bots.iter().filter(|b| b.p.symbol == symbol) {
+            let mid = b.mark();
+            if mid <= 0.0 {
+                continue;
+            }
+            let (_, cap) = b.effective_sizing();
+            let reduce_only = b.risk_state == RiskState::UnwindPassive
+                || b.vol_paused
+                || (cap > 0.0 && (b.pos_usd().abs() / cap) >= REDUCE_ONLY_U);
+            exec.submit_intent(QuoteIntent {
+                strategy: b.p.strategy,
+                symbol: b.p.symbol,
+                bid: b.bid.map(|q| TargetQuote { price: q.price, qty: q.qty }),
+                ask: b.ask.map(|q| TargetQuote { price: q.price, qty: q.qty }),
+                mid,
+                reduce_only,
+                at: now,
+            });
+        }
     }
 
     /// Passes a fired whale confluence alert to the bots on that coin (and BTC contagion for `flow`).
@@ -1793,10 +2382,48 @@ impl MarketMaker {
         eng.on_whale(coin, bias, score, now);
     }
 
-    /// Starts the bots: loads their saved fills, risk state and recent whale alerts, then follows Binance.
-    pub fn start(self: &Arc<Self>, pool: deadpool_postgres::Pool, doh: Arc<Doh>, whales: Arc<crate::whale_alerts::ConfluenceAlerts>) {
+    /// Starts the bots: loads saved fills, risk state, and recent whale alerts, registers the
+    /// lock-free `TradeHub` FAST_PERP+BTC Hawkes-Exp adverse-selection guard (and optional Phase 3
+    /// L2/trade tape recorder), and follows Binance.
+    pub fn start(
+        self: &Arc<Self>,
+        pool: deadpool_postgres::Pool,
+        doh: Arc<Doh>,
+        whales: Arc<crate::whale_alerts::ConfluenceAlerts>,
+        trade_hub: Arc<TradeHub>,
+        data_dir: &std::path::Path,
+    ) {
         if !self.on {
             return;
+        }
+        let rec = TapeRecorder::from_env(data_dir);
+        if let Ok(mut slot) = self.recorder.lock() {
+            *slot = rec.clone();
+        }
+        trade_hub.set_markets("market_maker", crate::mm_guard::required_hub_markets());
+        {
+            let guard = self.hawkes.clone();
+            let rec_hub = rec;
+            trade_hub.register(
+                "mm_hawkes_guard",
+                Arc::new(move |t| {
+                    let recv_now = now_ms();
+                    guard.on_trade(t, recv_now);
+                    if let Some(ref r) = rec_hub
+                        && let Some(sym) = crate::mm_guard::canonical_guard_symbol(&t.market)
+                        && crate::mm_guard::is_fast_perp_venue(t.venue)
+                    {
+                        r.record(TapeEvent::XTrade {
+                            at: recv_now,
+                            exch_at: t.at,
+                            venue: t.venue.id().to_string(),
+                            sym: sym.to_string(),
+                            usd: t.usd,
+                            buy: t.buy,
+                        });
+                    }
+                }),
+            );
         }
         if let Ok(mut eng) = self.engine.lock() {
             for coin in ["BTC", "ETH", "SOL"] {
@@ -1848,7 +2475,9 @@ impl MarketMaker {
                         COALESCE(SUM(CASE WHEN side = 'buy' THEN qty ELSE -qty END), 0),
                         COALESCE(SUM(CASE WHEN side = 'buy' THEN -qty * price ELSE qty * price END) - SUM(fee), 0),
                         COALESCE(SUM(fee), 0), COALESCE(SUM(edge), 0), COUNT(*), COALESCE(SUM(qty * price), 0),
-                        (SELECT f2.mid FROM mm_fill f2 WHERE f2.strategy = mm_fill.strategy AND f2.symbol = mm_fill.symbol AND f2.at >= $1 ORDER BY f2.at DESC LIMIT 1)
+                        (SELECT f2.mid FROM mm_fill f2 WHERE f2.strategy = mm_fill.strategy AND f2.symbol = mm_fill.symbol AND f2.at >= $1 ORDER BY f2.at DESC LIMIT 1),
+                        COALESCE(SUM(mo_60s * qty * price / 10000.0) FILTER (WHERE mo_60s IS NOT NULL), 0.0)::double precision,
+                        COALESCE(SUM(fee) FILTER (WHERE mo_60s IS NOT NULL), 0.0)::double precision
                  FROM mm_fill WHERE at >= $1 GROUP BY strategy, symbol",
                 &[&self.epoch_ms],
             )
@@ -1866,6 +2495,17 @@ impl MarketMaker {
             )
             .await
             .unwrap_or_default();
+        let funding_rows = c
+            .query(
+                "SELECT strategy, symbol,
+                        COALESCE(SUM(payment_usd), 0.0)::double precision,
+                        COALESCE(SUM(payment_usd) FILTER (WHERE at < $2), 0.0)::double precision,
+                        COALESCE(MAX(at), 0)
+                 FROM mm_funding WHERE at >= $1 GROUP BY strategy, symbol",
+                &[&self.epoch_ms, &day_start],
+            )
+            .await
+            .unwrap_or_default();
         let risk_rows = c
             .query("SELECT strategy, hwm_equity, hwm_killed_at, updated_at FROM mm_risk_state", &[])
             .await
@@ -1878,6 +2518,18 @@ impl MarketMaker {
             prev_state.insert((s, sym), (cash + pos * mid.unwrap_or(0.0), fees));
         }
 
+        let mut funding_state: HashMap<(String, String), (f64, f64)> = HashMap::new();
+        let mut last_settled_by_sym: HashMap<String, i64> = HashMap::new();
+        for r in funding_rows {
+            let (s, sym): (String, String) = (r.get(0), r.get(1));
+            let (total_f, prev_f, max_at): (f64, f64, i64) = (r.get(2), r.get(3), r.get(4));
+            funding_state.insert((s, sym.clone()), (total_f, prev_f));
+            last_settled_by_sym
+                .entry(sym)
+                .and_modify(|cur| *cur = (*cur).max(max_at))
+                .or_insert(max_at);
+        }
+
         let mut saved_risk: HashMap<String, (f64, Option<i64>, i64)> = HashMap::new();
         for r in risk_rows {
             let s: String = r.get(0);
@@ -1888,14 +2540,17 @@ impl MarketMaker {
         }
 
         let Ok(mut eng) = self.engine.lock() else { return };
+        for (sym, settled_at) in last_settled_by_sym {
+            eng.mark_funding.entry(sym).or_default().last_settled_ms = settled_at;
+        }
         for b in &mut eng.bots {
             b.day_id = today;
-            let (eq0, fees0) = prev_state
-                .get(&(b.p.strategy.to_string(), b.p.symbol.to_string()))
-                .copied()
-                .unwrap_or((0.0, 0.0));
-            b.day_start_equity = eq0;
+            let key = (b.p.strategy.to_string(), b.p.symbol.to_string());
+            let (eq0, fees0) = prev_state.get(&key).copied().unwrap_or((0.0, 0.0));
+            let (_, prev_f) = funding_state.get(&key).copied().unwrap_or((0.0, 0.0));
+            b.day_start_equity = eq0 + prev_f;
             b.day_start_fees = fees0;
+            b.day_start_funding = prev_f;
         }
         for r in rows {
             let (s, sym): (String, String) = (r.get(0), r.get(1));
@@ -1907,6 +2562,15 @@ impl MarketMaker {
                 b.fills = r.get::<_, i64>(6) as u64;
                 b.volume = r.get(7);
                 b.last_mid = r.get::<_, Option<f64>>(8).unwrap_or(0.0);
+                b.alpha60s_gross = r.get(9);
+                b.alpha60s_fees = r.get(10);
+            }
+        }
+        for b in &mut eng.bots {
+            let key = (b.p.strategy.to_string(), b.p.symbol.to_string());
+            if let Some((total_f, _)) = funding_state.get(&key).copied() {
+                b.funding_pnl = total_f;
+                b.cash += total_f;
             }
         }
         for &s in &STRATEGIES {
@@ -1946,9 +2610,12 @@ impl MarketMaker {
         for frame in trades::subscribe(Venue::BinancePerp, &symbols) {
             tws.send(Message::text(frame)).await?;
         }
+        let marks: Vec<String> = symbols.iter().map(|s| format!("\"{}@markPrice@1s\"", s.to_lowercase())).collect();
+        tws.send(Message::text(format!("{{\"method\":\"SUBSCRIBE\",\"params\":[{}],\"id\":2}}", marks.join(",")))).await?;
         let mut bws = connect(book_url).await?;
-        let books: Vec<String> = symbols.iter().map(|s| format!("\"{}@bookTicker\"", s.to_lowercase())).collect();
-        bws.send(Message::text(format!("{{\"method\":\"SUBSCRIBE\",\"params\":[{}],\"id\":3}}", books.join(",")))).await?;
+        let mut book_params: Vec<String> = symbols.iter().map(|s| format!("\"{}@bookTicker\"", s.to_lowercase())).collect();
+        book_params.extend(symbols.iter().map(|s| format!("\"{}@depth5@100ms\"", s.to_lowercase())));
+        bws.send(Message::text(format!("{{\"method\":\"SUBSCRIBE\",\"params\":[{}],\"id\":3}}", book_params.join(",")))).await?;
         tracing::info!(trade_url, book_url, "market maker quoting on Binance's live book (paper)");
         let (mut heard_t, mut heard_b) = (Instant::now(), Instant::now());
         let mut risk_tick = tokio::time::interval(Duration::from_secs(1));
@@ -1956,8 +2623,20 @@ impl MarketMaker {
         let mut ping_tick = tokio::time::interval(Duration::from_secs(60));
         ping_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         ping_tick.tick().await; // skip immediate t=0 tick before subscribe ACKs arrive
+        let mut guard_rx = self.hawkes.subscribe();
+        let mut decay_tick = tokio::time::interval(Duration::from_millis(250));
+        decay_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tokio::select! {
+                Some(tr) = guard_rx.recv() => {
+                    self.on_guard_transition(tr, tx)?;
+                }
+                _ = decay_tick.tick() => {
+                    let now = now_ms();
+                    for tr in self.hawkes.sweep_decay(now) {
+                        self.on_guard_transition(tr, tx)?;
+                    }
+                }
                 frame = tws.next() => {
                     let Some(frame) = frame else { return Ok(()) };
                     heard_t = Instant::now();
@@ -1998,6 +2677,16 @@ impl MarketMaker {
         }
     }
 
+    /// Immediate non-blocking cross-venue Hawkes-Exp state transition handler.
+    fn on_guard_transition(&self, tr: GuardTransition, tx: &mpsc::UnboundedSender<Write>) -> anyhow::Result<()> {
+        let mut eng = self.engine.lock().map_err(|_| anyhow::anyhow!("poisoned"))?;
+        for (id, i, bps) in eng.on_guard_exposure(tr.symbol, tr.exposure, tr.at) {
+            let _ = tx.send(Write::Markout(id, i, bps));
+        }
+        self.emit_exec_intents(&eng, tr.symbol, tr.at);
+        Ok(())
+    }
+
     /// Periodic 1-second risk timer so passive->TWAP unwind schedules advance even on quiet seconds.
     fn on_tick(&self, tx: &mpsc::UnboundedSender<Write>) -> anyhow::Result<()> {
         let now = now_ms();
@@ -2012,7 +2701,7 @@ impl MarketMaker {
         Ok(())
     }
 
-    /// One frame from either socket: a best bid and ask, or trades.
+    /// One frame from either socket: a best bid and ask, mark price, or trades.
     fn on_frame(&self, text: &str, tx: &mpsc::UnboundedSender<Write>) -> anyhow::Result<()> {
         let now = now_ms();
         let mut eng = self.engine.lock().map_err(|_| anyhow::anyhow!("poisoned"))?;
@@ -2023,13 +2712,44 @@ impl MarketMaker {
         for p in pre_persists {
             let _ = tx.send(Write::RiskState(p));
         }
+        let rec = self.recorder.lock().ok().and_then(|g| g.clone());
         if let Some((sym, book)) = book_ticker(text) {
+            if let Some(ref r) = rec {
+                r.record(TapeEvent::Book {
+                    at: now,
+                    sym: sym.clone(),
+                    bid: book.bid,
+                    ask: book.ask,
+                    bq: book.bid_qty,
+                    aq: book.ask_qty,
+                });
+            }
+            let exp = self.hawkes.exposure(&sym, now);
+            eng.hawkes_exposures.insert(sym.clone(), exp);
             for (id, i, bps) in eng.on_book(&sym, book, now) {
                 let _ = tx.send(Write::Markout(id, i, bps));
             }
+            self.emit_exec_intents(&eng, &sym, now);
+        }
+        if let Some((sym, d5)) = parse_depth5(text) {
+            if let Some(ref r) = rec {
+                r.record(TapeEvent::Depth5 { at: now, sym: sym.clone(), d: d5 });
+            }
+            eng.on_depth5(&sym, d5, now);
+        }
+        if let Some((sym, mark_price, rate, next_funding_ms)) = mark_price_update(text) {
+            if let Some(ref r) = rec {
+                r.record(TapeEvent::Mark { at: now, sym: sym.clone(), mark: mark_price, rate, next: next_funding_ms });
+            }
+            for ev in eng.on_mark_price(&sym, mark_price, rate, next_funding_ms, now) {
+                let _ = tx.send(Write::Funding(ev));
+            }
         }
         for (sym, price, qty, buyer_took) in trades::prints(Venue::BinancePerp, text) {
-            for f in eng.on_trade(&sym, price, qty, buyer_took, now) {
+            if let Some(ref r) = rec {
+                r.record(TapeEvent::Trade { at: now, sym: sym.clone(), px: price, qty, buy: buyer_took });
+            }
+            for f in eng.on_trade_with_guard(&sym, price, qty, buyer_took, now, Some(&self.hawkes)) {
                 let _ = tx.send(Write::Fill(f));
             }
         }
@@ -2054,7 +2774,16 @@ fn book_ticker(text: &str) -> Option<(String, Book)> {
     Some((v["s"].as_str()?.to_owned(), book))
 }
 
-/// Saves fills, markouts and risk state in order, off the stream's path.
+/// `{"e":"markPriceUpdate","s":"BTCUSDT","p":"84000.10","r":"0.00010000","T":1792569600000}`
+pub(crate) fn mark_price_update(text: &str) -> Option<(String, f64, f64, i64)> {
+    let v: Value = serde_json::from_str(text).ok()?;
+    let v = v.get("data").unwrap_or(&v);
+    (v["e"].as_str()? == "markPriceUpdate").then_some(())?;
+    let num = |k: &str| v[k].as_str().and_then(|s| s.parse::<f64>().ok());
+    Some((v["s"].as_str()?.to_owned(), num("p")?, num("r").unwrap_or(0.0), v["T"].as_i64().unwrap_or(0)))
+}
+
+/// Saves fills, markouts, funding cashflows and risk state in order, off the stream's path.
 async fn writer(pool: deadpool_postgres::Pool, mut rx: mpsc::UnboundedReceiver<Write>) {
     while let Some(w) = rx.recv().await {
         let res = async {
@@ -2062,8 +2791,8 @@ async fn writer(pool: deadpool_postgres::Pool, mut rx: mpsc::UnboundedReceiver<W
             match w {
                 Write::Fill(f) => {
                     c.execute(
-                        "INSERT INTO mm_fill (id, at, strategy, symbol, side, price, qty, fee, mid, edge, pos_after, kind)
-                         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) ON CONFLICT (id) DO NOTHING",
+                        "INSERT INTO mm_fill (id, at, strategy, symbol, side, price, qty, fee, mid, edge, pos_after, kind, hawkes_exposed)
+                         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) ON CONFLICT (id) DO NOTHING",
                         &[
                             &f.id,
                             &f.at,
@@ -2077,6 +2806,7 @@ async fn writer(pool: deadpool_postgres::Pool, mut rx: mpsc::UnboundedReceiver<W
                             &f.edge,
                             &f.pos_after,
                             &f.kind,
+                            &f.hawkes_exposed,
                         ],
                     )
                     .await?;
@@ -2088,6 +2818,14 @@ async fn writer(pool: deadpool_postgres::Pool, mut rx: mpsc::UnboundedReceiver<W
                         "UPDATE mm_fill SET mo_60s = $2 WHERE id = $1",
                     ];
                     c.execute(sql[i.min(2)], &[&id, &bps]).await?;
+                }
+                Write::Funding(ev) => {
+                    c.execute(
+                        "INSERT INTO mm_funding (id, at, strategy, symbol, pos, mark_price, rate, payment_usd)
+                         VALUES ($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT (id) DO NOTHING",
+                        &[&ev.id, &ev.at, &ev.strategy, &ev.symbol, &ev.pos, &ev.mark_price, &ev.rate, &ev.payment_usd],
+                    )
+                    .await?;
                 }
                 Write::RiskState(p) => {
                     c.execute(
@@ -2149,7 +2887,8 @@ fn merge_strategy_inventory(coin_series: &[&Vec<(i64, f64)>], now: i64, cur_net:
 }
 
 /// Shared `mm_fill` window aggregate projection: total fills/volume/edge/fees + maker-only
-/// fill breakdown, maker `vwEdgeBps`, and volume-weighted maker markouts (`1s`/`10s`/`60s`).
+/// fill breakdown, maker `vwEdgeBps`, volume-weighted maker markouts (`1s`/`10s`/`60s`),
+/// and Paper 9a 60s repeatable alpha (`alpha60sGrossPnl`, `alpha60sPnl`, `alpha60sSharpe`).
 macro_rules! window_agg_cols {
     () => {
         "COUNT(*),
@@ -2167,11 +2906,15 @@ macro_rules! window_agg_cols {
              / NULLIF(SUM(qty * price) FILTER (WHERE kind = 'maker' AND mo_10s IS NOT NULL), 0.0))::double precision,
          (SUM(mo_60s * qty * price) FILTER (WHERE kind = 'maker' AND mo_60s IS NOT NULL)
              / NULLIF(SUM(qty * price) FILTER (WHERE kind = 'maker' AND mo_60s IS NOT NULL), 0.0))::double precision,
-         COUNT(mo_60s) FILTER (WHERE kind = 'maker')"
+         COUNT(mo_60s) FILTER (WHERE kind = 'maker'),
+         COALESCE(SUM(mo_60s * qty * price / 10000.0) FILTER (WHERE mo_60s IS NOT NULL), 0.0)::double precision,
+         COALESCE(SUM(mo_60s * qty * price / 10000.0 - fee) FILTER (WHERE mo_60s IS NOT NULL), 0.0)::double precision,
+         (AVG(mo_60s) FILTER (WHERE kind = 'maker' AND mo_60s IS NOT NULL)
+             / NULLIF(STDDEV_SAMP(mo_60s) FILTER (WHERE kind = 'maker' AND mo_60s IS NOT NULL), 0.0))::double precision"
     };
 }
 
-fn window_json_from_row(r: &deadpool_postgres::tokio_postgres::Row, off: usize) -> Value {
+fn window_json_from_row(r: &deadpool_postgres::tokio_postgres::Row, off: usize, funding_pnl: f64) -> Value {
     json!({
         "fills": r.get::<_, i64>(off),
         "makerFills": r.get::<_, i64>(off + 4),
@@ -2187,6 +2930,10 @@ fn window_json_from_row(r: &deadpool_postgres::tokio_postgres::Row, off: usize) 
             "60s": r.get::<_, Option<f64>>(off + 10),
         },
         "graded60s": r.get::<_, i64>(off + 11),
+        "alpha60sGrossPnl": r.get::<_, f64>(off + 12),
+        "alpha60sPnl": r.get::<_, f64>(off + 13),
+        "alpha60sSharpe": r.get::<_, Option<f64>>(off + 14),
+        "fundingPnl": funding_pnl,
     })
 }
 
@@ -2204,7 +2951,12 @@ pub async fn get_market_maker(
     let mm = &state.market_maker;
     let eff_since = effective_since(since, mm.epoch_ms);
     let bucket_ms = ((now - eff_since).max(1) / 60).max(10_000);
-    let (mut bots, risk_snap, beta_snap): (Vec<Value>, HashMap<&'static str, StrategyRisk>, HashMap<&'static str, f64>) = mm
+    let (mut bots, risk_snap, beta_snap, quant_snap): (
+        Vec<Value>,
+        HashMap<&'static str, StrategyRisk>,
+        HashMap<&'static str, f64>,
+        Value,
+    ) = mm
         .engine
         .lock()
         .map(|eng| {
@@ -2222,10 +2974,26 @@ pub async fn get_market_maker(
                     b.json(now, &r)
                 })
                 .collect();
-            (list, risks, betas)
+            let quant = eng.quant_status_json(now);
+            (list, risks, betas, quant)
         })
         .unwrap_or_default();
     let c = state.pool.get().await.map_err(db_error)?;
+    let fund_rows = c
+        .query(
+            "SELECT strategy, symbol, COALESCE(SUM(payment_usd), 0.0)::double precision
+             FROM mm_funding WHERE at >= $1 GROUP BY strategy, symbol",
+            &[&eff_since],
+        )
+        .await
+        .unwrap_or_default();
+    let mut win_funding_bot: HashMap<(String, String), f64> = HashMap::new();
+    let mut win_funding_strat: HashMap<String, f64> = HashMap::new();
+    for r in fund_rows {
+        let (s, sym, amt): (String, String, f64) = (r.get(0), r.get(1), r.get(2));
+        *win_funding_strat.entry(s.clone()).or_insert(0.0) += amt;
+        win_funding_bot.insert((s, sym), amt);
+    }
     let rows = c
         .query(
             concat!(
@@ -2239,7 +3007,9 @@ pub async fn get_market_maker(
         .map_err(db_error)?;
     let mut window: HashMap<(String, String), Value> = HashMap::new();
     for r in rows {
-        window.insert((r.get(0), r.get(1)), window_json_from_row(&r, 2));
+        let key: (String, String) = (r.get(0), r.get(1));
+        let fp = win_funding_bot.get(&key).copied().unwrap_or(0.0);
+        window.insert(key, window_json_from_row(&r, 2, fp));
     }
     let strat_rows = c
         .query(
@@ -2254,8 +3024,57 @@ pub async fn get_market_maker(
         .map_err(db_error)?;
     let mut strat_window: HashMap<String, Value> = HashMap::new();
     for r in strat_rows {
-        strat_window.insert(r.get(0), window_json_from_row(&r, 1));
+        let s: String = r.get(0);
+        let fp = win_funding_strat.get(&s).copied().unwrap_or(0.0);
+        strat_window.insert(s, window_json_from_row(&r, 1, fp));
     }
+    let ab_rows = c
+        .query(
+            "SELECT strategy, hawkes_exposed,
+                    COUNT(*),
+                    COALESCE(SUM(qty * price), 0.0)::double precision,
+                    COALESCE(SUM(mo_60s * qty * price / 10000.0), 0.0)::double precision,
+                    (SUM(mo_60s * qty * price) / NULLIF(SUM(qty * price), 0.0))::double precision
+             FROM mm_fill
+             WHERE at >= $1 AND kind = 'maker' AND mo_60s IS NOT NULL
+             GROUP BY strategy, hawkes_exposed",
+            &[&eff_since],
+        )
+        .await
+        .unwrap_or_default();
+    let mut ab_by_strat: HashMap<String, ((i64, f64, f64, Option<f64>), (i64, f64, f64, Option<f64>))> = HashMap::new();
+    for r in ab_rows {
+        let s: String = r.get(0);
+        let exposed: bool = r.get(1);
+        let tup = (r.get::<_, i64>(2), r.get::<_, f64>(3), r.get::<_, f64>(4), r.get::<_, Option<f64>>(5));
+        let entry = ab_by_strat.entry(s).or_insert(((0, 0.0, 0.0, None), (0, 0.0, 0.0, None)));
+        if exposed {
+            entry.1 = tup;
+        } else {
+            entry.0 = tup;
+        }
+    }
+    let ab_json = |s: &str| -> Value {
+        let ((cf, cv, cpnl, cmo), (ef, ev, epnl, emo)) =
+            ab_by_strat.get(s).copied().unwrap_or(((0, 0.0, 0.0, None), (0, 0.0, 0.0, None)));
+        let all_vol = cv + ev;
+        let all_mo = (all_vol > 0.0).then(|| (cpnl + epnl) / all_vol * 1e4);
+        let delta_bps = match (cmo, all_mo) {
+            (Some(c), Some(a)) => Some(c - a),
+            _ => None,
+        };
+        json!({
+            "cleanFills": cf,
+            "cleanVolumeUsd": cv,
+            "cleanMo60sBps": cmo,
+            "exposedFills": ef,
+            "exposedVolumeUsd": ev,
+            "exposedMo60sBps": emo,
+            "allMo60sBps": all_mo,
+            "deltaBps": delta_bps,
+            "savedUsdEstimate": -epnl,
+        })
+    };
     let inv_rows = c
         .query(
             "SELECT strategy, symbol, at, pos_after * mid
@@ -2331,6 +3150,11 @@ pub async fn get_market_maker(
                 "zeroFeeReturnPct": zero_fee_return_pct,
                 "dayPnl": day_pnl,
                 "dayZeroFeePnl": day_zero_fee_pnl,
+                "dayFundingPnl": sum_f("dayFundingPnl"),
+                "fundingPnl": sum_f("fundingPnl"),
+                "alpha60sGrossPnl": sum_f("alpha60sGrossPnl"),
+                "alpha60sPnl": sum_f("alpha60sPnl"),
+                "inventoryBetaPnl": sum_f("inventoryBetaPnl"),
                 "edge": edge,
                 "vwEdgeBps": vw_edge_bps(edge, volume_usd),
                 "breakevenFeeBps": breakeven_fee_bps(zero_fee_pnl, volume_usd),
@@ -2360,10 +3184,34 @@ pub async fn get_market_maker(
                 "stopped": stopped,
                 "stoppedAt": stopped_at,
                 "window": strat_window.remove(s).unwrap_or(Value::Null),
+                "hawkesAb": ab_json(s),
                 "inventorySeries": series,
             })
         })
         .collect();
+    let btc_bot = bots.iter().find(|b| b["symbol"].as_str() == Some("BTCUSDT") && b["strategy"].as_str() == Some("glft"));
+    let regime = MetaAllocator::classify_regime(
+        btc_bot.and_then(|b| b["vol1mBps"].as_f64()),
+        btc_bot.and_then(|b| b["volMedian1mBps"].as_f64()),
+    );
+    let meta_cands: Vec<MetaCandidate> = STRATEGIES
+        .iter()
+        .map(|&s| {
+            let st_json = strategies.iter().find(|x| x["strategy"].as_str() == Some(s));
+            let win = st_json.and_then(|x| x.get("window"));
+            let graded_60s = win.and_then(|w| w["graded60s"].as_u64()).unwrap_or(0) as usize;
+            let vw_mo60s_bps = win.and_then(|w| w["markoutBps"]["60s"].as_f64()).unwrap_or(0.0);
+            let sharpe_60s = win.and_then(|w| w["alpha60sSharpe"].as_f64());
+            let healthy = st_json.is_some_and(|x| x["riskState"].as_str() == Some("normal"));
+            MetaCandidate { strategy: s, graded_60s, vw_mo60s_bps, sharpe_60s, healthy }
+        })
+        .collect();
+    let meta_json = mm
+        .meta_allocator
+        .lock()
+        .map(|mut ma| ma.evaluate(&meta_cands, regime, now))
+        .unwrap_or(Value::Null);
+
     Ok(Json(json!({
         "on": mm.on,
         "hours": hours,
@@ -2374,6 +3222,10 @@ pub async fn get_market_maker(
         "takerFee": TAKER_FEE,
         "dailyLossLimitUsd": top_daily_limit,
         "dailyLossOverrideUsd": mm.daily_loss_limit_usd,
+        "hawkesGuard": mm.hawkes.status_json(now),
+        "quant": quant_snap,
+        "metaAllocator": meta_json,
+        "makerExec": state.mm_exec.status_json(),
         "strategies": strategies,
         "bots": bots,
         "paperOnly": true,
@@ -2409,7 +3261,7 @@ mod tests {
     #[test]
     fn default_params_match_vip0_v1_spec() {
         let bots = default_bots();
-        assert_eq!(bots.len(), 9);
+        assert_eq!(bots.len(), 12);
         for b in &bots {
             assert_eq!(b.refresh_ms, 500);
             let floor = match b.symbol {
@@ -2478,6 +3330,7 @@ mod tests {
                 beta_delta_usd: 2_500.0,
                 gross_usd: 3_000.0,
                 btc_whale_contagion: (0.0, 0.0),
+                ..Default::default()
             };
             b.on_book_with_ctx(skewed_book, ctx, t + 10_000);
             let mid = skewed_book.mid();
@@ -3176,5 +4029,275 @@ mod tests {
         let ask_dist_bp = (s.ask.unwrap().price - mid) / mid * 1e4;
         assert!(ask_dist_bp >= 6.0 - 0.05, "ask must honor floor: {ask_dist_bp}");
         assert!(bid_dist_bp > ask_dist_bp + 1.5, "long stoikov must retreat bid: bid={bid_dist_bp:.2}bp vs ask={ask_dist_bp:.2}bp");
+    }
+
+    #[test]
+    fn phase0_flow_bugs_1_to_5_fixed_min_skew_port_skew_no_exit_clobber_vol_pause_and_no_bounce_jam() {
+        // Bugs #1 & #2: Flow now applies min_inv_skew (0.55*inv*h) and cross-coin port_skew just like Stoikov.
+        let mut eng = Engine::new(default_bots().into_iter().map(Bot::new).collect(), DEFAULT_EQUITY_USD, 0.0);
+        for i in 0..40 {
+            let sign = if i % 2 == 0 { 1.0 } else { -1.0 };
+            let bm = 100_000.0 * (1.0 + sign * 0.5 / 1e4);
+            let sm = 100.0 * (1.0 + sign * 1.0 / 1e4);
+            eng.on_book("BTCUSDT", bk(bm - 0.05, bm + 0.05), 1_000 + i * 1_000);
+            eng.on_book("SOLUSDT", bk(sm - 0.01, sm + 0.01), 1_000 + i * 1_000);
+        }
+        let btc_bk = bk(100_000.0, 100_000.1);
+        let sol_bk = bk(100.0, 100.02);
+        eng.on_book("BTCUSDT", btc_bk, 50_000);
+        eng.on_book("SOLUSDT", sol_bk, 50_000);
+        let base_sol_ask = eng
+            .bots
+            .iter()
+            .find(|b| b.p.strategy == "flow" && b.p.symbol == "SOLUSDT")
+            .unwrap()
+            .ask
+            .unwrap()
+            .price;
+
+        // Load BTC 75% long on `flow`: BTC bid retreats via min_inv_skew even in calm vol, and
+        // flat SOL ask lowers via cross-coin port_skew (> requote_bps = 2 bp).
+        {
+            let fb = eng.bots.iter_mut().find(|b| b.p.strategy == "flow" && b.p.symbol == "BTCUSDT").unwrap();
+            let (_, cap) = fb.effective_sizing();
+            fb.pos = (0.75 * cap) / 100_000.05;
+        }
+        eng.on_book("BTCUSDT", btc_bk, 55_000);
+        eng.on_book("SOLUSDT", sol_bk, 55_000);
+        let fb = eng.bots.iter().find(|b| b.p.strategy == "flow" && b.p.symbol == "BTCUSDT").unwrap();
+        let bid_d = (btc_bk.mid() - fb.bid.unwrap().price) / btc_bk.mid() * 1e4;
+        let ask_d = (fb.ask.unwrap().price - btc_bk.mid()) / btc_bk.mid() * 1e4;
+        assert!(bid_d > ask_d + 2.0, "Bug #1: long flow must retreat bid via min_inv_skew: bid={bid_d:.2} vs ask={ask_d:.2}");
+        let sol_after = eng.bots.iter().find(|b| b.p.strategy == "flow" && b.p.symbol == "SOLUSDT").unwrap();
+        assert!(
+            sol_after.ask.unwrap().price < base_sol_ask,
+            "Bug #2: flow must apply cross-coin port_skew to lower flat SOL ask: {} < {}",
+            sol_after.ask.unwrap().price,
+            base_sol_ask
+        );
+
+        // Bug #3: Opposing tiny flow (`f < 0`) must NOT clobber a long bot's reducing ask back up to `h`.
+        let mut f = bot_for("flow", "BTCUSDT");
+        let t = warm(&mut f, 40, 1.0, 1_000); // h > floor (~12-16 bp)
+        f.on_book(btc_bk, t + 5_000);
+        let (_, cap) = f.effective_sizing();
+        f.pos = (0.75 * cap) / 100_000.05; // heavy long -> reducing ask should sit near floor, well below h
+        f.on_book(btc_bk, t + 6_000);
+        let ask_before_tick = f.ask.unwrap().price;
+        let ask_d_before = (ask_before_tick - btc_bk.mid()) / btc_bk.mid() * 1e4;
+        f.add_flow(-500.0, t + 6_500); // tiny negative flow tick
+        f.on_book(btc_bk, t + 7_000);
+        let ask_d_after = (f.ask.unwrap().price - btc_bk.mid()) / btc_bk.mid() * 1e4;
+        assert!(
+            (ask_d_after - ask_d_before).abs() < 0.5,
+            "Bug #3: tiny opposing flow must not clobber reducing ask: before={ask_d_before:.2}bp after={ask_d_after:.2}bp"
+        );
+
+        // Bug #5: When heavily long (75% cap) and buyers bounce (`f > 0`) + conflicted whale fires,
+        // reducing ask must be damped (`red_damp = 0.25`, conflict exempted) instead of jamming wide!
+        let mut f_long = bot_for("flow", "BTCUSDT");
+        let mut f_flat = bot_for("flow", "BTCUSDT");
+        let t2 = warm(&mut f_long, 40, 1.0, 1_000);
+        warm(&mut f_flat, 40, 1.0, 1_000);
+        let (_, cap2) = f_long.effective_sizing();
+        f_long.pos = (0.75 * cap2) / 100_000.05;
+        for b in [&mut f_long, &mut f_flat] {
+            for i in 0..20 {
+                b.add_flow(40_000.0, t2 + 5_000 + i * 50);
+            }
+            b.on_whale("conflicted", 3, t2 + 6_000);
+            b.on_book(btc_bk, t2 + 6_500);
+        }
+        let long_ask_d = (f_long.ask.unwrap().price - btc_bk.mid()) / btc_bk.mid() * 1e4;
+        let flat_ask_d = (f_flat.ask.unwrap().price - btc_bk.mid()) / btc_bk.mid() * 1e4;
+        assert!(
+            long_ask_d < flat_ask_d * 0.55,
+            "Bug #5: heavily long reducing ask must not be jammed by bounce/conflict: long={long_ask_d:.2}bp vs flat={flat_ask_d:.2}bp"
+        );
+
+        // Bug #4: Flow now enters 4x/2.5x vol-regime pause just like Stoikov!
+        let mut fv = bot_for("flow", "BTCUSDT");
+        fv.vol_n = 100;
+        let base_t = 20_000_000;
+        for i in 0..35 {
+            fv.vol_hist_1m.push_back((base_t + i * 60_000, 10.0));
+        }
+        fv.vol_hist_last_at = base_t + 34 * 60_000;
+        fv.var_s = (45.0_f64 * 45.0) / 60.0;
+        fv.vol_at = fv.vol_hist_last_at + 1_000;
+        fv.vol_mid = 100_000.0;
+        fv.pos = 0.01;
+        fv.on_book(btc_bk, fv.vol_at + 1_000);
+        assert!(fv.vol_paused, "Bug #4: flow must enter 4x vol-regime pause");
+        assert!(fv.bid.is_none() && fv.ask.is_some(), "Bug #4: paused long flow must be reduce-only");
+    }
+
+    #[test]
+    fn phase0_paper9a_alpha_vs_beta_decomposition_and_paper4_8h_funding_settlement() {
+        let mut eng = Engine::new(default_bots().into_iter().map(Bot::new).collect(), DEFAULT_EQUITY_USD, 0.0);
+        let t0 = 1_797_000_000_000_i64;
+        let book0 = bk(100_000.0, 100_000.1);
+        eng.on_book("BTCUSDT", book0, t0);
+        let bid0 = eng.bots.iter().find(|b| b.p.strategy == "fixed" && b.p.symbol == "BTCUSDT").unwrap().bid.unwrap().price;
+
+        // Fill `fixed` BTC buy at bid0 (0.005 BTC = ~$500).
+        let fills = eng.on_trade("BTCUSDT", bid0 - 1.0, 0.005, false, t0 + 1_000);
+        assert!(fills.iter().any(|f| f.strategy == "fixed"));
+
+        // 60s later mid moves UP +20 bp to 100,200 -> 60s markout matures positively.
+        eng.on_book("BTCUSDT", bk(100_200.0, 100_200.1), t0 + 61_000);
+        // 5 minutes later mid rallies another +100 bp to 101,200 (pure >60s directional inventory beta!).
+        eng.on_book("BTCUSDT", bk(101_200.0, 101_200.1), t0 + 360_000);
+
+        // First @markPrice@1s establishes next_funding_ms = t0 + 400_000 at rate = +0.0001 (+1 bp).
+        let settle_at = t0 + 400_000;
+        assert!(eng.on_mark_price("BTCUSDT", 101_200.0, 0.0001, settle_at, t0 + 390_000).is_empty());
+
+        // Settlement rollover: next_funding_ms advances by 8h -> long pays `0.005 * 101_200 * 0.0001 = $0.0506`.
+        let evs = eng.on_mark_price("BTCUSDT", 101_205.0, 0.0001, settle_at + 8 * 3_600_000, settle_at + 500);
+        let fev = evs.iter().find(|e| e.strategy == "fixed" && e.symbol == "BTCUSDT").expect("funding settled");
+        assert!((fev.payment_usd - (-0.005 * 101_200.0 * 0.0001)).abs() < 1e-9, "long pays positive funding");
+        assert_eq!(fev.id, format!("fixed:BTCUSDT:{settle_at}"));
+
+        // Duplicate tick after settlement must NOT double-charge.
+        assert!(eng.on_mark_price("BTCUSDT", 101_210.0, 0.0001, settle_at + 8 * 3_600_000, settle_at + 1_500).is_empty());
+
+        // Exact Paper 9a identity: `pnl == alpha60sPnl + inventoryBetaPnl + fundingPnl`.
+        let fb = eng.bots.iter().find(|b| b.p.strategy == "fixed" && b.p.symbol == "BTCUSDT").unwrap();
+        let v = fb.json(settle_at + 1_500, &StrategyRisk::default());
+        let pnl = v["pnl"].as_f64().unwrap();
+        let a60 = v["alpha60sPnl"].as_f64().unwrap();
+        let beta = v["inventoryBetaPnl"].as_f64().unwrap();
+        let fund = v["fundingPnl"].as_f64().unwrap();
+        assert!((pnl - (a60 + beta + fund)).abs() < 1e-9, "pnl={pnl} != a60({a60})+beta({beta})+fund({fund})");
+        assert!(a60 > 0.0 && beta > 4.0 && fund < 0.0, "positive 60s alpha, +$5 beta rally, negative long funding");
+
+        // Verify markPriceUpdate frame parser.
+        let parsed = mark_price_update(
+            r#"{"e":"markPriceUpdate","E":1,"s":"ETHUSDT","p":"2500.50","r":"-0.0002","T":1792569600000}"#,
+        );
+        assert_eq!(parsed, Some(("ETHUSDT".to_string(), 2500.5, -0.0002, 1_792_569_600_000)));
+    }
+
+    #[test]
+    fn phase1_cross_venue_hawkes_guard_pulls_flow_endangered_side_never_blocks_exit_and_tags_ab() {
+        let mut eng = Engine::new(default_bots().into_iter().map(Bot::new).collect(), DEFAULT_EQUITY_USD, 0.0);
+        let guard = CrossVenueHawkes::new(crate::mm_guard::HawkesConfig::default());
+        let mut t = 1_000;
+        for i in 0..40 {
+            let sign = if i % 2 == 0 { 1.0 } else { -1.0 };
+            let bm = 100_000.0 * (1.0 + sign * 1.0 / 1e4);
+            let em = 2_000.0 * (1.0 + sign * 1.0 / 1e4);
+            eng.on_book("BTCUSDT", bk(bm - 0.05, bm + 0.05), t + i * 1_000);
+            eng.on_book("ETHUSDT", bk(em - 0.01, em + 0.01), t + i * 1_000);
+        }
+        t += 50_000;
+        let btc_bk = bk(100_000.0, 100_000.1);
+        let eth_bk = bk(2_000.0, 2_000.02);
+        eng.on_book("BTCUSDT", btc_bk, t);
+        eng.on_book("ETHUSDT", eth_bk, t);
+
+        // OKX-perp $350k buy sweep on BTC at t + 500ms -> transitions BTC, ETH, SOL ask_exposed!
+        let trs = guard.on_raw_trade(Venue::OkxPerp, "BTCUSDT", 350_000.0, true, t + 420, t + 500);
+        assert_eq!(trs.len(), 3);
+        for tr in trs {
+            eng.on_guard_exposure(tr.symbol, tr.exposure, tr.at);
+        }
+
+        // Guarded `flow` immediately pulls ASK on BTC AND ETH (via contagion) while keeping BID open;
+        // unguarded `fixed` and `stoikov` remain open as paired control arms!
+        let flow_btc = eng.bots.iter().find(|b| b.p.strategy == "flow" && b.p.symbol == "BTCUSDT").unwrap();
+        let flow_eth = eng.bots.iter().find(|b| b.p.strategy == "flow" && b.p.symbol == "ETHUSDT").unwrap();
+        let fixed_btc = eng.bots.iter().find(|b| b.p.strategy == "fixed" && b.p.symbol == "BTCUSDT").unwrap();
+        assert!(flow_btc.ask.is_none() && flow_btc.bid.is_some(), "flow BTC pulls endangered ask");
+        assert!(flow_eth.ask.is_none() && flow_eth.bid.is_some(), "flow ETH pulls ask via BTC contagion");
+        assert!(fixed_btc.ask.is_some(), "fixed control arm remains quoted for paired A/B");
+
+        // 200ms later (>= LATENCY_MS = 150ms), buyers sweep Binance BTC ask -> `fixed` fills and is tagged `hawkes_exposed = true`!
+        let ask_px = fixed_btc.ask.unwrap().price;
+        let fills = eng.on_trade_with_guard("BTCUSDT", ask_px + 5.0, 0.005, true, t + 700, Some(&guard));
+        let ff = fills.iter().find(|f| f.strategy == "fixed").expect("fixed fill");
+        assert!(ff.hawkes_exposed, "control fill during active guard must be tagged hawkes_exposed=true");
+        // Flow's old ask was already cancelled (`dead_at = t + 650 <= t + 700`), so flow dodged the toxic sweep!
+        assert!(fills.iter().all(|f| f.strategy != "flow"), "flow dodged the toxic sweep after 150ms cancel");
+
+        // Heavy inventory exit protection: when `flow` BTC is 50% long, `ask_exposed` must NOT block reducing ask!
+        {
+            let fb = eng.bots.iter_mut().find(|b| b.p.strategy == "flow" && b.p.symbol == "BTCUSDT").unwrap();
+            let (_, cap) = fb.effective_sizing();
+            fb.pos = (0.50 * cap) / 100_000.05;
+        }
+        eng.on_book("BTCUSDT", btc_bk, t + 720);
+        let flow_btc_long = eng.bots.iter().find(|b| b.p.strategy == "flow" && b.p.symbol == "BTCUSDT").unwrap();
+        assert!(flow_btc_long.ask.is_some(), "Hawkes guard must NEVER block heavy-inventory reducing exit ask");
+    }
+
+    #[test]
+    fn phase2_glft_unifies_integer_clips_feys_cov_causal_ofi_burst_funding_and_hawkes() {
+        let mut eng = Engine::new(default_bots().into_iter().map(Bot::new).collect(), DEFAULT_EQUITY_USD, 0.0);
+        let (mut btc, mut eth, mut sol) = (100_000.0, 2_000.0, 100.0);
+        let mut t = 1_000;
+        // Warm up volatility & 3×3 Feys covariance across 45 correlated 1-second steps.
+        for i in 0..45 {
+            let step = if i % 2 == 0 { 0.0008 } else { -0.0007 };
+            btc *= 1.0 + step;
+            eth *= 1.0 + step * 1.0;
+            sol *= 1.0 + step * 1.4;
+            eng.on_book("BTCUSDT", bk(btc - 0.05, btc + 0.05), t);
+            eng.on_book("ETHUSDT", bk(eth - 0.01, eth + 0.01), t);
+            eng.on_book("SOLUSDT", bk(sol - 0.01, sol + 0.01), t);
+            t += 1_000;
+        }
+        assert!(eng.cov.ready(), "3x3 covariance should be ready after 45 joint samples");
+
+        let btc_bk = bk(100_000.0, 100_000.1);
+        let sol_bk = bk(100.0, 100.02);
+        eng.on_book("BTCUSDT", btc_bk, t);
+        eng.on_book("SOLUSDT", sol_bk, t);
+
+        let g_btc_0 = eng.bots.iter().find(|b| b.p.strategy == "glft" && b.p.symbol == "BTCUSDT").unwrap();
+        let g_sol_0 = eng.bots.iter().find(|b| b.p.strategy == "glft" && b.p.symbol == "SOLUSDT").unwrap();
+        let base_btc_ask = g_btc_0.ask.unwrap().price;
+        let base_sol_ask = g_sol_0.ask.unwrap().price;
+        assert!((btc_bk.mid() - g_btc_0.bid.unwrap().price) / btc_bk.mid() * 1e4 >= 6.0 - 1e-6);
+
+        // 1. Causal @depth5@100ms bullish OFI lifts GLFT BTC ask (protects ask against incoming buyers!).
+        let d1 = parse_depth5(r#"{"e":"depthUpdate","s":"BTCUSDT","b":[["100000.0","5"],["99999.9","3"],["99999.8","2"],["99999.7","1"],["99999.6","1"]],"a":[["100000.1","5"],["100000.2","3"],["100000.3","2"],["100000.4","1"],["100000.5","1"]]}"#).unwrap().1;
+        let d2 = parse_depth5(r#"{"e":"depthUpdate","s":"BTCUSDT","b":[["100000.0","30"],["99999.9","15"],["99999.8","5"],["99999.7","2"],["99999.6","2"]],"a":[["100000.1","0.5"],["100000.2","0.5"],["100000.3","1"],["100000.4","1"],["100000.5","1"]]}"#).unwrap().1;
+        eng.on_depth5("BTCUSDT", d1, t + 100);
+        eng.on_depth5("BTCUSDT", d2, t + 200);
+        eng.on_book("BTCUSDT", btc_bk, t + 800);
+        let lifted_btc_ask = eng.bots.iter().find(|b| b.p.strategy == "glft" && b.p.symbol == "BTCUSDT").unwrap().ask.unwrap().price;
+        assert!(lifted_btc_ask > base_btc_ask, "bullish causal L5 OFI must lift GLFT ask: {lifted_btc_ask} > {base_btc_ask}");
+
+        // 2. Paper 2 Feys 3×3 covariance: loading +2 clips long on GLFT BTC lowers flat GLFT SOL ask!
+        {
+            let gb = eng.bots.iter_mut().find(|b| b.p.strategy == "glft" && b.p.symbol == "BTCUSDT").unwrap();
+            let (q0, _) = gb.effective_sizing();
+            gb.pos = (2.5 * q0) / 100_000.05;
+        }
+        eng.on_book("SOLUSDT", sol_bk, t + 1_500);
+        let skewed_sol_ask = eng.bots.iter().find(|b| b.p.strategy == "glft" && b.p.symbol == "SOLUSDT").unwrap().ask.unwrap().price;
+        assert!(skewed_sol_ask < base_sol_ask, "Feys 3x3 covariance must skew flat SOL ask down: {skewed_sol_ask} < {base_sol_ask}");
+
+        // 3. Paper 8 State-3 zero-return burst disables OFI tightening and widens non-reducing side defensively!
+        let mut t_b = t + 2_000;
+        // Reset BTC flat first to see pure burst widening on both sides.
+        eng.bots.iter_mut().find(|b| b.p.strategy == "glft" && b.p.symbol == "BTCUSDT").unwrap().pos = 0.0;
+        eng.on_book("BTCUSDT", btc_bk, t_b);
+        let pre_burst_half = eng.bots.iter().find(|b| b.p.strategy == "glft" && b.p.symbol == "BTCUSDT").unwrap().half_bps;
+        for _ in 0..30 {
+            t_b += 10;
+            eng.on_book("BTCUSDT", btc_bk, t_b);
+        }
+        let post_burst = eng.bots.iter().find(|b| b.p.strategy == "glft" && b.p.symbol == "BTCUSDT").unwrap();
+        assert!(post_burst.burst_active, "30 zero-return ticks in 300ms must trigger Paper 8 burst");
+        assert!(post_burst.half_bps > pre_burst_half * 1.15, "Paper 8 burst must widen defensively: {} > {}", post_burst.half_bps, pre_burst_half);
+
+        // 4. Phase 1 Hawkes guard also protects GLFT!
+        let exp = SideExposure { bid_exposed: false, ask_exposed: true, from_btc_contagion: false };
+        eng.on_guard_exposure("BTCUSDT", exp, t_b + 100);
+        let g_pulled = eng.bots.iter().find(|b| b.p.strategy == "glft" && b.p.symbol == "BTCUSDT").unwrap();
+        assert!(g_pulled.ask.is_none() && g_pulled.bid.is_some(), "Hawkes guard must pull GLFT endangered ask");
     }
 }

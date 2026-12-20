@@ -48,6 +48,10 @@ mod news_tg;
 mod ai_trader;
 mod market_maker;
 mod market_regime;
+mod mm_exec;
+mod mm_guard;
+mod mm_quant;
+mod mm_replay;
 mod daily_report;
 mod news_wm;
 mod notify;
@@ -336,6 +340,31 @@ enum Command {
         #[arg(long, default_value_t = 3000)]
         bars: usize,
     },
+    /// Deterministic native Rust LOB replay for paper market-making strategies over recorded
+    /// `.jsonl`/`.jsonl.gz` tapes (or a deterministic synthetic stress tape). Needs no database.
+    MmReplay {
+        /// Tape file or directory of `.jsonl`/`.jsonl.gz` files (omit to run a synthetic stress tape).
+        #[arg(long)]
+        tape: Option<PathBuf>,
+        /// Minutes of deterministic synthetic multi-venue stress tape when `--tape` is omitted.
+        #[arg(long)]
+        synthetic_minutes: Option<u64>,
+        /// Simulated placement/cancel latency in milliseconds.
+        #[arg(long, default_value_t = market_maker::LATENCY_MS)]
+        latency_ms: i64,
+        /// Resting quote refresh interval in milliseconds.
+        #[arg(long, default_value_t = market_maker::DEFAULT_REFRESH_MS)]
+        refresh_ms: i64,
+        /// Sweep Hawkes-Exp `(theta, ratio, tau_ms)` grid instead of running a single config.
+        #[arg(long, default_value_t = false)]
+        sweep: bool,
+        /// Jointly sweep GLFT `(gamma, kappa)` x Hawkes `theta` ranked by Lighter Adv $/day.
+        #[arg(long, default_value_t = false)]
+        glft_sweep: bool,
+        /// Optional JSON output path for the full replay report or parameter sweep.
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
 }
 
 /// Connections for the requests readers make, and how long one of their queries may run.
@@ -375,6 +404,17 @@ async fn main() -> anyhow::Result<()> {
     if let Some(Command::SignalResearch { out, coins, bars }) = &cli.command {
         return research::run(cli.binance_spot_rest.clone(), out, *coins, *bars).await;
     }
+    if let Some(Command::MmReplay { tape, synthetic_minutes, latency_ms, refresh_ms, sweep, glft_sweep, out }) = &cli.command {
+        return mm_replay::run_cli(
+            tape.as_deref(),
+            *synthetic_minutes,
+            *latency_ms,
+            *refresh_ms,
+            *sweep,
+            *glft_sweep,
+            out.as_deref(),
+        );
+    }
     let database_url = cli.database_url.clone().context("DATABASE_URL is required")?;
 
     // Migrations run on a dedicated connection before the pool opens, so every
@@ -391,7 +431,7 @@ async fn main() -> anyhow::Result<()> {
             }
             import::run(&pool, &file, &owner).await
         }
-        Command::SignalResearch { .. } => unreachable!("run before the database"),
+        Command::SignalResearch { .. } | Command::MmReplay { .. } => unreachable!("run before the database"),
         Command::Adopt { owner } => {
             if !api::valid_owner(&owner) {
                 anyhow::bail!("a browser id is 16 to 64 letters, digits and dashes — copy it from Settings");
@@ -562,7 +602,9 @@ async fn main() -> anyhow::Result<()> {
             let confluence_alerts = whale_alerts::ConfluenceAlerts::new(cli.confluence_cooldown_min);
             confluence_alerts.load(&pool).await;
             let market_maker = market_maker::MarketMaker::new(&cli.market_maker, cli.market_maker_daily_loss_usd);
-            market_maker.start(work.clone(), doh.clone(), confluence_alerts.clone());
+            let mm_exec = mm_exec::MakerExecutor::from_env(doh.clone());
+            market_maker.attach_exec(mm_exec.clone());
+            market_maker.start(work.clone(), doh.clone(), confluence_alerts.clone(), trade_hub.clone(), &cli.data_dir);
             let mut loaded_policy = trading_policy::load_policy(&cli.data_dir, Some(&cli.policy_file));
             if matches!(cli.nightly_review.trim().to_ascii_lowercase().as_str(), "on" | "true" | "1" | "yes") {
                 loaded_policy.policy.nightly_review.enabled = true;
@@ -590,6 +632,7 @@ async fn main() -> anyhow::Result<()> {
                 news,
                 ai_trader,
                 market_maker,
+                mm_exec,
                 live_exec,
                 trading_policy,
                 market_regime,
@@ -623,7 +666,7 @@ async fn main() -> anyhow::Result<()> {
             daily_report::spawn(state.clone(), daily_report::parse_schedule(&cli.daily_report, cli.daily_report_hour_utc));
             market_regime::spawn_nightly_review(state.clone());
             state.market_regime.clone().spawn_refresher(state.clone());
-            retention::spawn(state.work.clone(), state.market_maker.epoch_ms());
+            retention::spawn(state.work.clone(), state.market_maker.epoch_ms(), cli.data_dir.clone());
             state.live_exec.clone().spawn_reconcile_loop();
             let app = api::router(state, cli.data_dir.clone(), cli.web_dir.clone());
             let listener = tokio::net::TcpListener::bind(cli.bind).await.with_context(|| format!("binding {}", cli.bind))?;

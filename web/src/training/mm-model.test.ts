@@ -1,6 +1,10 @@
 /// <reference lib="deno.ns" />
 import { assertEquals } from 'jsr:@std/assert@1';
-import { bp, bpTone, linePoints, riskBadge, volFmt, windowLabel } from './mm-model.ts';
+import { bp, bpTone, linePoints, riskBadge, STRATEGY_LABEL, volFmt, windowLabel } from './mm-model.ts';
+
+Deno.test('mm strategy metadata includes all four strategies including glft', () => {
+  assertEquals(Object.keys(STRATEGY_LABEL), ['fixed', 'stoikov', 'flow', 'glft']);
+});
 
 Deno.test('mm formatting helpers format bps, tones, volumes and window labels', () => {
   assertEquals(bp(null), '—');

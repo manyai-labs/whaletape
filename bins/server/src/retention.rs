@@ -6,6 +6,8 @@
 //!   `TRADOOR_MM_EPOCH_MS`) are NEVER deleted.
 //! - Retention windows are configurable via env vars with safe floors.
 
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use tradoor_store::now_ms;
@@ -23,11 +25,13 @@ pub struct RetentionConfig {
     pub news_days: i64,
     /// Paper market-making fill rows (`mm_fill`).
     pub mm_days: i64,
+    /// Recorded L2/trade `.jsonl.gz` tape files under `<data_dir>/mm-tape/` (`TRADOOR_MM_TAPE_DAYS`).
+    pub mm_tape_days: i64,
 }
 
 impl Default for RetentionConfig {
     fn default() -> Self {
-        Self { eval_days: 90, news_days: 30, mm_days: 60 }
+        Self { eval_days: 90, news_days: 30, mm_days: 60, mm_tape_days: 14 }
     }
 }
 
@@ -46,6 +50,7 @@ impl RetentionConfig {
             eval_days: parse_days("TRADOOR_DB_RETENTION_DAYS", def.eval_days, 7, 3650),
             news_days: parse_days("TRADOOR_NEWS_RETENTION_DAYS", def.news_days, 3, 3650),
             mm_days: parse_days("TRADOOR_MM_RETENTION_DAYS", def.mm_days, 7, 3650),
+            mm_tape_days: parse_days("TRADOOR_MM_TAPE_DAYS", def.mm_tape_days, 1, 365),
         }
     }
 }
@@ -143,22 +148,60 @@ pub async fn prune_once(
     Ok(s)
 }
 
+/// Deletes daily `YYYY-MM-DD.jsonl` / `YYYY-MM-DD.jsonl.gz` tape files strictly older than
+/// `tape_days` UTC days, never touching today's active recording or non-tape files.
+pub fn prune_mm_tape(tape_dir: &Path, tape_days: i64, now: i64) -> u64 {
+    let Ok(entries) = fs::read_dir(tape_dir) else { return 0 };
+    let cutoff_date = crate::mm_replay::utc_date_string(now.saturating_sub(tape_days.max(1) * DAY_MS));
+    let today_date = crate::mm_replay::utc_date_string(now);
+    let mut removed = 0u64;
+    for ent in entries.flatten() {
+        let p = ent.path();
+        if !p.is_file() {
+            continue;
+        }
+        let Some(name) = p.file_name().and_then(|s| s.to_str()) else { continue };
+        let stem = name
+            .strip_suffix(".jsonl.gz")
+            .or_else(|| name.strip_suffix(".jsonl"));
+        let Some(date_str) = stem else { continue };
+        if date_str.len() != 10
+            || date_str.as_bytes()[4] != b'-'
+            || date_str.as_bytes()[7] != b'-'
+            || !date_str.bytes().enumerate().all(|(i, b)| i == 4 || i == 7 || b.is_ascii_digit())
+        {
+            continue;
+        }
+        if date_str < cutoff_date.as_str() && date_str != today_date.as_str() && fs::remove_file(&p).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
 /// Spawn the background retention loop on the server's background DB pool.
-pub fn spawn(pool: deadpool_postgres::Pool, mm_epoch_ms: i64) {
+pub fn spawn(pool: deadpool_postgres::Pool, mm_epoch_ms: i64, data_dir: PathBuf) {
     let cfg = RetentionConfig::from_env();
+    let tape_dir = std::env::var("TRADOOR_MM_RECORD_DIR")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| data_dir.join("mm-tape"));
     tracing::info!(
         eval_days = cfg.eval_days,
         news_days = cfg.news_days,
         mm_days = cfg.mm_days,
-        "db retention cleaner scheduled"
+        mm_tape_days = cfg.mm_tape_days,
+        "db & tape retention cleaner scheduled"
     );
     tokio::spawn(async move {
         tokio::time::sleep(STARTUP_DELAY).await;
         let mut every = tokio::time::interval(RUN_EVERY);
         loop {
             every.tick().await;
+            let now = now_ms();
             let paper_epoch = crate::paper_trades::paper_risk_epoch_ms();
-            match prune_once(&pool, cfg, now_ms(), paper_epoch, mm_epoch_ms).await {
+            match prune_once(&pool, cfg, now, paper_epoch, mm_epoch_ms).await {
                 Ok(summary) if summary.total() > 0 => {
                     tracing::info!(
                         news_items = summary.news_items,
@@ -175,6 +218,10 @@ pub fn spawn(pool: deadpool_postgres::Pool, mm_epoch_ms: i64) {
                 }
                 Ok(_) => {}
                 Err(e) => tracing::warn!(error = %e, "db retention pass failed"),
+            }
+            let tapes_removed = prune_mm_tape(&tape_dir, cfg.mm_tape_days, now);
+            if tapes_removed > 0 {
+                tracing::info!(tapes_removed, tape_dir = %tape_dir.display(), "mm tape retention pruned old files");
             }
         }
     });
@@ -205,6 +252,27 @@ mod tests {
         assert_eq!(cfg.eval_days, 90);
         assert_eq!(cfg.news_days, 30);
         assert_eq!(cfg.mm_days, 60);
+        assert_eq!(cfg.mm_tape_days, 14);
+    }
+
+    #[test]
+    fn prune_mm_tape_removes_only_expired_daily_tapes() {
+        let dir = std::env::temp_dir().join(format!("tradoor_tape_retention_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        // Now = 2026-12-20 00:00 UTC -> cutoff (14 days) = 2026-12-06.
+        let now = 1_797_724_800_000_i64;
+        for name in ["2026-11-30.jsonl.gz", "2026-12-05.jsonl", "2026-12-06.jsonl.gz", "2026-12-20.jsonl.gz", "notes.txt"] {
+            fs::write(dir.join(name), b"x").unwrap();
+        }
+        let removed = prune_mm_tape(&dir, 14, now);
+        assert_eq!(removed, 2);
+        assert!(!dir.join("2026-11-30.jsonl.gz").exists());
+        assert!(!dir.join("2026-12-05.jsonl").exists());
+        assert!(dir.join("2026-12-06.jsonl.gz").exists(), "exact boundary file preserved");
+        assert!(dir.join("2026-12-20.jsonl.gz").exists(), "today's active tape preserved");
+        assert!(dir.join("notes.txt").exists(), "non-tape file preserved");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

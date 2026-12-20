@@ -34,6 +34,81 @@ export interface MmWindow {
   fees: number;
   markoutBps: { '1s': number | null; '10s': number | null; '60s': number | null };
   graded60s: number;
+  alpha60sGrossPnl?: number;
+  alpha60sPnl?: number;
+  alpha60sSharpe?: number | null;
+  fundingPnl?: number;
+}
+
+export interface MmHawkesAb {
+  cleanFills: number;
+  cleanVolumeUsd: number;
+  cleanMo60sBps: number | null;
+  exposedFills: number;
+  exposedVolumeUsd: number;
+  exposedMo60sBps: number | null;
+  allMo60sBps: number | null;
+  deltaBps: number | null;
+  savedUsdEstimate: number;
+}
+
+export interface MmHawkesVenue {
+  venue: string;
+  fastPerp: boolean;
+  active: boolean;
+  lagGated: boolean;
+  ewmaLagMs: number;
+  samples: number;
+  lastAt: number;
+}
+
+export interface MmHawkesCoin {
+  symbol: string;
+  iBuyUsd: number;
+  iSellUsd: number;
+  thresholdUsd: number;
+  bidExposed: boolean;
+  askExposed: boolean;
+  exposedSide: 'bid' | 'ask' | 'both' | null;
+  fromBtcContagion: boolean;
+  triggers: number;
+}
+
+export interface MmHawkesGuard {
+  config: {
+    tauMs: number;
+    thetaUsd: number;
+    ratio: number;
+    maxVenueLagMs: number;
+    btcContagion: boolean;
+    fastPerpVenues: string[];
+  };
+  acceptedTrades: number;
+  gatedTrades: number;
+  venues: MmHawkesVenue[];
+  coins: MmHawkesCoin[];
+}
+
+export interface MmQuantStatus {
+  covariance: {
+    ready: boolean;
+    samples: number;
+    corrBtcEth: number;
+    corrBtcSol: number;
+    corrEthSol: number;
+    varBps2PerSec: [number, number, number];
+  };
+  symbols: {
+    symbol: string;
+    ofiNormalized: number;
+    ofiBpsPerS: number;
+    xiBps: number;
+    burstActive: boolean;
+    burstTriggers: number;
+    fundingRate8h: number;
+    nextFundingMs: number;
+    hasDepth5: boolean;
+  }[];
 }
 
 export interface MmBot {
@@ -62,6 +137,12 @@ export interface MmBot {
   flow: number;
   whale: MmWhale | null;
   btcWhaleContagion?: boolean;
+  hawkesExposedSide?: 'bid' | 'ask' | 'both' | null;
+  hawkesFromBtc?: boolean;
+  burstActive?: boolean;
+  ofiBpsPerS?: number;
+  xiBps?: number;
+  fundingRate8h?: number;
   mid: number | null;
   bid: MmQuote | null;
   ask: MmQuote | null;
@@ -79,6 +160,11 @@ export interface MmBot {
   zeroFeeReturnPct?: number;
   dayPnl: number;
   dayZeroFeePnl?: number;
+  dayFundingPnl?: number;
+  fundingPnl?: number;
+  alpha60sGrossPnl?: number;
+  alpha60sPnl?: number;
+  inventoryBetaPnl?: number;
   edge: number;
   vwEdgeBps?: number;
   breakevenFeeBps?: number;
@@ -102,6 +188,11 @@ export interface MmStrategy {
   zeroFeeReturnPct?: number;
   dayPnl: number;
   dayZeroFeePnl?: number;
+  dayFundingPnl?: number;
+  fundingPnl?: number;
+  alpha60sGrossPnl?: number;
+  alpha60sPnl?: number;
+  inventoryBetaPnl?: number;
   edge: number;
   vwEdgeBps?: number;
   breakevenFeeBps?: number;
@@ -125,8 +216,40 @@ export interface MmStrategy {
   stopped: boolean;
   stoppedAt: number | null;
   window: MmWindow | null;
+  hawkesAb?: MmHawkesAb | null;
   /** `[timestampMs, netPosUsd, grossPosUsd]` */
   inventorySeries: [number, number, number][];
+}
+
+export interface MmMetaAllocator {
+  mode: string;
+  regime: string;
+  champion: string;
+  reason: string;
+  switches: number;
+  cooldownRemSec: number;
+  minFills: number;
+  minSharpeLead: number;
+  hysteresisMin: number;
+  weights: Record<string, number>;
+}
+
+export interface MmMakerExec {
+  mode: 'off' | 'dry_run' | 'testnet' | 'live';
+  venue: 'binance' | 'lighter';
+  strategy: string;
+  armed: boolean;
+  killed: boolean;
+  killReason: string | null;
+  blockReason: string | null;
+  postOnlyEnforced: boolean;
+  udsConnected: boolean;
+  stats: {
+    placed: number;
+    canceled: number;
+    rejectedPostOnly: number;
+    fills: number;
+  };
 }
 
 export interface MmResponse {
@@ -138,6 +261,10 @@ export interface MmResponse {
   refreshMs?: number;
   takerFee?: number;
   dailyLossLimitUsd: number;
+  hawkesGuard?: MmHawkesGuard | null;
+  quant?: MmQuantStatus | null;
+  metaAllocator?: MmMetaAllocator | null;
+  makerExec?: MmMakerExec | null;
   strategies: MmStrategy[];
   bots: MmBot[];
   paperOnly: boolean;
@@ -146,13 +273,15 @@ export interface MmResponse {
 export const STRATEGY_LABEL: Record<string, string> = {
   fixed: 'Fixed spread',
   stoikov: 'Avellaneda-Stoikov',
-  flow: 'Flow + Whales',
+  flow: 'Flow + Hawkes',
+  glft: 'GLFT + Feys + OFI',
 };
 
 export const STRATEGY_DESC: Record<string, string> = {
   fixed: '10/14 bp control + vol-tier clips + linear taper',
   stoikov: 'GLFT vol-scaled spread + inv-vol sizing + vol pause',
-  flow: 'Microprice + defensive widen + whale/BTC defense',
+  flow: 'Flow + whale defense + FAST_PERP Hawkes guard',
+  glft: 'Integer-clip GLFT + 3×3 Σ + causal L5 OFI + burst + Hawkes',
 };
 
 export const RISK_BADGE: Record<MmRiskState, { label: string; cls: 'bull' | 'warn' | 'bear' }> = {

@@ -57,6 +57,8 @@ pub struct AppState {
     pub news: Arc<crate::news::News>,
     pub ai_trader: Arc<crate::ai_trader::AiTrader>,
     pub market_maker: Arc<crate::market_maker::MarketMaker>,
+    /// Phase 4 dedicated `POST_ONLY`/`GTX` live maker execution adapter (strictly `off` by default).
+    pub mm_exec: Arc<crate::mm_exec::MakerExecutor>,
     /// Opt-in micro-capital live execution adapter (strictly `off` by default).
     pub live_exec: Arc<crate::live_exec::LiveExecutor>,
     /// Schema-validated deterministic trading policy & plain-English rules.
@@ -259,6 +261,8 @@ pub fn router(state: AppState, data_dir: PathBuf, web_dir: Option<PathBuf>) -> R
         .route("/news/status", get(crate::news::get_status))
         .route("/ai-trader", get(crate::ai_trader::get_ai_trader))
         .route("/market-maker", get(crate::market_maker::get_market_maker))
+        .route("/market-maker/exec", get(crate::mm_exec::get_mm_exec_status))
+        .route("/market-maker/exec/kill", axum::routing::post(crate::mm_exec::post_mm_exec_kill))
         .route("/ai-trader/sheet", get(crate::ai_trader::get_sheet))
         .route("/daily-report", get(crate::daily_report::get_daily_report))
         .route("/live-exec/status", get(crate::live_exec::get_status))

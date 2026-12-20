@@ -196,8 +196,68 @@ export function MarketMaking(props: { decimals: (s: string) => number; onPick: (
       <Show when={err()}>{(e) => <p class="bear tnote">{e()}</p>}</Show>
 
       <Show when={data()} fallback={<p class="jr-empty muted">{tl('Reading market maker…')}</p>}>
-        {(d) => (
+        {(d) => {
+          const hg = () => d().hawkesGuard;
+          const qst = () => d().quant;
+          const activeVenues = () => (hg()?.venues ?? []).filter((v) => v.active);
+          const gatedVenues = () => (hg()?.venues ?? []).filter((v) => v.fastPerp && v.lagGated);
+          const exposedCoins = () => (hg()?.coins ?? []).filter((c) => c.exposedSide != null);
+          return (
           <>
+            <Show when={hg() || qst()}>
+              <div class="tr-mm-split num" style={{ padding: '4px 8px', border: '1px solid var(--border)', background: 'var(--surface-2)' }}>
+                <Show when={hg()}>
+                  {(g) => (
+                    <span>
+                      <span class="dim">{tl('Hawkes Guard')}</span>{' '}
+                      <b class={activeVenues().length > 0 ? 'bull' : 'dim'}>
+                        {activeVenues().length}/{g().config.fastPerpVenues.length} FAST_PERP
+                      </b>
+                      <Show when={gatedVenues().length > 0}>
+                        {' '}
+                        <span class="warn">({gatedVenues().map((v) => `${v.venue} ${v.ewmaLagMs.toFixed(0)}ms`).join(', ')} gated)</span>
+                      </Show>
+                      <Show when={exposedCoins().length > 0}>
+                        {' · '}
+                        <b class="warn">
+                          ⚡ {exposedCoins().map((c) => `${coinOf(c.symbol)} ${c.exposedSide}${c.fromBtcContagion ? '←BTC' : ''}`).join(', ')}
+                        </b>
+                      </Show>
+                    </span>
+                  )}
+                </Show>
+                <Show when={qst()?.covariance}>
+                  {(cov) => (
+                    <span class="dim">
+                      {tl('Feys Σ')}{' '}
+                      <b class={cov().ready ? '' : 'dim'}>
+                        {cov().ready
+                          ? `ρ(B/E ${cov().corrBtcEth.toFixed(2)} · B/S ${cov().corrBtcSol.toFixed(2)})`
+                          : `warming (${cov().samples}/30)`}
+                      </b>
+                    </span>
+                  )}
+                </Show>
+                <Show when={d().metaAllocator}>
+                  {(ma) => (
+                    <span class="dim" data-tip={`Paper 7 beta-hedged 60s Sharpe allocator (${ma().hysteresisMin}m hysteresis, ${ma().reason})`}>
+                      {tl('Champion')} <b class="bull">{ma().champion}</b> ({ma().regime})
+                    </span>
+                  )}
+                </Show>
+                <Show when={d().makerExec}>
+                  {(ex) => (
+                    <span class="dim" data-tip={ex().blockReason ?? `${ex().venue} POST_ONLY ${ex().strategy}`}>
+                      {tl('Exec')}{' '}
+                      <b class={ex().killed ? 'bear' : ex().armed ? 'bull' : 'dim'}>
+                        {ex().killed ? 'KILLED' : ex().armed ? `${ex().venue}/${ex().mode}` : 'off'}
+                      </b>
+                    </span>
+                  )}
+                </Show>
+              </div>
+            </Show>
+
             <div class="tr-mm-strats num">
               <For each={d().strategies}>
                 {(s) => {
@@ -288,6 +348,45 @@ export function MarketMaking(props: { decimals: (s: string) => number; onPick: (
                         </span>
                       </div>
 
+                      <div class="tr-mm-split" data-tip="Paper 9a variance decomposition: VIP-0 PnL = 60s repeatable alpha + >60s inventory beta + 8h funding">
+                        <span>
+                          <span class="dim">{tl('60s α')}</span>{' '}
+                          <b classList={{ bull: (s.alpha60sPnl ?? 0) > 0, bear: (s.alpha60sPnl ?? 0) < 0 }}>
+                            {money(s.alpha60sPnl ?? 0)}
+                          </b>
+                        </span>
+                        <span>
+                          <span class="dim">{tl('Inv β')}</span>{' '}
+                          <b classList={{ bull: (s.inventoryBetaPnl ?? 0) > 0, bear: (s.inventoryBetaPnl ?? 0) < 0 }}>
+                            {money(s.inventoryBetaPnl ?? 0)}
+                          </b>
+                        </span>
+                        <span>
+                          <span class="dim">{tl('Fund')}</span>{' '}
+                          <b classList={{ bull: (s.fundingPnl ?? 0) > 0, bear: (s.fundingPnl ?? 0) < 0 }}>
+                            {money(s.fundingPnl ?? 0)}
+                          </b>
+                        </span>
+                      </div>
+
+                      <Show when={(s.hawkesAb?.exposedFills ?? 0) > 0}>
+                        <div class="tr-mm-split" data-tip="Paired live A/B counterfactual: fills outside vs during FAST_PERP+BTC Hawkes bursts">
+                          <span>
+                            <span class="dim">{tl('A/B Clean')}</span>{' '}
+                            <b class={bpTone(s.hawkesAb?.cleanMo60sBps)}>{bp(s.hawkesAb?.cleanMo60sBps)}bp</b>
+                          </span>
+                          <span>
+                            <span class="dim">{tl('Exposed')}</span>{' '}
+                            <b class={bpTone(s.hawkesAb?.exposedMo60sBps)}>
+                              {bp(s.hawkesAb?.exposedMo60sBps)}bp ({s.hawkesAb?.exposedFills})
+                            </b>
+                          </span>
+                          <span class="dim">
+                            Δ <b class={bpTone(s.hawkesAb?.deltaBps)}>{bp(s.hawkesAb?.deltaBps)}bp</b>
+                          </span>
+                        </div>
+                      </Show>
+
                       <div class="tr-mm-split">
                         <span>
                           <span class="dim">{tl('Fills')}</span> <b>{winFills().toLocaleString()}</b>{' '}
@@ -369,6 +468,15 @@ export function MarketMaking(props: { decimals: (s: string) => number; onPick: (
                         if (b.warmingUp) return { text: 'Warming', cls: 'warn' };
                         if (b.volPaused) return { text: 'Vol Pause', cls: 'warn' };
                         if (Math.abs(b.invUtil ?? 0) >= 0.85) return { text: 'Reduce-Only', cls: 'warn' };
+                        if ((b.strategy === 'flow' || b.strategy === 'glft') && b.hawkesExposedSide) {
+                          return {
+                            text: `⚡ pull ${b.hawkesExposedSide}${b.hawkesFromBtc ? '←BTC' : ''}`,
+                            cls: 'warn',
+                          };
+                        }
+                        if (b.burstActive && (b.strategy === 'glft' || b.strategy === 'flow')) {
+                          return { text: 'Burst wide', cls: 'warn' };
+                        }
                         if (b.whale?.pulledSide) {
                           return {
                             text: `🐋 ${b.whale.bias.slice(0, 1).toUpperCase()}${b.whale.score > 0 ? '+' : ''}${b.whale.score} pull ${b.whale.pulledSide}`,
@@ -430,7 +538,8 @@ export function MarketMaking(props: { decimals: (s: string) => number; onPick: (
               </table>
             </div>
           </>
-        )}
+          );
+        }}
       </Show>
     </div>
   );
