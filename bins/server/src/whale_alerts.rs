@@ -1679,6 +1679,7 @@ fn telegram_help_text(state: &AppState, chat_provider: Option<LlmProvider>) -> S
          /digest — Daily report now: top news, AI checks and leans, whale alerts, paper scorecard\n\
          /visual [BTC|ETH|SOL] — 3h heatmap PNG photo + multimodal sweep & structure check\n\
          /kill [reason] — Engage live-execution emergency kill switch immediately\n\
+         /mm_kill [reason] — Engage live market-making kill switch & cancel-all immediately\n\
          /model [auto|claude|openai|openrouter|venice] — Switch AI model\n\
          /clear — Reset chat memory\n\
          /help — Show this menu\n\
@@ -2643,6 +2644,25 @@ async fn handle_telegram_visual(state: &AppState, chat_id: i64, default_coin: &s
 
 /// Operator allowlist for high-privilege Telegram commands (`/kill`, `/shield`, `/policy`).
 /// Parsed from `TRADOOR_ADMIN_TELEGRAM_CHAT_IDS` (comma-separated integer chat IDs); fails closed when unset.
+fn format_telegram_mm_kill(res: &Value) -> String {
+    let venue = res["venue"].as_str().unwrap_or("binance");
+    let mode = res["mode"].as_str().unwrap_or("off");
+    let reason = res["reason"].as_str().unwrap_or("manual");
+    let cancel_detail = if venue == "lighter" {
+        if res["lighterCancelAllSent"].as_bool() == Some(true) {
+            "Lighter cancelAll (all markets) accepted".to_string()
+        } else {
+            "Lighter cancelAll dispatched (check signer/venue status)".to_string()
+        }
+    } else {
+        let syms = res["canceledSymbols"].as_u64().unwrap_or(0);
+        format!("Binance allOpenOrders canceled on {syms} symbol(s)")
+    };
+    format!(
+        "🛑 Market Maker Kill Switch ENGAGED\nVenue: {venue} ({mode}) · Reason: {reason}\nAll passive quoting halted · {cancel_detail}."
+    )
+}
+
 fn is_admin_telegram_chat(chat_id: i64) -> bool {
     std::env::var("TRADOOR_ADMIN_TELEGRAM_CHAT_IDS")
         .ok()
@@ -2706,6 +2726,19 @@ pub async fn handle_telegram_chat(
             "/news" => crate::news::telegram_news(state, args).await,
             "/digest" | "/daily" => crate::daily_report::build_for_owner(state, Some(owner)).await,
             "/visual" | "/heatmap" => handle_telegram_visual(state, chat_id, &snap.last_coin, args).await,
+            "/mm_kill" | "/mmkill" => {
+                if !is_private || !is_admin_telegram_chat(chat_id) {
+                    return "🔒 /mm_kill is restricted to private operator chats listed in TRADOOR_ADMIN_TELEGRAM_CHAT_IDS (or call POST /api/market-maker/exec/kill with your admin bearer token).".into();
+                }
+                let trimmed_args = args.trim();
+                let reason = if trimmed_args.is_empty() {
+                    format!("telegram_chat_{chat_id}")
+                } else {
+                    format!("telegram: {trimmed_args}")
+                };
+                let res = state.mm_exec.kill(&reason).await;
+                format_telegram_mm_kill(&res)
+            }
             "/kill" | "/killswitch" => {
                 if !is_private || !is_admin_telegram_chat(chat_id) {
                     return "🔒 /kill is restricted to private operator chats listed in TRADOOR_ADMIN_TELEGRAM_CHAT_IDS (or call POST /api/live-exec/kill with your admin bearer token).".into();
@@ -2725,7 +2758,13 @@ pub async fn handle_telegram_chat(
                 };
                 let res = state.live_exec.engage_kill_switch(&reason);
                 let exec = state.live_exec.clone();
+                let mm_armed = state.mm_exec.is_armed();
+                let mm_exec = state.mm_exec.clone();
+                let mm_reason = reason.clone();
                 tokio::spawn(async move {
+                    if mm_armed {
+                        let _ = mm_exec.kill(&mm_reason).await;
+                    }
                     if flatten {
                         exec.flatten_tracked_positions_best_effort().await;
                         exec.cancel_open_orders_best_effort(false).await;
@@ -2734,7 +2773,7 @@ pub async fn handle_telegram_chat(
                     }
                 });
                 format!(
-                    "🛑 Live Execution Kill Switch ENGAGED\nMode: {} · Reason: {}\nAll new orders halted; {}.",
+                    "🛑 Live Execution Kill Switch ENGAGED\nMode: {} · Reason: {}\nAll new orders halted; {}.{}",
                     res["mode"].as_str().unwrap_or("off"),
                     res["reason"].as_str().unwrap_or(&reason),
                     if flatten {
@@ -2742,6 +2781,7 @@ pub async fn handle_telegram_chat(
                     } else {
                         "non-stop entry orders cancelled (resting protective stops preserved; use /kill flatten to close tracked positions)"
                     },
+                    if mm_armed { "\nMaker execution (Phase 4) also halted + cancel-all dispatched." } else { "" },
                 )
             }
             "/scan" => {
@@ -3191,5 +3231,29 @@ mod tests {
         assert!(txt.contains("3 ranked HL wallets (avg score 79)"), "{txt}");
         assert!(txt.contains("$9.5M"), "{txt}");
         assert!(txt.contains("0x1111…1111"), "{txt}");
+    }
+
+    #[test]
+    fn formats_telegram_mm_kill_for_binance_and_lighter() {
+        let b = format_telegram_mm_kill(&json!({
+            "venue": "binance",
+            "mode": "testnet",
+            "reason": "telegram: high vol",
+            "canceledSymbols": 3,
+            "lighterCancelAllSent": false
+        }));
+        assert!(b.contains("Market Maker Kill Switch ENGAGED"), "{b}");
+        assert!(b.contains("binance (testnet)"), "{b}");
+        assert!(b.contains("canceled on 3 symbol(s)"), "{b}");
+
+        let l = format_telegram_mm_kill(&json!({
+            "venue": "lighter",
+            "mode": "live",
+            "reason": "manual",
+            "canceledSymbols": 0,
+            "lighterCancelAllSent": true
+        }));
+        assert!(l.contains("lighter (live)"), "{l}");
+        assert!(l.contains("Lighter cancelAll (all markets) accepted"), "{l}");
     }
 }

@@ -1,0 +1,22 @@
+[Unit]
+Description=tradoor native Lighter transaction signer sidecar (loopback only)
+After=network.target
+Before=tradoor-server.service
+
+[Service]
+Type=simple
+User=tradoor
+Group=tradoor
+WorkingDirectory=/var/www/tradoor
+Environment=TRADOOR_LIGHTER_SIGNER_BIND=127.0.0.1:18499
+ExecStart=/var/www/tradoor/bin/lighter-signer
+Restart=on-failure
+RestartSec=2
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadOnlyPaths=/var/www/tradoor
+
+[Install]
+WantedBy=multi-user.target

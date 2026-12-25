@@ -2347,7 +2347,7 @@ impl MarketMaker {
         }
     }
 
-    fn emit_exec_intents(&self, eng: &Engine, symbol: &str, now: i64) {
+    fn emit_exec_intents(&self, eng: &Engine, symbol: &str, now: i64, urgent: bool) {
         let Some(exec) = self.exec.lock().ok().and_then(|g| g.clone()) else { return };
         if !exec.is_armed() {
             return;
@@ -2368,6 +2368,7 @@ impl MarketMaker {
                 ask: b.ask.map(|q| TargetQuote { price: q.price, qty: q.qty }),
                 mid,
                 reduce_only,
+                urgent,
                 at: now,
             });
         }
@@ -2683,7 +2684,7 @@ impl MarketMaker {
         for (id, i, bps) in eng.on_guard_exposure(tr.symbol, tr.exposure, tr.at) {
             let _ = tx.send(Write::Markout(id, i, bps));
         }
-        self.emit_exec_intents(&eng, tr.symbol, tr.at);
+        self.emit_exec_intents(&eng, tr.symbol, tr.at, true);
         Ok(())
     }
 
@@ -2729,7 +2730,7 @@ impl MarketMaker {
             for (id, i, bps) in eng.on_book(&sym, book, now) {
                 let _ = tx.send(Write::Markout(id, i, bps));
             }
-            self.emit_exec_intents(&eng, &sym, now);
+            self.emit_exec_intents(&eng, &sym, now, false);
         }
         if let Some((sym, d5)) = parse_depth5(text) {
             if let Some(ref r) = rec {

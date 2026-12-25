@@ -1,13 +1,6 @@
 /** Pure types, badge rules, and chart projection helpers for the Paper Market Making tab. */
 
-export type MmRiskState =
-  | 'normal'
-  | 'soft_throttle'
-  | 'unwind_passive'
-  | 'unwind_twap'
-  | 'emergency_ioc'
-  | 'halted'
-  | 'hwm_killed';
+export type MmRiskState = 'normal' | 'soft_throttle' | 'unwind_passive' | 'unwind_twap' | 'emergency_ioc' | 'halted' | 'hwm_killed';
 
 export interface MmQuote {
   price: number;
@@ -244,11 +237,30 @@ export interface MmMakerExec {
   blockReason: string | null;
   postOnlyEnforced: boolean;
   udsConnected: boolean;
+  grossExposureUsd?: number;
+  lastReconcileAt?: number;
+  dailyPnl?: {
+    dayUtc: number;
+    realizedUsd: number;
+    unrealizedUsd: number;
+    totalUsd: number;
+    limitUsd: number;
+  };
+  limits?: {
+    maxOrderUsd: number;
+    maxGrossUsd: number;
+    maxDailyLossUsd: number;
+    minRequoteMs?: number;
+    reconcileSecs?: number;
+  };
   stats: {
     placed: number;
     canceled: number;
     rejectedPostOnly: number;
     fills: number;
+    orphansCanceled?: number;
+    throttled?: number;
+    reconcileRuns?: number;
   };
 }
 
@@ -294,11 +306,9 @@ export const RISK_BADGE: Record<MmRiskState, { label: string; cls: 'bull' | 'war
   hwm_killed: { label: 'HWM KILLED', cls: 'bear' },
 };
 
-export const bp = (v: number | null | undefined): string =>
-  v == null || !Number.isFinite(v) ? '—' : `${v >= 0 ? '+' : ''}${v.toFixed(1)}`;
+export const bp = (v: number | null | undefined): string => (v == null || !Number.isFinite(v) ? '—' : `${v >= 0 ? '+' : ''}${v.toFixed(1)}`);
 
-export const bpTone = (v: number | null | undefined): string =>
-  v == null ? 'dim' : v > 0.05 ? 'bull' : v < -0.05 ? 'bear' : '';
+export const bpTone = (v: number | null | undefined): string => (v == null ? 'dim' : v > 0.05 ? 'bull' : v < -0.05 ? 'bear' : '');
 
 export const volFmt = (v: number): string =>
   v >= 1_000_000 ? `$${(v / 1_000_000).toFixed(2)}M` : v >= 1_000 ? `$${(v / 1_000).toFixed(1)}k` : `$${v.toFixed(0)}`;

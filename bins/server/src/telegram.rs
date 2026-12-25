@@ -132,6 +132,7 @@ impl Telegram {
                 { "command": "policy", "description": "Plain-English trading policy & permission boundaries" },
                 { "command": "review", "description": "Night Shift post-trade diagnostic review (read-only)" },
                 { "command": "kill", "description": "Emergency kill switch (/kill [flatten] [reason])" },
+                { "command": "mm_kill", "description": "Emergency kill switch for live MM (/mm_kill [reason])" },
                 { "command": "eval", "description": "System-1 scorecard & bake-off (/eval, /eval test BTC, /eval mode)" },
                 { "command": "stats", "description": "Calibration scorecard (hit rate, Brier, MFE/MAE)" },
                 { "command": "paper", "description": "Shadow paper-trade R-multiple scorecard & open positions" },
