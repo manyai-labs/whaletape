@@ -37,10 +37,10 @@ use crate::dns::Doh;
 use crate::mm_exec::{MakerExecutor, QuoteIntent, TargetQuote};
 use crate::mm_guard::{CrossVenueHawkes, GuardTransition, SideExposure};
 use crate::mm_quant::{
-    compute_glft_quote, parse_depth5, symbol_idx, CausalOfi, CovarianceTracker, Depth5Book, ImpactEstimator, MetaAllocator,
+    compute_glft_quote_opts, parse_depth5, symbol_idx, CausalOfi, CovarianceTracker, Depth5Book, ImpactEstimator, MetaAllocator,
     MetaCandidate, ZeroReturnBurst, QUANT_SYMBOLS,
 };
-use crate::mm_replay::{TapeEvent, TapeRecorder};
+use crate::mm_replay::{utc_date_string, TapeEvent, TapeRecorder};
 use crate::trade_hub::TradeHub;
 use crate::trades;
 
@@ -420,14 +420,14 @@ pub enum Model {
     /// Wide-spread VIP-0 control arm with vol-tiered clips and linear inventory taper.
     Fixed,
     /// Infinite-horizon GLFT volatility-scaled spread, inverse-vol sizing, exponential taper,
-    /// cross-coin skew, and 4x/2.5x vol-regime pause.
-    Stoikov { gamma: f64, kappa: f64, horizon_s: f64 },
+    /// cross-coin skew, 4x/2.5x vol-regime pause, and optional Hawkes guard toggle (for replay/ablation).
+    Stoikov { gamma: f64, kappa: f64, horizon_s: f64, hawkes_guard: bool },
     /// `Stoikov` + microprice, muted `lean` (0.25), asymmetric whale/flow widening, BTC contagion & Hawkes guard.
     Flow { gamma: f64, kappa: f64, horizon_s: f64, lean: f64, widen: f64 },
     /// Unified Phase 2 model: exact integer-clip GLFT (Paper 1) + Feys `3×3` covariance & variance penalty
     /// (Paper 2) + strictly causal L1–L5 delta-OFI CARA drift (Papers 3 & 5) + O(1) zero-return burst
     /// defense (Paper 8) + Feys-damped funding skew (Paper 4) + `FAST_PERP+BTC` Hawkes guard (Phase 1).
-    Glft { gamma: f64, kappa: f64, base_a: f64 },
+    Glft { gamma: f64, kappa: f64, base_a: f64, ofi_mult: f64, ofi_defensive_only: bool },
 }
 
 impl Model {
@@ -476,9 +476,9 @@ pub fn default_bots_with_refresh(refresh_ms: i64) -> Vec<Params> {
     let (gamma, kappa, horizon_s) = (0.045, 0.095, 60.0);
     let models = [
         Model::Fixed,
-        Model::Stoikov { gamma, kappa, horizon_s },
+        Model::Stoikov { gamma, kappa, horizon_s, hawkes_guard: false },
         Model::Flow { gamma, kappa, horizon_s, lean: 0.25, widen: 1.0 },
-        Model::Glft { gamma: 0.08, kappa: 0.14, base_a: 0.08 },
+        Model::Glft { gamma: 0.08, kappa: 0.14, base_a: 0.08, ofi_mult: 1.0, ofi_defensive_only: false },
     ];
     let mut bots = Vec::new();
     for model in models {
@@ -1002,7 +1002,7 @@ impl Bot {
                 let (bd, ad) = asymmetric_skew_distances(h, floor, raw_shift, coin_reduce_only);
                 (bd, ad, h, false, false, 1.0, 1.0)
             }
-            Model::Stoikov { gamma, kappa, horizon_s } => {
+            Model::Stoikov { gamma, kappa, horizon_s, hawkes_guard } => {
                 let Some((inv_shift, h)) = self.stoikov_core(gamma, kappa, horizon_s, inv, spread_mult) else {
                     return (None, None, 0.0, 0.0);
                 };
@@ -1015,7 +1015,9 @@ impl Bot {
                 let eff_inv_shift = if inv >= 0.0 { inv_shift.max(min_inv_skew) } else { inv_shift.min(min_inv_skew) };
                 let raw_shift = eff_inv_shift + port_skew;
                 let (bd, ad) = asymmetric_skew_distances(h, floor, raw_shift, coin_reduce_only);
-                (bd, ad, h, false, false, 1.0, 1.0)
+                let pull_bid = hawkes_guard && ctx.hawkes_exposure.bid_exposed && !(pos_usd < -FLAT_USD && abs_u > 0.25) && !coin_reduce_only;
+                let pull_ask = hawkes_guard && ctx.hawkes_exposure.ask_exposed && !(pos_usd > FLAT_USD && abs_u > 0.25) && !coin_reduce_only;
+                (bd, ad, h, pull_bid, pull_ask, 1.0, 1.0)
             }
             Model::Flow { gamma, kappa, horizon_s, lean, widen } => {
                 let Some((inv_shift, h)) = self.stoikov_core(gamma, kappa, horizon_s, inv, spread_mult) else {
@@ -1087,7 +1089,7 @@ impl Bot {
                 let ask_tox = (1.0 - 0.5 * ask_pressure.min(1.0)).max(0.25);
                 (bd, ad, h, pull_bid, pull_ask, bid_tox, ask_tox)
             }
-            Model::Glft { gamma, kappa, base_a } => {
+            Model::Glft { gamma, kappa, base_a, ofi_mult, ofi_defensive_only } => {
                 if self.vol_n < VOL_WARMUP {
                     return (None, None, 0.0, 0.0);
                 }
@@ -1095,7 +1097,7 @@ impl Bot {
                 // elevated to Paper 2 Feys `3×3` covariance multi-asset effective clips when available.
                 let q_local = pos_usd / q0.max(1.0);
                 let q_eff = if ctx.has_cov_clips { ctx.q_eff_clips } else { q_local };
-                let gq = compute_glft_quote(
+                let gq = compute_glft_quote_opts(
                     gamma,
                     kappa,
                     base_a,
@@ -1110,15 +1112,29 @@ impl Bot {
                     floor,
                     MAX_HALF_SPREAD_BPS,
                     spread_mult,
+                    if ofi_defensive_only { 0.0 } else { ofi_mult },
                 );
                 let h = gq.base_half_bps;
                 let (mut bd, mut ad) = asymmetric_skew_distances(h, floor, gq.raw_shift_bps, coin_reduce_only);
 
-                // Paper 8: during State-3 zero-return bursts, OFI is already zeroed inside `compute_glft_quote`;
+                // Optional defensive-only OFI mode: never tighten quotes into noisy L5 OFI flips;
+                // only widen the endangered non-reducing side against incoming causal OFI drift.
+                let bid_reducing = pos_usd < -FLAT_USD;
+                let ask_reducing = pos_usd > FLAT_USD;
+                if ofi_defensive_only && !ctx.burst_active && ofi_mult.abs() > 1e-9 {
+                    let g = gamma.max(1e-4);
+                    let vs = self.var_s.max(0.05);
+                    let ofi_widen = ((ctx.mu_ofi_bps_s * ofi_mult / (g * vs)) * gq.c1_bps).clamp(-0.4 * h, 0.4 * h);
+                    if ofi_widen > 0.0 && !ask_reducing {
+                        ad = (ad + ofi_widen).min(MAX_HALF_SPREAD_BPS);
+                    } else if ofi_widen < 0.0 && !bid_reducing {
+                        bd = (bd + (-ofi_widen)).min(MAX_HALF_SPREAD_BPS);
+                    }
+                }
+
+                // Paper 8: during State-3 zero-return bursts, OFI is already zeroed inside `compute_glft_quote_opts`;
                 // also defensively widen non-reducing side(s) by +25% of base half-spread.
                 if ctx.burst_active {
-                    let bid_reducing = pos_usd < -FLAT_USD;
-                    let ask_reducing = pos_usd > FLAT_USD;
                     if !bid_reducing {
                         bd = (bd + 0.25 * h).min(MAX_HALF_SPREAD_BPS);
                     }
@@ -1849,6 +1865,7 @@ impl Engine {
 
     /// Applies an immediate cross-venue Hawkes-Exp guard state transition for `symbol`,
     /// pulling/restoring quotes immediately on guarded bots without waiting for the next book tick.
+    #[cfg(test)]
     pub(crate) fn on_guard_exposure(&mut self, symbol: &str, exposure: SideExposure, now: i64) -> Vec<(String, usize, f64)> {
         self.on_guard_exposure_opts(symbol, exposure, now, LATENCY_MS, false)
     }
@@ -1882,6 +1899,7 @@ impl Engine {
     }
 
     /// Processes a book update across all strategies on `symbol`, returning due markouts.
+    #[cfg(test)]
     pub(crate) fn on_book(&mut self, symbol: &str, book: Book, now: i64) -> Vec<(String, usize, f64)> {
         self.on_book_opts(symbol, book, now, LATENCY_MS, false)
     }
@@ -1913,6 +1931,7 @@ impl Engine {
 
     /// Processes a live trade print across all strategies on `symbol`, updating the unconditional
     /// Paper 1 Prop 5 impact estimator and tagging each fill with paired `hawkes_exposed`.
+    #[cfg(test)]
     pub(crate) fn on_trade_with_guard(
         &mut self,
         symbol: &str,
@@ -2268,6 +2287,7 @@ pub struct MarketMaker {
     recorder: Mutex<Option<TapeRecorder>>,
     exec: Mutex<Option<Arc<MakerExecutor>>>,
     on: bool,
+    realistic_lob: bool,
     equity_usd: f64,
     refresh_ms: i64,
     daily_loss_limit_usd: f64,
@@ -2309,6 +2329,7 @@ impl MarketMaker {
             .unwrap_or_default();
         json!({
             "on": self.on,
+            "realisticLob": self.realistic_lob,
             "epochMs": self.epoch_ms,
             "refreshMs": self.refresh_ms,
             "strategies": strategies,
@@ -2317,6 +2338,9 @@ impl MarketMaker {
 
     pub fn new(mode: &str, daily_loss_limit_usd: f64) -> Arc<Self> {
         let on = matches!(mode.trim().to_ascii_lowercase().as_str(), "paper" | "on" | "true" | "1");
+        let realistic_lob = std::env::var("TRADOOR_MM_REALISTIC_LOB")
+            .ok()
+            .is_none_or(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "off" | "false" | "0" | "no"));
         let equity_usd = env_f64("TRADOOR_MM_EQUITY_USD", DEFAULT_EQUITY_USD);
         let refresh_ms = env_i64("TRADOOR_MM_REFRESH_MS", DEFAULT_REFRESH_MS, 100);
         let epoch_ms = env_i64("TRADOOR_MM_EPOCH_MS", 0, 0);
@@ -2333,6 +2357,7 @@ impl MarketMaker {
             recorder: Mutex::new(None),
             exec: Mutex::new(None),
             on,
+            realistic_lob,
             equity_usd,
             refresh_ms,
             daily_loss_limit_usd: limit,
@@ -2681,7 +2706,7 @@ impl MarketMaker {
     /// Immediate non-blocking cross-venue Hawkes-Exp state transition handler.
     fn on_guard_transition(&self, tr: GuardTransition, tx: &mpsc::UnboundedSender<Write>) -> anyhow::Result<()> {
         let mut eng = self.engine.lock().map_err(|_| anyhow::anyhow!("poisoned"))?;
-        for (id, i, bps) in eng.on_guard_exposure(tr.symbol, tr.exposure, tr.at) {
+        for (id, i, bps) in eng.on_guard_exposure_opts(tr.symbol, tr.exposure, tr.at, LATENCY_MS, self.realistic_lob) {
             let _ = tx.send(Write::Markout(id, i, bps));
         }
         self.emit_exec_intents(&eng, tr.symbol, tr.at, true);
@@ -2727,7 +2752,7 @@ impl MarketMaker {
             }
             let exp = self.hawkes.exposure(&sym, now);
             eng.hawkes_exposures.insert(sym.clone(), exp);
-            for (id, i, bps) in eng.on_book(&sym, book, now) {
+            for (id, i, bps) in eng.on_book_opts(&sym, book, now, LATENCY_MS, self.realistic_lob) {
                 let _ = tx.send(Write::Markout(id, i, bps));
             }
             self.emit_exec_intents(&eng, &sym, now, false);
@@ -2750,7 +2775,7 @@ impl MarketMaker {
             if let Some(ref r) = rec {
                 r.record(TapeEvent::Trade { at: now, sym: sym.clone(), px: price, qty, buy: buyer_took });
             }
-            for f in eng.on_trade_with_guard(&sym, price, qty, buyer_took, now, Some(&self.hawkes)) {
+            for f in eng.on_trade_opts(&sym, price, qty, buyer_took, now, Some(&self.hawkes), LATENCY_MS, self.realistic_lob) {
                 let _ = tx.send(Write::Fill(f));
             }
         }
@@ -3213,8 +3238,60 @@ pub async fn get_market_maker(
         .map(|mut ma| ma.evaluate(&meta_cands, regime, now))
         .unwrap_or(Value::Null);
 
+    // 7-Day Go/No-Go Soak Scorecard (trailing 7 UTC days clamped to `mm.epoch_ms`).
+    let soak_since = (now - 7 * DAY_MS).max(mm.epoch_ms);
+    let soak_fill_rows = c
+        .query(
+            "SELECT strategy,
+                    (at / 86400000)::bigint AS day_id,
+                    COUNT(*)::bigint AS fills,
+                    COUNT(*) FILTER (WHERE kind = 'maker' AND mo_60s IS NOT NULL)::bigint AS graded_60s,
+                    COALESCE(SUM(qty * price), 0.0)::double precision AS vol_usd,
+                    COALESCE(SUM(qty * price) FILTER (WHERE kind = 'maker' AND mo_60s IS NOT NULL), 0.0)::double precision AS maker_graded_vol,
+                    COALESCE(SUM(mo_60s * qty * price / 10000.0) FILTER (WHERE kind = 'maker' AND mo_60s IS NOT NULL), 0.0)::double precision AS a60_gross,
+                    COALESCE(SUM(fee) FILTER (WHERE kind = 'maker' AND mo_60s IS NOT NULL), 0.0)::double precision AS a60_fees
+             FROM mm_fill
+             WHERE at >= $1
+             GROUP BY strategy, day_id
+             ORDER BY day_id ASC",
+            &[&soak_since],
+        )
+        .await
+        .unwrap_or_default();
+    let soak_fund_rows = c
+        .query(
+            "SELECT strategy,
+                    (at / 86400000)::bigint AS day_id,
+                    COALESCE(SUM(payment_usd), 0.0)::double precision
+             FROM mm_funding
+             WHERE at >= $1
+             GROUP BY strategy, day_id",
+            &[&soak_since],
+        )
+        .await
+        .unwrap_or_default();
+    let mut soak_inputs: Vec<SoakDayAgg> = Vec::with_capacity(soak_fill_rows.len());
+    for r in soak_fill_rows {
+        soak_inputs.push(SoakDayAgg {
+            strategy: r.get(0),
+            day_id: r.get(1),
+            fills: r.get::<_, i64>(2).max(0) as u64,
+            graded_60s: r.get::<_, i64>(3).max(0) as u64,
+            volume_usd: r.get(4),
+            maker_graded_vol_usd: r.get(5),
+            alpha60s_gross_usd: r.get(6),
+            alpha60s_fees_usd: r.get(7),
+        });
+    }
+    let mut soak_fund_map: HashMap<(String, i64), f64> = HashMap::new();
+    for r in soak_fund_rows {
+        soak_fund_map.insert((r.get(0), r.get(1)), r.get(2));
+    }
+    let soak_scorecard = build_soak_scorecard(&soak_inputs, &soak_fund_map, now, mm.epoch_ms);
+
     Ok(Json(json!({
         "on": mm.on,
+        "realisticLob": mm.realistic_lob,
         "hours": hours,
         "now": now,
         "mmEpochMs": mm.epoch_ms,
@@ -3227,10 +3304,124 @@ pub async fn get_market_maker(
         "quant": quant_snap,
         "metaAllocator": meta_json,
         "makerExec": state.mm_exec.status_json(),
+        "soakScorecard": soak_scorecard,
         "strategies": strategies,
         "bots": bots,
         "paperOnly": true,
     })))
+}
+
+const SOAK_GATE_MO60_BPS: f64 = 2.5;
+const SOAK_GATE_MIN_FILLS_PER_DAY: u64 = 10;
+const SOAK_GATE_REQUIRED_DAYS: u64 = 5;
+const LIGHTER_ADV_MAKER_FEE_BPS: f64 = 0.40;
+
+#[derive(Clone, Debug)]
+struct SoakDayAgg {
+    strategy: String,
+    day_id: i64,
+    fills: u64,
+    graded_60s: u64,
+    volume_usd: f64,
+    maker_graded_vol_usd: f64,
+    alpha60s_gross_usd: f64,
+    alpha60s_fees_usd: f64,
+}
+
+/// Computes the 7-day Go/No-Go graduation scorecard across all strategies:
+/// - Gate passes on a UTC day iff `graded_60s >= 10` and `vw_mo60s_bps > +2.5 bp`.
+/// - Strategy verdict is `"GO"` iff `passingDays >= 5` and 7d Lighter Advanced (`+0.40 bp`) 60s α PnL `> 0`,
+///   `"NO_GO"` once `elapsedDays >= 7.0` without passing, otherwise `"SOAKING"`.
+fn build_soak_scorecard(
+    rows: &[SoakDayAgg],
+    funding_by_day: &HashMap<(String, i64), f64>,
+    now: i64,
+    epoch_ms: i64,
+) -> Value {
+    let elapsed_days = if epoch_ms > 0 && now >= epoch_ms {
+        ((now - epoch_ms) as f64) / (DAY_MS as f64)
+    } else if let Some(min_day) = rows.iter().map(|r| r.day_id).min() {
+        (((now - min_day * DAY_MS).max(0)) as f64) / (DAY_MS as f64)
+    } else {
+        0.0
+    };
+
+    let mut strat_cards = Vec::with_capacity(STRATEGIES.len());
+    for &s in &STRATEGIES {
+        let mut s_rows: Vec<&SoakDayAgg> = rows.iter().filter(|r| r.strategy == s).collect();
+        s_rows.sort_by_key(|r| r.day_id);
+        let mut active_days = 0u64;
+        let mut passing_days = 0u64;
+        let mut tot_graded_vol = 0.0f64;
+        let mut tot_a60_gross = 0.0f64;
+        let mut tot_a60_fees = 0.0f64;
+        let mut tot_fund = 0.0f64;
+        let mut days_json = Vec::with_capacity(s_rows.len());
+
+        for r in s_rows {
+            let fund = funding_by_day.get(&(s.to_string(), r.day_id)).copied().unwrap_or(0.0);
+            let vw_mo = (r.maker_graded_vol_usd > 0.0)
+                .then(|| r.alpha60s_gross_usd / r.maker_graded_vol_usd * 1e4);
+            let active = r.graded_60s >= SOAK_GATE_MIN_FILLS_PER_DAY;
+            let passed = active && vw_mo.is_some_and(|m| m > SOAK_GATE_MO60_BPS);
+            if active {
+                active_days += 1;
+            }
+            if passed {
+                passing_days += 1;
+            }
+            let a60_ltr = r.alpha60s_gross_usd - r.maker_graded_vol_usd * (LIGHTER_ADV_MAKER_FEE_BPS / 1e4);
+            let a60_vip0 = r.alpha60s_gross_usd - r.alpha60s_fees_usd;
+            tot_graded_vol += r.maker_graded_vol_usd;
+            tot_a60_gross += r.alpha60s_gross_usd;
+            tot_a60_fees += r.alpha60s_fees_usd;
+            tot_fund += fund;
+            days_json.push(json!({
+                "date": utc_date_string(r.day_id * DAY_MS),
+                "fills": r.fills,
+                "graded60s": r.graded_60s,
+                "volumeUsd": r.volume_usd,
+                "vwMo60sBps": vw_mo,
+                "alpha60sGrossUsd": r.alpha60s_gross_usd,
+                "alpha60sLighterAdvUsd": a60_ltr,
+                "alpha60sVip0Usd": a60_vip0,
+                "fundingUsd": fund,
+                "passed": passed,
+            }));
+        }
+
+        let vw_mo_7d = (tot_graded_vol > 0.0).then(|| tot_a60_gross / tot_graded_vol * 1e4);
+        let a60_ltr_7d = tot_a60_gross - tot_graded_vol * (LIGHTER_ADV_MAKER_FEE_BPS / 1e4);
+        let a60_vip0_7d = tot_a60_gross - tot_a60_fees;
+        let verdict = if passing_days >= SOAK_GATE_REQUIRED_DAYS && a60_ltr_7d > 0.0 {
+            "GO"
+        } else if elapsed_days >= 7.0 {
+            "NO_GO"
+        } else {
+            "SOAKING"
+        };
+        strat_cards.push(json!({
+            "strategy": s,
+            "activeDays": active_days,
+            "passingDays": passing_days,
+            "requiredDays": SOAK_GATE_REQUIRED_DAYS,
+            "vwMo60sBps7d": vw_mo_7d,
+            "alpha60sGross7dUsd": tot_a60_gross,
+            "alpha60sLighterAdv7dUsd": a60_ltr_7d,
+            "alpha60sVip07dUsd": a60_vip0_7d,
+            "funding7dUsd": tot_fund,
+            "verdict": verdict,
+            "days": days_json,
+        }));
+    }
+
+    json!({
+        "gateMo60sBps": SOAK_GATE_MO60_BPS,
+        "minFillsPerDay": SOAK_GATE_MIN_FILLS_PER_DAY,
+        "requiredDays": SOAK_GATE_REQUIRED_DAYS,
+        "elapsedDays": elapsed_days,
+        "strategies": strat_cards,
+    })
 }
 
 #[cfg(test)]
@@ -4300,5 +4491,63 @@ mod tests {
         eng.on_guard_exposure("BTCUSDT", exp, t_b + 100);
         let g_pulled = eng.bots.iter().find(|b| b.p.strategy == "glft" && b.p.symbol == "BTCUSDT").unwrap();
         assert!(g_pulled.ask.is_none() && g_pulled.bid.is_some(), "Hawkes guard must pull GLFT endangered ask");
+    }
+
+    #[test]
+    fn soak_scorecard_enforces_five_of_seven_days_mo60_and_lighter_fee_gate() {
+        let base_day = 20_800_i64;
+        let epoch_ms = base_day * DAY_MS;
+        let mut rows = Vec::new();
+        // `glft`: 5 passing days (>2.5bp, >=10 fills) + 1 low-fill day (ignored) -> GO!
+        for d in 0..5 {
+            rows.push(SoakDayAgg {
+                strategy: "glft".into(),
+                day_id: base_day + d,
+                fills: 40,
+                graded_60s: 35,
+                volume_usd: 50_000.0,
+                maker_graded_vol_usd: 50_000.0,
+                alpha60s_gross_usd: 20.0, // +4.0 bp (> 2.5 bp)
+                alpha60s_fees_usd: 10.0,
+            });
+        }
+        rows.push(SoakDayAgg {
+            strategy: "glft".into(),
+            day_id: base_day + 5,
+            fills: 5,
+            graded_60s: 5, // below 10 min fills -> does NOT count as passing day
+            volume_usd: 5_000.0,
+            maker_graded_vol_usd: 5_000.0,
+            alpha60s_gross_usd: 5.0,
+            alpha60s_fees_usd: 1.0,
+        });
+        // `flow`: 2 passing days, 3 failing days -> SOAKING at day 5, NO_GO at day 7!
+        for d in 0..5 {
+            rows.push(SoakDayAgg {
+                strategy: "flow".into(),
+                day_id: base_day + d,
+                fills: 25,
+                graded_60s: 20,
+                volume_usd: 20_000.0,
+                maker_graded_vol_usd: 20_000.0,
+                alpha60s_gross_usd: if d < 2 { 8.0 } else { 1.0 },
+                alpha60s_fees_usd: 4.0,
+            });
+        }
+        let fund = HashMap::from([(("glft".to_string(), base_day), 0.75)]);
+        let sc_day5 = build_soak_scorecard(&rows, &fund, epoch_ms + 5 * DAY_MS, epoch_ms);
+        let find = |sc: &Value, name: &str| sc["strategies"].as_array().unwrap().iter().find(|x| x["strategy"] == name).unwrap().clone();
+        let gl = find(&sc_day5, "glft");
+        assert_eq!(gl["passingDays"], 5);
+        assert_eq!(gl["activeDays"], 5);
+        assert_eq!(gl["verdict"], "GO");
+        // Lighter Adv net = 105.0 gross - 255_000 * 0.00004 (10.2) = 94.8
+        assert!((gl["alpha60sLighterAdv7dUsd"].as_f64().unwrap() - 94.8).abs() < 1e-6);
+        assert!((gl["funding7dUsd"].as_f64().unwrap() - 0.75).abs() < 1e-6);
+        assert_eq!(find(&sc_day5, "flow")["verdict"], "SOAKING");
+
+        let sc_day7 = build_soak_scorecard(&rows, &fund, epoch_ms + 7 * DAY_MS + 1_000, epoch_ms);
+        assert_eq!(find(&sc_day7, "flow")["verdict"], "NO_GO");
+        assert_eq!(find(&sc_day7, "glft")["verdict"], "GO");
     }
 }

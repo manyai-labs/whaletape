@@ -361,6 +361,9 @@ enum Command {
         /// Jointly sweep GLFT `(gamma, kappa)` x Hawkes `theta` ranked by Lighter Adv $/day.
         #[arg(long, default_value_t = false)]
         glft_sweep: bool,
+        /// Run multi-config streaming ablation (GLFT OFI/gamma/kappa, Hawkes theta, Stoikov+Hawkes).
+        #[arg(long, default_value_t = false)]
+        ablation: bool,
         /// Optional JSON output path for the full replay report or parameter sweep.
         #[arg(long)]
         out: Option<PathBuf>,
@@ -404,7 +407,7 @@ async fn main() -> anyhow::Result<()> {
     if let Some(Command::SignalResearch { out, coins, bars }) = &cli.command {
         return research::run(cli.binance_spot_rest.clone(), out, *coins, *bars).await;
     }
-    if let Some(Command::MmReplay { tape, synthetic_minutes, latency_ms, refresh_ms, sweep, glft_sweep, out }) = &cli.command {
+    if let Some(Command::MmReplay { tape, synthetic_minutes, latency_ms, refresh_ms, sweep, glft_sweep, ablation, out }) = &cli.command {
         return mm_replay::run_cli(
             tape.as_deref(),
             *synthetic_minutes,
@@ -412,6 +415,7 @@ async fn main() -> anyhow::Result<()> {
             *refresh_ms,
             *sweep,
             *glft_sweep,
+            *ablation,
             out.as_deref(),
         );
     }

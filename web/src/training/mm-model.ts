@@ -264,8 +264,44 @@ export interface MmMakerExec {
   };
 }
 
+export interface MmSoakDay {
+  date: string;
+  fills: number;
+  graded60s: number;
+  volumeUsd: number;
+  vwMo60sBps: number | null;
+  alpha60sGrossUsd: number;
+  alpha60sLighterAdvUsd: number;
+  alpha60sVip0Usd: number;
+  fundingUsd: number;
+  passed: boolean;
+}
+
+export interface MmSoakStrategy {
+  strategy: string;
+  activeDays: number;
+  passingDays: number;
+  requiredDays: number;
+  vwMo60sBps7d: number | null;
+  alpha60sGross7dUsd: number;
+  alpha60sLighterAdv7dUsd: number;
+  alpha60sVip07dUsd: number;
+  funding7dUsd: number;
+  verdict: 'GO' | 'SOAKING' | 'NO_GO';
+  days: MmSoakDay[];
+}
+
+export interface MmSoakScorecard {
+  gateMo60sBps: number;
+  minFillsPerDay: number;
+  requiredDays: number;
+  elapsedDays: number;
+  strategies: MmSoakStrategy[];
+}
+
 export interface MmResponse {
   on: boolean;
+  realisticLob?: boolean;
   hours: number;
   now: number;
   mmEpochMs?: number;
@@ -277,6 +313,7 @@ export interface MmResponse {
   quant?: MmQuantStatus | null;
   metaAllocator?: MmMetaAllocator | null;
   makerExec?: MmMakerExec | null;
+  soakScorecard?: MmSoakScorecard | null;
   strategies: MmStrategy[];
   bots: MmBot[];
   paperOnly: boolean;

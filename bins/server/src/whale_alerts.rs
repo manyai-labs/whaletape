@@ -2425,6 +2425,24 @@ pub fn format_telegram_mm(v: &Value) -> String {
             lines.push(format!("  {}", pos_parts.join(" · ")));
         }
     }
+    if let Some(list) = v["soakScorecard"]["strategies"].as_array()
+        && !list.is_empty()
+    {
+        let req = v["soakScorecard"]["requiredDays"].as_u64().unwrap_or(5);
+        let gate_bp = v["soakScorecard"]["gateMo60sBps"].as_f64().unwrap_or(2.5);
+        let parts: Vec<String> = list
+            .iter()
+            .map(|s| {
+                let name = s["strategy"].as_str().unwrap_or("?");
+                let pass = s["passingDays"].as_u64().unwrap_or(0);
+                let active = s["activeDays"].as_u64().unwrap_or(0);
+                let verdict = s["verdict"].as_str().unwrap_or("SOAKING");
+                let ltr = s["alpha60sLighterAdv7dUsd"].as_f64().unwrap_or(0.0);
+                format!("{name} {pass}/{active}d {verdict} (Ltr {})", fmt_signed_money(ltr))
+            })
+            .collect();
+        lines.push(format!("🎯 7d Gate (≥{req}/7d MO60>{gate_bp:.1}bp): {}", parts.join(" · ")));
+    }
     if strats.is_empty() {
         lines.push("No market-maker strategies loaded.".into());
     }

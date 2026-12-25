@@ -177,6 +177,7 @@ pub(crate) fn utc_date_string(ms: i64) -> String {
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ReplayConfig {
+    pub label: String,
     pub latency_ms: i64,
     pub refresh_ms: i64,
     pub equity_usd: f64,
@@ -189,12 +190,16 @@ pub struct ReplayConfig {
     pub glft_gamma: f64,
     pub glft_kappa: f64,
     pub glft_base_a: f64,
+    pub glft_ofi_mult: f64,
+    pub glft_ofi_defensive_only: bool,
+    pub stoikov_hawkes: bool,
 }
 
 impl Default for ReplayConfig {
     fn default() -> Self {
         let hc = HawkesConfig::default();
         Self {
+            label: "baseline".to_string(),
             latency_ms: LATENCY_MS,
             refresh_ms: DEFAULT_REFRESH_MS,
             equity_usd: DEFAULT_EQUITY_USD,
@@ -207,6 +212,9 @@ impl Default for ReplayConfig {
             glft_gamma: 0.08,
             glft_kappa: 0.14,
             glft_base_a: 0.08,
+            glft_ofi_mult: 1.0,
+            glft_ofi_defensive_only: false,
+            stoikov_hawkes: false,
         }
     }
 }
@@ -273,233 +281,378 @@ fn parse_venue(id: &str) -> Option<Venue> {
     Venue::ALL.into_iter().find(|v| v.id() == id)
 }
 
-/// Deterministically replays a slice of chronologically ordered `TapeEvent`s through the exact
-/// live `Engine` + `CrossVenueHawkes` + `mm_quant` stack.
-pub fn replay_events(events: &[TapeEvent], cfg: &ReplayConfig) -> ReplayReport {
-    let mut params = default_bots_with_refresh(cfg.refresh_ms);
-    for p in &mut params {
-        if let Model::Glft { gamma, kappa, base_a } = &mut p.model {
-            *gamma = cfg.glft_gamma;
-            *kappa = cfg.glft_kappa;
-            *base_a = cfg.glft_base_a;
+/// Stateful constant-memory streaming replay engine driving one `ReplayConfig` over any number of events.
+pub struct ReplaySession {
+    cfg: ReplayConfig,
+    eng: Engine,
+    hawkes: std::sync::Arc<CrossVenueHawkes>,
+    fills: Vec<FillRec>,
+    fill_idx: HashMap<String, usize>,
+    hwm: HashMap<&'static str, f64>,
+    max_dd: HashMap<&'static str, f64>,
+    last_risk_at: i64,
+    last_decay_at: i64,
+    events: usize,
+    first_at: Option<i64>,
+    last_at: Option<i64>,
+}
+
+impl ReplaySession {
+    pub fn new(cfg: ReplayConfig) -> Self {
+        let mut params = default_bots_with_refresh(cfg.refresh_ms);
+        for p in &mut params {
+            match &mut p.model {
+                Model::Glft { gamma, kappa, base_a, ofi_mult, ofi_defensive_only } => {
+                    *gamma = cfg.glft_gamma;
+                    *kappa = cfg.glft_kappa;
+                    *base_a = cfg.glft_base_a;
+                    *ofi_mult = cfg.glft_ofi_mult;
+                    *ofi_defensive_only = cfg.glft_ofi_defensive_only;
+                }
+                Model::Stoikov { hawkes_guard, .. } => {
+                    *hawkes_guard = cfg.stoikov_hawkes;
+                }
+                _ => {}
+            }
+        }
+        let eng = Engine::new(params.into_iter().map(Bot::new).collect(), cfg.equity_usd, 0.0);
+        let hawkes = CrossVenueHawkes::new(HawkesConfig {
+            tau_ms: cfg.hawkes_tau_ms,
+            theta_usd: cfg.hawkes_theta_usd,
+            ratio: cfg.hawkes_ratio,
+            max_venue_lag_ms: cfg.hawkes_max_lag_ms,
+            btc_contagion: cfg.hawkes_btc_contagion,
+            quiet_logs: true,
+        });
+        Self {
+            cfg,
+            eng,
+            hawkes,
+            fills: Vec::new(),
+            fill_idx: HashMap::new(),
+            hwm: STRATEGIES.iter().map(|&s| (s, 0.0)).collect(),
+            max_dd: STRATEGIES.iter().map(|&s| (s, 0.0)).collect(),
+            last_risk_at: 0,
+            last_decay_at: 0,
+            events: 0,
+            first_at: None,
+            last_at: None,
         }
     }
-    let mut eng = Engine::new(params.into_iter().map(Bot::new).collect(), cfg.equity_usd, 0.0);
-    let hawkes = CrossVenueHawkes::new(HawkesConfig {
-        tau_ms: cfg.hawkes_tau_ms,
-        theta_usd: cfg.hawkes_theta_usd,
-        ratio: cfg.hawkes_ratio,
-        max_venue_lag_ms: cfg.hawkes_max_lag_ms,
-        btc_contagion: cfg.hawkes_btc_contagion,
-        quiet_logs: true,
-    });
 
-    let mut fills: Vec<FillRec> = Vec::new();
-    let mut fill_idx: HashMap<String, usize> = HashMap::new();
-    let mut hwm: HashMap<&'static str, f64> = STRATEGIES.iter().map(|&s| (s, 0.0)).collect();
-    let mut max_dd: HashMap<&'static str, f64> = STRATEGIES.iter().map(|&s| (s, 0.0)).collect();
-
-    let mut last_risk_at: i64 = 0;
-    let mut last_decay_at: i64 = 0;
-
-    let record_fills = |new_fills: Vec<Fill>, fills: &mut Vec<FillRec>, idx: &mut HashMap<String, usize>| {
+    fn record_fills(&mut self, new_fills: Vec<Fill>) {
         for f in new_fills {
-            let pos = fills.len();
-            idx.insert(f.id.clone(), pos);
-            fills.push(FillRec { fill: f, mo: [None; 3] });
+            let pos = self.fills.len();
+            self.fill_idx.insert(f.id.clone(), pos);
+            self.fills.push(FillRec { fill: f, mo: [None; 3] });
         }
-    };
-    let apply_markouts = |due: Vec<(String, usize, f64)>, fills: &mut [FillRec], idx: &HashMap<String, usize>| {
+    }
+
+    fn apply_markouts(&mut self, due: Vec<(String, usize, f64)>) {
         for (id, h, bps) in due {
-            if let Some(&pos) = idx.get(&id)
+            if let Some(&pos) = self.fill_idx.get(&id)
                 && h < 3
             {
-                fills[pos].mo[h] = Some(bps);
+                self.fills[pos].mo[h] = Some(bps);
             }
         }
-    };
+    }
 
-    for ev in events {
-        let now = ev.at();
-        if last_decay_at == 0 || now >= last_decay_at + 250 {
-            for tr in hawkes.sweep_decay(now) {
-                let due = eng.on_guard_exposure_opts(tr.symbol, tr.exposure, tr.at, cfg.latency_ms, cfg.realistic_lob);
-                apply_markouts(due, &mut fills, &fill_idx);
+    fn update_drawdowns(&mut self) {
+        for &s in &STRATEGIES {
+            let eq = self.eng.strategy_equity(s);
+            let peak = self.hwm.entry(s).or_insert(0.0);
+            if eq > *peak {
+                *peak = eq;
             }
-            last_decay_at = now;
+            let dd = *peak - eq;
+            let m = self.max_dd.entry(s).or_insert(0.0);
+            if dd > *m {
+                *m = dd;
+            }
         }
-        if last_risk_at == 0 || now >= last_risk_at + 1_000 {
-            let (uf, _) = eng.eval_risk(now);
-            record_fills(uf, &mut fills, &mut fill_idx);
-            for &s in &STRATEGIES {
-                let eq = eng.strategy_equity(s);
-                let peak = hwm.entry(s).or_insert(0.0);
-                if eq > *peak {
-                    *peak = eq;
-                }
-                let dd = *peak - eq;
-                let m = max_dd.entry(s).or_insert(0.0);
-                if dd > *m {
-                    *m = dd;
-                }
+    }
+
+    pub fn on_event(&mut self, ev: &TapeEvent) {
+        let now = ev.at();
+        self.events += 1;
+        if self.first_at.is_none() {
+            self.first_at = Some(now);
+        }
+        self.last_at = Some(now);
+
+        if self.last_decay_at == 0 || now >= self.last_decay_at + 250 {
+            for tr in self.hawkes.sweep_decay(now) {
+                let due = self.eng.on_guard_exposure_opts(
+                    tr.symbol,
+                    tr.exposure,
+                    tr.at,
+                    self.cfg.latency_ms,
+                    self.cfg.realistic_lob,
+                );
+                self.apply_markouts(due);
             }
-            last_risk_at = now;
+            self.last_decay_at = now;
+        }
+        if self.last_risk_at == 0 || now >= self.last_risk_at + 1_000 {
+            let (uf, _) = self.eng.eval_risk(now);
+            self.record_fills(uf);
+            self.update_drawdowns();
+            self.last_risk_at = now;
         }
 
         match ev {
             TapeEvent::XTrade { at, exch_at, venue, sym, usd, buy } => {
                 if let Some(v) = parse_venue(venue) {
-                    for tr in hawkes.on_raw_trade(v, sym, *usd, *buy, *exch_at, *at) {
-                        let due = eng.on_guard_exposure_opts(tr.symbol, tr.exposure, tr.at, cfg.latency_ms, cfg.realistic_lob);
-                        apply_markouts(due, &mut fills, &fill_idx);
+                    for tr in self.hawkes.on_raw_trade(v, sym, *usd, *buy, *exch_at, *at) {
+                        let due = self.eng.on_guard_exposure_opts(
+                            tr.symbol,
+                            tr.exposure,
+                            tr.at,
+                            self.cfg.latency_ms,
+                            self.cfg.realistic_lob,
+                        );
+                        self.apply_markouts(due);
                     }
                 }
             }
             TapeEvent::Depth5 { at, sym, d } => {
-                eng.on_depth5(sym, *d, *at);
+                self.eng.on_depth5(sym, *d, *at);
             }
             TapeEvent::Book { at, sym, bid, ask, bq, aq } => {
-                let exp = hawkes.exposure(sym, *at);
-                eng.hawkes_exposures.insert(sym.clone(), exp);
+                let exp = self.hawkes.exposure(sym, *at);
+                self.eng.hawkes_exposures.insert(sym.clone(), exp);
                 let book = Book { bid: *bid, ask: *ask, bid_qty: *bq, ask_qty: *aq };
-                let due = eng.on_book_opts(sym, book, *at, cfg.latency_ms, cfg.realistic_lob);
-                apply_markouts(due, &mut fills, &fill_idx);
+                let due = self.eng.on_book_opts(sym, book, *at, self.cfg.latency_ms, self.cfg.realistic_lob);
+                self.apply_markouts(due);
             }
             TapeEvent::Trade { at, sym, px, qty, buy } => {
-                let fs = eng.on_trade_opts(sym, *px, *qty, *buy, *at, Some(&hawkes), cfg.latency_ms, cfg.realistic_lob);
-                record_fills(fs, &mut fills, &mut fill_idx);
-                // Update drawdown tracker on fill events.
-                for &s in &STRATEGIES {
-                    let eq = eng.strategy_equity(s);
-                    let peak = hwm.entry(s).or_insert(0.0);
-                    if eq > *peak {
-                        *peak = eq;
-                    }
-                    let dd = *peak - eq;
-                    let m = max_dd.entry(s).or_insert(0.0);
-                    if dd > *m {
-                        *m = dd;
-                    }
+                let fs = self.eng.on_trade_opts(
+                    sym,
+                    *px,
+                    *qty,
+                    *buy,
+                    *at,
+                    Some(self.hawkes.as_ref()),
+                    self.cfg.latency_ms,
+                    self.cfg.realistic_lob,
+                );
+                let had_fills = !fs.is_empty();
+                self.record_fills(fs);
+                if had_fills {
+                    self.update_drawdowns();
                 }
             }
             TapeEvent::Mark { at, sym, mark, rate, next } => {
-                let _ = eng.on_mark_price(sym, *mark, *rate, *next, *at);
+                let _ = self.eng.on_mark_price(sym, *mark, *rate, *next, *at);
             }
         }
     }
 
-    let duration_sec = match (events.first(), events.last()) {
-        (Some(a), Some(b)) => ((b.at() - a.at()).max(0) as f64) / 1_000.0,
-        _ => 0.0,
+    pub fn finish(self) -> ReplayReport {
+        let duration_sec = match (self.first_at, self.last_at) {
+            (Some(a), Some(b)) => ((b - a).max(0) as f64) / 1_000.0,
+            _ => 0.0,
+        };
+        let strategies = STRATEGIES
+            .iter()
+            .map(|&s| {
+                let s_fills: Vec<&FillRec> = self.fills.iter().filter(|r| r.fill.strategy == s).collect();
+                let maker_fills: Vec<&FillRec> = s_fills.iter().copied().filter(|r| r.fill.kind == "maker").collect();
+                let volume_usd: f64 = s_fills.iter().map(|r| r.fill.qty * r.fill.price).sum();
+                let maker_volume_usd: f64 = maker_fills.iter().map(|r| r.fill.qty * r.fill.price).sum();
+                let edge_usd: f64 = s_fills.iter().map(|r| r.fill.edge).sum();
+                let vw_edge_bps = if volume_usd > 0.0 { edge_usd / volume_usd * 1e4 } else { 0.0 };
+
+                let vw_mo = |h: usize| -> Option<f64> {
+                    let (mut num, mut den) = (0.0, 0.0);
+                    for r in &maker_fills {
+                        if let Some(bps) = r.mo[h] {
+                            let v = r.fill.qty * r.fill.price;
+                            num += bps * v;
+                            den += v;
+                        }
+                    }
+                    (den > 0.0).then(|| num / den)
+                };
+
+                let mo60_vals: Vec<f64> = maker_fills.iter().filter_map(|r| r.mo[2]).collect();
+                let graded_60s = mo60_vals.len();
+                let sharpe_60s = if graded_60s >= 2 {
+                    let mean = mo60_vals.iter().sum::<f64>() / (graded_60s as f64);
+                    let var = mo60_vals.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / ((graded_60s - 1) as f64);
+                    let sd = var.sqrt();
+                    (sd > 1e-9).then(|| mean / sd)
+                } else {
+                    None
+                };
+
+                let (mut a60_gross, mut a60_vol, mut a60_fees) = (0.0, 0.0, 0.0);
+                for r in &s_fills {
+                    if let Some(bps) = r.mo[2] {
+                        let v = r.fill.qty * r.fill.price;
+                        a60_gross += bps * v / 1e4;
+                        a60_vol += v;
+                        a60_fees += r.fill.fee;
+                    }
+                }
+                let a60_vip0 = a60_gross - a60_fees;
+                let (total_pnl_vip0, total_pnl_zero_fee, funding_pnl_usd) = self.eng.strategy_pnl_summary(s);
+                let inventory_beta_usd = total_pnl_vip0 - a60_vip0 - funding_pnl_usd;
+
+                let fee_net = |bps: f64| a60_gross - a60_vol * (bps / 1e4);
+                let venue_net_60s_usd = VenueFeeNet {
+                    zero_fee: a60_gross,
+                    lighter_adv_0_4bp: fee_net(0.40),
+                    hyperliquid_t0_1_5bp: fee_net(1.50),
+                    binance_bnb_1_8bp: fee_net(1.80),
+                    binance_vip0_2_0bp: fee_net(MAKER_FEE * 1e4),
+                };
+
+                let (mut cf, mut cv, mut cn, mut ef, mut ev_vol, mut en) = (0usize, 0.0, 0.0, 0usize, 0.0, 0.0);
+                for r in &maker_fills {
+                    if let Some(bps) = r.mo[2] {
+                        let v = r.fill.qty * r.fill.price;
+                        if r.fill.hawkes_exposed {
+                            ef += 1;
+                            ev_vol += v;
+                            en += bps * v / 1e4;
+                        } else {
+                            cf += 1;
+                            cv += v;
+                            cn += bps * v / 1e4;
+                        }
+                    }
+                }
+
+                StrategyReplayReport {
+                    strategy: s.to_string(),
+                    fills: s_fills.len(),
+                    maker_fills: maker_fills.len(),
+                    unwind_fills: s_fills.len().saturating_sub(maker_fills.len()),
+                    volume_usd,
+                    maker_volume_usd,
+                    edge_usd,
+                    vw_edge_bps,
+                    vw_mo_1s_bps: vw_mo(0),
+                    vw_mo_10s_bps: vw_mo(1),
+                    vw_mo_60s_bps: vw_mo(2),
+                    graded_60s,
+                    sharpe_60s,
+                    total_pnl_vip0,
+                    total_pnl_zero_fee,
+                    alpha60s_gross_usd: a60_gross,
+                    alpha60s_vip0_usd: a60_vip0,
+                    inventory_beta_usd,
+                    funding_pnl_usd,
+                    max_drawdown_usd: self.max_dd.get(s).copied().unwrap_or(0.0),
+                    venue_net_60s_usd,
+                    ab_clean_fills: cf,
+                    ab_clean_mo60s_bps: (cv > 0.0).then(|| cn / cv * 1e4),
+                    ab_exposed_fills: ef,
+                    ab_exposed_mo60s_bps: (ev_vol > 0.0).then(|| en / ev_vol * 1e4),
+                    ab_saved_usd_est: -en,
+                }
+            })
+            .collect();
+
+        ReplayReport { events: self.events, duration_sec, config: self.cfg, strategies }
+    }
+}
+
+/// Deterministically replays a slice of chronologically ordered `TapeEvent`s through the exact
+/// live `Engine` + `CrossVenueHawkes` + `mm_quant` stack.
+pub fn replay_events(events: &[TapeEvent], cfg: &ReplayConfig) -> ReplayReport {
+    let mut session = ReplaySession::new(cfg.clone());
+    for ev in events {
+        session.on_event(ev);
+    }
+    session.finish()
+}
+
+fn collect_tape_files(path: &Path) -> anyhow::Result<Vec<PathBuf>> {
+    let mut files = Vec::new();
+    if path.is_dir() {
+        for ent in fs::read_dir(path).with_context(|| format!("reading {}", path.display()))? {
+            let p = ent?.path();
+            if p.is_file() {
+                let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                if name.ends_with(".jsonl") || name.ends_with(".jsonl.gz") {
+                    files.push(p);
+                }
+            }
+        }
+        files.sort();
+    } else {
+        files.push(path.to_path_buf());
+    }
+    Ok(files)
+}
+
+/// Constant-memory parallel streaming replay: decompresses and parses `.jsonl`/`.jsonl.gz` once in
+/// 4,096-event batches, fanning each batch across every `ReplayConfig` concurrently across CPU cores.
+pub fn replay_tape_streaming(path: &Path, configs: &[ReplayConfig]) -> anyhow::Result<Vec<ReplayReport>> {
+    if configs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let files = collect_tape_files(path)?;
+    let mut sessions: Vec<ReplaySession> = configs.iter().cloned().map(ReplaySession::new).collect();
+    let mut batch: Vec<TapeEvent> = Vec::with_capacity(4_096);
+
+    let flush_batch = |batch: &mut Vec<TapeEvent>, sessions: &mut [ReplaySession]| {
+        if batch.is_empty() {
+            return;
+        }
+        if sessions.len() == 1 {
+            let s = &mut sessions[0];
+            for ev in batch.iter() {
+                s.on_event(ev);
+            }
+        } else {
+            let slice = batch.as_slice();
+            std::thread::scope(|scope| {
+                for s in sessions.iter_mut() {
+                    scope.spawn(move || {
+                        for ev in slice {
+                            s.on_event(ev);
+                        }
+                    });
+                }
+            });
+        }
+        batch.clear();
     };
 
-    let strategies = STRATEGIES
-        .iter()
-        .map(|&s| {
-            let s_fills: Vec<&FillRec> = fills.iter().filter(|r| r.fill.strategy == s).collect();
-            let maker_fills: Vec<&FillRec> = s_fills.iter().copied().filter(|r| r.fill.kind == "maker").collect();
-            let volume_usd: f64 = s_fills.iter().map(|r| r.fill.qty * r.fill.price).sum();
-            let maker_volume_usd: f64 = maker_fills.iter().map(|r| r.fill.qty * r.fill.price).sum();
-            let edge_usd: f64 = s_fills.iter().map(|r| r.fill.edge).sum();
-            let vw_edge_bps = if volume_usd > 0.0 { edge_usd / volume_usd * 1e4 } else { 0.0 };
-
-            let vw_mo = |h: usize| -> Option<f64> {
-                let (mut num, mut den) = (0.0, 0.0);
-                for r in &maker_fills {
-                    if let Some(bps) = r.mo[h] {
-                        let v = r.fill.qty * r.fill.price;
-                        num += bps * v;
-                        den += v;
-                    }
-                }
-                (den > 0.0).then(|| num / den)
+    for file in files {
+        let f = File::open(&file).with_context(|| format!("opening {}", file.display()))?;
+        let is_gz = file.extension().and_then(|s| s.to_str()) == Some("gz");
+        let reader: Box<dyn BufRead> = if is_gz {
+            Box::new(BufReader::with_capacity(256 * 1024, MultiGzDecoder::new(f)))
+        } else {
+            Box::new(BufReader::with_capacity(256 * 1024, f))
+        };
+        for line in reader.lines() {
+            let Ok(line) = line else {
+                break;
             };
-
-            let mo60_vals: Vec<f64> = maker_fills.iter().filter_map(|r| r.mo[2]).collect();
-            let graded_60s = mo60_vals.len();
-            let sharpe_60s = if graded_60s >= 2 {
-                let mean = mo60_vals.iter().sum::<f64>() / (graded_60s as f64);
-                let var = mo60_vals.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / ((graded_60s - 1) as f64);
-                let sd = var.sqrt();
-                (sd > 1e-9).then(|| mean / sd)
-            } else {
-                None
-            };
-
-            let (mut a60_gross, mut a60_vol, mut a60_fees) = (0.0, 0.0, 0.0);
-            for r in &s_fills {
-                if let Some(bps) = r.mo[2] {
-                    let v = r.fill.qty * r.fill.price;
-                    a60_gross += bps * v / 1e4;
-                    a60_vol += v;
-                    a60_fees += r.fill.fee;
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Ok(ev) = serde_json::from_str::<TapeEvent>(trimmed) {
+                batch.push(ev);
+                if batch.len() >= 4_096 {
+                    flush_batch(&mut batch, &mut sessions);
                 }
             }
-            let a60_vip0 = a60_gross - a60_fees;
-            let (total_pnl_vip0, total_pnl_zero_fee, funding_pnl_usd) = eng.strategy_pnl_summary(s);
-            let inventory_beta_usd = total_pnl_vip0 - a60_vip0 - funding_pnl_usd;
-
-            let fee_net = |bps: f64| a60_gross - a60_vol * (bps / 1e4);
-            let venue_net_60s_usd = VenueFeeNet {
-                zero_fee: a60_gross,
-                lighter_adv_0_4bp: fee_net(0.40),
-                hyperliquid_t0_1_5bp: fee_net(1.50),
-                binance_bnb_1_8bp: fee_net(1.80),
-                binance_vip0_2_0bp: fee_net(MAKER_FEE * 1e4),
-            };
-
-            // Paired A/B stats across graded maker fills.
-            let (mut cf, mut cv, mut cn, mut ef, mut ev_vol, mut en) = (0usize, 0.0, 0.0, 0usize, 0.0, 0.0);
-            for r in &maker_fills {
-                if let Some(bps) = r.mo[2] {
-                    let v = r.fill.qty * r.fill.price;
-                    if r.fill.hawkes_exposed {
-                        ef += 1;
-                        ev_vol += v;
-                        en += bps * v / 1e4;
-                    } else {
-                        cf += 1;
-                        cv += v;
-                        cn += bps * v / 1e4;
-                    }
-                }
-            }
-
-            StrategyReplayReport {
-                strategy: s.to_string(),
-                fills: s_fills.len(),
-                maker_fills: maker_fills.len(),
-                unwind_fills: s_fills.len().saturating_sub(maker_fills.len()),
-                volume_usd,
-                maker_volume_usd,
-                edge_usd,
-                vw_edge_bps,
-                vw_mo_1s_bps: vw_mo(0),
-                vw_mo_10s_bps: vw_mo(1),
-                vw_mo_60s_bps: vw_mo(2),
-                graded_60s,
-                sharpe_60s,
-                total_pnl_vip0,
-                total_pnl_zero_fee,
-                alpha60s_gross_usd: a60_gross,
-                alpha60s_vip0_usd: a60_vip0,
-                inventory_beta_usd,
-                funding_pnl_usd,
-                max_drawdown_usd: max_dd.get(s).copied().unwrap_or(0.0),
-                venue_net_60s_usd,
-                ab_clean_fills: cf,
-                ab_clean_mo60s_bps: (cv > 0.0).then(|| cn / cv * 1e4),
-                ab_exposed_fills: ef,
-                ab_exposed_mo60s_bps: (ev_vol > 0.0).then(|| en / ev_vol * 1e4),
-                ab_saved_usd_est: -en,
-            }
-        })
-        .collect();
-
-    ReplayReport { events: events.len(), duration_sec, config: cfg.clone(), strategies }
+        }
+    }
+    flush_batch(&mut batch, &mut sessions);
+    Ok(sessions.into_iter().map(ReplaySession::finish).collect())
 }
 
 /// Loads all `.jsonl` and `.jsonl.gz` tape files from a single file or directory in chronological order.
+#[cfg(test)]
 pub fn load_tape(path: &Path) -> anyhow::Result<Vec<TapeEvent>> {
     let mut files = Vec::new();
     if path.is_dir() {
@@ -644,6 +797,55 @@ pub fn generate_synthetic_tape(minutes: u64) -> Vec<TapeEvent> {
     out
 }
 
+/// Scientific ablation & tuning battery evaluated in one parallel streaming pass.
+fn ablation_configs(base: &ReplayConfig) -> Vec<ReplayConfig> {
+    let mk = |label: &str, f: fn(&mut ReplayConfig)| -> ReplayConfig {
+        let mut c = base.clone();
+        c.label = label.to_string();
+        f(&mut c);
+        c
+    };
+    vec![
+        mk("baseline", |_| {}),
+        mk("glft_ofi_off", |c| { c.glft_ofi_mult = 0.0; }),
+        mk("glft_ofi_0.35", |c| { c.glft_ofi_mult = 0.35; }),
+        mk("glft_ofi_def_1.0", |c| { c.glft_ofi_defensive_only = true; c.glft_ofi_mult = 1.0; }),
+        mk("glft_ofi_def_0.5", |c| { c.glft_ofi_defensive_only = true; c.glft_ofi_mult = 0.5; }),
+        mk("glft_g12_k14", |c| { c.glft_gamma = 0.12; c.glft_kappa = 0.14; }),
+        mk("glft_g12_k14_def", |c| { c.glft_gamma = 0.12; c.glft_kappa = 0.14; c.glft_ofi_defensive_only = true; }),
+        mk("glft_g12_k14_noofi", |c| { c.glft_gamma = 0.12; c.glft_kappa = 0.14; c.glft_ofi_mult = 0.0; }),
+        mk("glft_g16_k14_def", |c| { c.glft_gamma = 0.16; c.glft_kappa = 0.14; c.glft_ofi_defensive_only = true; }),
+        mk("glft_g08_k10_def", |c| { c.glft_gamma = 0.08; c.glft_kappa = 0.10; c.glft_ofi_defensive_only = true; }),
+        mk("glft_g12_k10_def", |c| { c.glft_gamma = 0.12; c.glft_kappa = 0.10; c.glft_ofi_defensive_only = true; }),
+        mk("glft_th250k", |c| { c.hawkes_theta_usd = 250_000.0; }),
+        mk("glft_th400k", |c| { c.hawkes_theta_usd = 400_000.0; }),
+        mk("stoikov_hawkes_250k", |c| { c.stoikov_hawkes = true; c.hawkes_theta_usd = 250_000.0; }),
+        mk("stoikov_hawkes_150k", |c| { c.stoikov_hawkes = true; c.hawkes_theta_usd = 150_000.0; }),
+    ]
+}
+
+fn run_configs(
+    tape: Option<&Path>,
+    synthetic_minutes: Option<u64>,
+    configs: &[ReplayConfig],
+) -> anyhow::Result<Vec<ReplayReport>> {
+    if let Some(path) = tape {
+        let reps = replay_tape_streaming(path, configs)?;
+        if reps.first().is_none_or(|r| r.events == 0) {
+            anyhow::bail!("tape contains zero events");
+        }
+        Ok(reps)
+    } else {
+        let mins = synthetic_minutes.unwrap_or(15);
+        println!("No --tape provided; generating deterministic {mins}-minute multi-venue stress tape...");
+        let events = generate_synthetic_tape(mins);
+        if events.is_empty() {
+            anyhow::bail!("tape contains zero events");
+        }
+        Ok(configs.iter().map(|c| replay_events(&events, c)).collect())
+    }
+}
+
 /// CLI entrypoint for `tradoor-server mm-replay`.
 #[allow(clippy::too_many_arguments)]
 pub fn run_cli(
@@ -653,56 +855,94 @@ pub fn run_cli(
     refresh_ms: i64,
     sweep: bool,
     glft_sweep: bool,
+    ablation: bool,
     out_json: Option<&Path>,
 ) -> anyhow::Result<()> {
-    let events = if let Some(path) = tape {
-        load_tape(path)?
-    } else {
-        let mins = synthetic_minutes.unwrap_or(15);
-        println!("No --tape provided; generating deterministic {mins}-minute multi-venue stress tape...");
-        generate_synthetic_tape(mins)
-    };
-    if events.is_empty() {
-        anyhow::bail!("tape contains zero events");
-    }
-
     let base = ReplayConfig { latency_ms, refresh_ms, ..ReplayConfig::default() };
 
-    if !sweep && !glft_sweep {
-        let rep = replay_events(&events, &base);
-        print_report(&rep);
+    if !sweep && !glft_sweep && !ablation {
+        let reps = run_configs(tape, synthetic_minutes, &[base])?;
+        let rep = &reps[0];
+        print_report(rep);
         if let Some(p) = out_json {
-            fs::write(p, serde_json::to_string_pretty(&rep)?)?;
+            fs::write(p, serde_json::to_string_pretty(rep)?)?;
             println!("Wrote JSON replay report to {}", p.display());
         }
         return Ok(());
     }
 
-    let dur_days = (((events.last().unwrap().at() - events.first().unwrap().at()).max(60_000)) as f64) / (DAY_MS as f64);
+    if ablation {
+        let cfgs = ablation_configs(&base);
+        let reps = run_configs(tape, synthetic_minutes, &cfgs)?;
+        let dur_days = (reps[0].duration_sec / 86_400.0).max(1.0 / 1_440.0);
+        println!(
+            "\nStreaming Ablation Study ({} events, {:.1} min, latency={}ms, realistic_lob=true):\n",
+            reps[0].events,
+            reps[0].duration_sec / 60.0,
+            latency_ms
+        );
+        // Print baseline 4 strategies first.
+        print_report(&reps[0]);
+        println!(
+            "\n{:<22} {:<8} | {:>5} {:>9} {:>8} {:>8} {:>9} {:>9} {:>9}",
+            "Config", "Target", "Fills", "Vol$", "MO60bp", "Sh60", "VIP0$/d", "Ltr0.4/d", "0Fee$"
+        );
+        println!("{}", "-".repeat(98));
+        let mut json_rows = Vec::new();
+        for rep in &reps {
+            let target = if rep.config.label.starts_with("stoikov_") { "stoikov" } else { "glft" };
+            if let Some(st) = rep.strategies.iter().find(|s| s.strategy == target) {
+                let vip0_d = st.venue_net_60s_usd.binance_vip0_2_0bp / dur_days;
+                let ltr_d = st.venue_net_60s_usd.lighter_adv_0_4bp / dur_days;
+                println!(
+                    "{:<22} {:<8} | {:>5} {:>9.0} {:>+7.2}bp {:>+8.2} {:>+8.2}$ {:>+8.2}$ {:>+8.2}$",
+                    rep.config.label,
+                    target,
+                    st.fills,
+                    st.volume_usd,
+                    st.vw_mo_60s_bps.unwrap_or(0.0),
+                    st.sharpe_60s.unwrap_or(0.0),
+                    vip0_d,
+                    ltr_d,
+                    st.venue_net_60s_usd.zero_fee,
+                );
+            }
+            json_rows.push(rep);
+        }
+        if let Some(p) = out_json {
+            fs::write(p, serde_json::to_string_pretty(&json!({ "ablation": json_rows }))?)?;
+            println!("\nWrote ablation JSON report to {}", p.display());
+        }
+        return Ok(());
+    }
 
     if glft_sweep {
-        // Joint GLFT (gamma, kappa) x Hawkes (theta, ratio) grid ranked by Lighter Adv & VIP-0 $/day!
-        let mut rows: Vec<(ReplayConfig, StrategyReplayReport, f64, f64)> = Vec::new();
+        let mut cfgs = Vec::new();
         for gamma in [0.05, 0.08, 0.12] {
             for kappa in [0.10, 0.14, 0.20] {
                 for theta in [250_000.0, 400_000.0] {
                     let mut c = base.clone();
+                    c.label = format!("g{gamma:.2}_k{kappa:.2}_th{:.0}k", theta / 1_000.0);
                     c.glft_gamma = gamma;
                     c.glft_kappa = kappa;
                     c.hawkes_theta_usd = theta;
-                    let rep = replay_events(&events, &c);
-                    if let Some(gl) = rep.strategies.into_iter().find(|s| s.strategy == "glft") {
-                        let vip0_d = gl.venue_net_60s_usd.binance_vip0_2_0bp / dur_days;
-                        let ltr_d = gl.venue_net_60s_usd.lighter_adv_0_4bp / dur_days;
-                        rows.push((c, gl, vip0_d, ltr_d));
-                    }
+                    cfgs.push(c);
                 }
+            }
+        }
+        let reps = run_configs(tape, synthetic_minutes, &cfgs)?;
+        let dur_days = (reps[0].duration_sec / 86_400.0).max(1.0 / 1_440.0);
+        let mut rows: Vec<(ReplayConfig, StrategyReplayReport, f64, f64)> = Vec::new();
+        for rep in reps {
+            if let Some(gl) = rep.strategies.into_iter().find(|s| s.strategy == "glft") {
+                let vip0_d = gl.venue_net_60s_usd.binance_vip0_2_0bp / dur_days;
+                let ltr_d = gl.venue_net_60s_usd.lighter_adv_0_4bp / dur_days;
+                rows.push((rep.config, gl, vip0_d, ltr_d));
             }
         }
         rows.sort_by(|a, b| b.3.total_cmp(&a.3));
         println!(
-            "\nJoint GLFT x Hawkes Sweep over {} events ({:.1} min), ranked by Lighter Adv $/day:\n",
-            events.len(),
+            "\nJoint GLFT x Hawkes Sweep ({:.1} min), ranked by Lighter Adv $/day:\n",
             dur_days * 1_440.0
         );
         println!(
@@ -738,11 +978,26 @@ pub fn run_cli(
         return Ok(());
     }
 
-    // Fast parameter grid sweep over Hawkes-Exp (theta, ratio, tau_ms) on the loaded tape.
+    // Streaming parallel Hawkes-Exp grid sweep.
+    let mut cfgs = Vec::new();
+    for theta in [150_000.0, 250_000.0, 500_000.0] {
+        for ratio in [1.5, 2.0] {
+            for tau in [2_000.0, 3_000.0] {
+                let mut c = base.clone();
+                c.label = format!("th{:.0}k_r{ratio:.1}_t{tau:.0}", theta / 1_000.0);
+                c.hawkes_theta_usd = theta;
+                c.hawkes_ratio = ratio;
+                c.hawkes_tau_ms = tau;
+                cfgs.push(c);
+            }
+        }
+    }
+    let reps = run_configs(tape, synthetic_minutes, &cfgs)?;
+    let dur_days = (reps[0].duration_sec / 86_400.0).max(1.0 / 1_440.0);
     let mut results: Vec<Value> = Vec::new();
     println!(
         "\nSweeping Hawkes-Exp grid over {} events ({:.1} min), latency={}ms, realistic_lob=true:\n",
-        events.len(),
+        reps[0].events,
         dur_days * 1_440.0,
         latency_ms
     );
@@ -751,34 +1006,25 @@ pub fn run_cli(
         "theta", "ratio", "tau", "fl_n", "fl_mo60", "fl_VIP0/d", "fl_Ltr/d", "gl_n", "gl_mo60", "gl_VIP0/d", "gl_Ltr/d"
     );
     println!("{}", "-".repeat(108));
-    for theta in [150_000.0, 250_000.0, 500_000.0] {
-        for ratio in [1.5, 2.0] {
-            for tau in [2_000.0, 3_000.0] {
-                let mut c = base.clone();
-                c.hawkes_theta_usd = theta;
-                c.hawkes_ratio = ratio;
-                c.hawkes_tau_ms = tau;
-                let rep = replay_events(&events, &c);
-                let find = |name: &str| rep.strategies.iter().find(|s| s.strategy == name).cloned();
-                let fl = find("flow").unwrap();
-                let gl = find("glft").unwrap();
-                println!(
-                    "${:<7.0} {:<6.1} {:<6.0} | {:>6} {:>+8.2}bp {:>+8.2}$ {:>+8.2}$ | {:>6} {:>+8.2}bp {:>+8.2}$ {:>+8.2}$",
-                    theta / 1_000.0,
-                    ratio,
-                    tau,
-                    fl.fills,
-                    fl.vw_mo_60s_bps.unwrap_or(0.0),
-                    fl.venue_net_60s_usd.binance_vip0_2_0bp / dur_days,
-                    fl.venue_net_60s_usd.lighter_adv_0_4bp / dur_days,
-                    gl.fills,
-                    gl.vw_mo_60s_bps.unwrap_or(0.0),
-                    gl.venue_net_60s_usd.binance_vip0_2_0bp / dur_days,
-                    gl.venue_net_60s_usd.lighter_adv_0_4bp / dur_days,
-                );
-                results.push(json!({ "config": c, "strategies": rep.strategies }));
-            }
-        }
+    for rep in reps {
+        let find = |name: &str| rep.strategies.iter().find(|s| s.strategy == name).cloned();
+        let fl = find("flow").unwrap();
+        let gl = find("glft").unwrap();
+        println!(
+            "${:<7.0} {:<6.1} {:<6.0} | {:>6} {:>+8.2}bp {:>+8.2}$ {:>+8.2}$ | {:>6} {:>+8.2}bp {:>+8.2}$ {:>+8.2}$",
+            rep.config.hawkes_theta_usd / 1_000.0,
+            rep.config.hawkes_ratio,
+            rep.config.hawkes_tau_ms,
+            fl.fills,
+            fl.vw_mo_60s_bps.unwrap_or(0.0),
+            fl.venue_net_60s_usd.binance_vip0_2_0bp / dur_days,
+            fl.venue_net_60s_usd.lighter_adv_0_4bp / dur_days,
+            gl.fills,
+            gl.vw_mo_60s_bps.unwrap_or(0.0),
+            gl.venue_net_60s_usd.binance_vip0_2_0bp / dur_days,
+            gl.venue_net_60s_usd.lighter_adv_0_4bp / dur_days,
+        );
+        results.push(json!({ "config": rep.config, "strategies": rep.strategies }));
     }
     if let Some(p) = out_json {
         fs::write(p, serde_json::to_string_pretty(&json!({ "sweep": results }))?)?;
@@ -923,6 +1169,34 @@ mod tests {
         assert_eq!(loaded.len(), 2, "must read all complete concatenated gzip members and stop cleanly at partial tail");
         assert_eq!(loaded[0].at(), 1_000);
         assert_eq!(loaded[1].at(), 2_000);
+
+        // Verify constant-memory parallel streaming matches in-memory `replay_events` bit-for-bit!
+        let syn = generate_synthetic_tape(5);
+        let syn_path = dir.join("2026-12-21.jsonl.gz");
+        {
+            let f = File::create(&syn_path).unwrap();
+            let mut gz = GzEncoder::new(BufWriter::new(f), Compression::fast());
+            for ev in &syn {
+                writeln!(gz, "{}", serde_json::to_string(ev).unwrap()).unwrap();
+            }
+            gz.finish().unwrap();
+        }
+        let syn_loaded = load_tape(&syn_path).unwrap();
+        let cfg1 = ReplayConfig::default();
+        let mut cfg2 = ReplayConfig { label: "def_ofi".into(), ..Default::default() };
+        cfg2.glft_ofi_defensive_only = true;
+        let streamed = replay_tape_streaming(&syn_path, &[cfg1.clone(), cfg2.clone()]).unwrap();
+        assert_eq!(streamed.len(), 2);
+        assert_eq!(
+            serde_json::to_string(&streamed[0]).unwrap(),
+            serde_json::to_string(&replay_events(&syn_loaded, &cfg1)).unwrap(),
+            "streaming replay must match in-memory replay bit-for-bit"
+        );
+        assert_eq!(
+            serde_json::to_string(&streamed[1]).unwrap(),
+            serde_json::to_string(&replay_events(&syn_loaded, &cfg2)).unwrap(),
+            "parallel multi-config streaming must match in-memory replay bit-for-bit"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

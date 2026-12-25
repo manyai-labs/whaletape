@@ -589,6 +589,7 @@ pub fn feys_funding_skew_bps(funding_rate_8h: f64, next_funding_ms: i64, now: i6
 /// Computes exact bounded-inventory GLFT spread & skew using **integer clip counts** `q_eff_clips`,
 /// Paper 1 Prop 5 unconditional impact `xi_bps`, Paper 3 dimensional-safe CARA OFI drift,
 /// Paper 4 Feys-damped funding skew, and Paper 8 zero-return burst protection.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn compute_glft_quote(
     gamma: f64,
@@ -605,6 +606,44 @@ pub fn compute_glft_quote(
     floor_bps: f64,
     max_half_bps: f64,
     spread_mult: f64,
+) -> GlftQuote {
+    compute_glft_quote_opts(
+        gamma,
+        kappa,
+        arrival_a,
+        var_s,
+        q_eff_clips,
+        xi_bps,
+        mu_ofi_bps_s,
+        funding_rate_8h,
+        next_funding_ms,
+        now,
+        burst_active,
+        floor_bps,
+        max_half_bps,
+        spread_mult,
+        1.0,
+    )
+}
+
+/// Extended GLFT quote computation with explicit CARA OFI multiplier `ofi_mult` (`0.0` disables OFI shift).
+#[allow(clippy::too_many_arguments)]
+pub fn compute_glft_quote_opts(
+    gamma: f64,
+    kappa: f64,
+    arrival_a: f64,
+    var_s: f64,
+    q_eff_clips: f64,
+    xi_bps: f64,
+    mu_ofi_bps_s: f64,
+    funding_rate_8h: f64,
+    next_funding_ms: i64,
+    now: i64,
+    burst_active: bool,
+    floor_bps: f64,
+    max_half_bps: f64,
+    spread_mult: f64,
+    ofi_mult: f64,
 ) -> GlftQuote {
     let g = gamma.max(1e-4);
     let k = kappa.max(1e-4);
@@ -626,12 +665,12 @@ pub fn compute_glft_quote(
     let base_half_bps = base_raw.clamp(floor_bps, max_half_bps);
 
     // Paper 3 dimensionally consistent CARA drift adjustment:
-    //   Delta r_alpha = clamp((mu_OFI / (gamma * sigma_s^2)) * c_1, -0.4 h, +0.4 h)
+    //   Delta r_alpha = clamp((mu_OFI * ofi_mult / (gamma * sigma_s^2)) * c_1, -0.4 h, +0.4 h)
     // Paper 8: ZERO OUT OFI tightening during State-3 zero-return bursts (L1 imbalance inverts!).
-    let ofi_shift_bps = if burst_active {
+    let ofi_shift_bps = if burst_active || ofi_mult.abs() < 1e-9 {
         0.0
     } else {
-        ((mu_ofi_bps_s / (g * vs)) * c1_bps).clamp(-0.4 * base_half_bps, 0.4 * base_half_bps)
+        ((mu_ofi_bps_s * ofi_mult / (g * vs)) * c1_bps).clamp(-0.4 * base_half_bps, 0.4 * base_half_bps)
     };
 
     // Paper 4 + Paper 2 Feys-damped funding skew (<= 1.5 bp).

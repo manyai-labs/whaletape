@@ -7,8 +7,8 @@
 //!   Gate; measured 78–96 ms transit) feed the directional Hawkes intensity. Slow/batched venues
 //!   (Hyperliquid ~358 ms, Aster ~271 ms, Deribit ~210 ms) are excluded and any `FAST_PERP` venue
 //!   whose rolling `ewma_lag_ms` exceeds `150 ms` is automatically gated out (recovers below `135 ms`).
-//! - Continuous O(1) exponential decay (`tau_ms = 2000 ms`, no sticky latch) using the walk-forward
-//!   OOS thresholds (`theta = $250k * scale`, `ratio = 1.5`, BTC `1.0` / ETH `0.60` / SOL `0.35`)
+//! - Continuous O(1) exponential decay (`tau_ms = 2000 ms`, no sticky latch) using the 5-day
+//!   walk-forward OOS thresholds (`theta = $150k * scale`, `ratio = 1.5`, BTC `1.0` / ETH `0.60` / SOL `0.35`)
 //!   with BTC -> ETH/SOL directional contagion.
 //! - Maintains a short timestamped exposure ring per coin so every paper fill on every strategy can
 //!   be tagged with `hawkes_exposed` at `fill.at - LATENCY_MS` for exact paired live A/B evaluation.
@@ -35,9 +35,9 @@ pub const FAST_PERP_VENUES: [Venue; 6] = [
 /// Symbols guarded by the cross-venue Hawkes-Exp engine.
 pub const GUARD_SYMBOLS: [&str; 3] = ["BTCUSDT", "ETHUSDT", "SOLUSDT"];
 
-/// Default walk-forward OOS parameters.
+/// Default 5-day walk-forward OOS validated parameters (589.6M events, Dec 20–24).
 pub const DEFAULT_TAU_MS: f64 = 2_000.0;
-pub const DEFAULT_THETA_USD: f64 = 250_000.0;
+pub const DEFAULT_THETA_USD: f64 = 150_000.0;
 pub const DEFAULT_RATIO: f64 = 1.5;
 /// Rolling EWMA transit-lag cutoff: comfortably absorbs `FAST_PERP` micro-burst jitter (78–110 ms)
 /// while auto-gating permanently slow venues (`deribit` 210 ms, `aster` 271 ms, `hyperliquid` 358 ms).
@@ -524,8 +524,8 @@ mod tests {
         let mut rx = guard.subscribe();
         let t0 = 1_000_000;
 
-        // $300k OKX-perp buy sweep on BTC (80ms lag <= 150ms): exceeds $250k * 1.0 threshold -> exposes ASK on BTC, ETH & SOL!
-        let trs = guard.on_raw_trade(Venue::OkxPerp, "BTCUSDT", 300_000.0, true, t0 - 80, t0);
+        // $180k OKX-perp buy sweep on BTC (80ms lag <= 175ms): exceeds $150k * 1.0 threshold -> exposes ASK on BTC, ETH & SOL!
+        let trs = guard.on_raw_trade(Venue::OkxPerp, "BTCUSDT", 180_000.0, true, t0 - 80, t0);
         assert_eq!(trs.len(), 3, "BTC sweep should trigger BTC + ETH + SOL contagion");
         assert!(guard.exposure("BTCUSDT", t0).ask_exposed);
         assert!(!guard.exposure("BTCUSDT", t0).from_btc_contagion);
@@ -548,7 +548,7 @@ mod tests {
         assert!(!guard.was_fill_exposed_at("BTCUSDT", false, t0 - 1));
 
         // Continuous exponential decay (NO sticky 2000ms latch):
-        // 300_000 * exp(-dt / 2000) drops below 250_000 at dt > 2000 * ln(1.2) = 364.6 ms!
+        // 180_000 * exp(-dt / 2000) drops below 150_000 at dt > 2000 * ln(1.2) = 364.6 ms!
         assert!(guard.exposure("BTCUSDT", t0 + 300).ask_exposed, "still above threshold at +300ms");
         assert!(!guard.exposure("BTCUSDT", t0 + 400).ask_exposed, "continuously decays below threshold by +400ms (no sticky latch!)");
         assert!(!guard.exposure("ETHUSDT", t0 + 400).ask_exposed, "contagion clears automatically with BTC");

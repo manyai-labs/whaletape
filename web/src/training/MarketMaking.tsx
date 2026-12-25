@@ -197,7 +197,7 @@ export function MarketMaking(props: { decimals: (s: string) => number; onPick: (
       <div class="tr-mm-head">
         <div class="tr-mm-meta num">
           <span class="tr-mm-pill" classList={{ on: data()?.on === true }}>
-            {data()?.on ? tl('Paper live') : tl('Off')}
+            {data()?.on ? (data()?.realisticLob ? tl('Paper live · L2 queue') : tl('Paper live')) : tl('Off')}
           </span>
           <span class="dim">
             {tl('Ref eq')} {usd(data()?.equityUsd ?? 10_000)}/{tl('strategy')} · {((data()?.refreshMs ?? 1_500) / 1_000).toFixed(1)}s {tl('refresh')}
@@ -477,7 +477,44 @@ export function MarketMaking(props: { decimals: (s: string) => number; onPick: (
                           </Show>
                         </div>
 
-                        <Show when={s.dailyLossLimitUsd > 0}>
+                        <Show when={d().soakScorecard?.strategies.find((x) => x.strategy === s.strategy)}>
+                        {(sc) => {
+                          const vCls = () => (sc().verdict === 'GO' ? 'bull' : sc().verdict === 'NO_GO' ? 'bear' : 'warn');
+                          return (
+                            <div
+                              class="tr-mm-split"
+                              data-tip={`7d Go/No-Go gate (≥${sc().requiredDays}/7d MO60 > +${d().soakScorecard?.gateMo60sBps ?? 2.5}bp) · Lighter Adv 0.4bp 60s α`}
+                            >
+                              <span>
+                                <span class="dim">{tl('7d Gate')}</span>{' '}
+                                <b class={vCls()}>
+                                  {sc().passingDays}/{sc().requiredDays}d {sc().verdict}
+                                </b>
+                              </span>
+                              <span>
+                                <span class="dim">{tl('Ltr0.4')}</span>{' '}
+                                <b classList={{ bull: sc().alpha60sLighterAdv7dUsd > 0, bear: sc().alpha60sLighterAdv7dUsd < 0 }}>
+                                  {money(sc().alpha60sLighterAdv7dUsd)}
+                                </b>
+                              </span>
+                              <span class="dim">
+                                <For each={sc().days}>
+                                  {(day) => (
+                                    <span
+                                      class={day.passed ? 'bull' : day.graded60s >= 10 ? 'bear' : 'dim'}
+                                      title={`${day.date}: ${day.graded60s} fills · MO60 ${bp(day.vwMo60sBps)}bp · Ltr ${money(day.alpha60sLighterAdvUsd)}`}
+                                    >
+                                      {day.passed ? '●' : day.graded60s >= 10 ? '○' : '·'}
+                                    </span>
+                                  )}
+                                </For>
+                              </span>
+                            </div>
+                          );
+                        }}
+                      </Show>
+
+                      <Show when={s.dailyLossLimitUsd > 0}>
                           <div class="tr-mm-cap" title={`Daily loss ${money(s.dayPnl)} / hard -${usd(s.dailyLossLimitUsd)}`}>
                             <div class="tr-mm-cap-bar" classList={{ bear: lossPct() >= 80 }} style={{ width: `${lossPct().toFixed(1)}%` }} />
                           </div>
